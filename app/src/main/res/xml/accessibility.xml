@@ -1,0 +1,8 @@
+<accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+    android:description="@string/access"
+    android:accessibilityEventTypes="typeWindowsChanged|typeWindowStateChanged|typeWindowContentChanged|typeViewFocused|typeViewTextSelectionChanged|typeViewTextChanged|typeTouchInteractionStart"
+    android:accessibilityFeedbackType="feedbackGeneric"
+    android:accessibilityFlags="flagRetrieveInteractiveWindows|flagInputMethodEditor|flagReportViewIds|flagRequestFilterKeyEvents"
+    android:canRequestFilterKeyEvents="true"
+    android:canTakeScreenshot="true"
+    android:canRetrieveWindowContent="true" android:canPerformGestures="true" />

@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" width="48" height="48">
+  <defs>
+    <radialGradient id="wash" gradientUnits="userSpaceOnUse" cx="11.33" cy="-4" r="55.33">
+      <stop stop-color="#8befff"/><stop offset=".27" stop-color="#37abff"/>
+      <stop offset=".55" stop-color="#206df3"/><stop offset=".82" stop-color="#163daf"/>
+      <stop offset="1" stop-color="#102578"/>
+    </radialGradient>
+    <radialGradient id="pearl" cx=".28" cy=".25" r=".76">
+      <stop stop-color="white"/><stop offset=".55" stop-color="#e7ebfc"/><stop offset="1" stop-color="#a4afdd"/>
+    </radialGradient>
+  </defs>
+  <rect width="48" height="48" rx="12" fill="url(#wash)"/>
+  <g transform="translate(9 9) scale(1.333)">
+    <path fill="url(#pearl)" d="M1.4 5.5C.7 2 2.5 .5 5.4 1.2C10 2.3 17.8 5.2 21.4 7.1C24 8.4 24.3 11.5 21.4 12.5L16.2 14C15 14.3 14.4 14.8 13.9 15.8L11.5 21.1C10.2 23.8 7.3 24.1 6 20.9C4.3 16.8 2.4 10.2 1.4 5.5Z"/>
+    <ellipse cx="7.3" cy="10" rx="1.2" ry="1.9" fill="#161522"/>
+    <ellipse cx="12.3" cy="10" rx="1.2" ry="1.9" fill="#161522"/>
+  </g>
+</svg>

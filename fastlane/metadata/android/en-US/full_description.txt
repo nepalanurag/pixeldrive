@@ -1,0 +1,7 @@
+PixelDrive is a 100% on-device, silent screen-control agent for Pixel 11 (Tensor G6, Android 17). Ask it to open any installed app, send a WhatsApp message, take a photo, or navigate Settings; results appear in a dark top pill without speech.
+
+It runs fully offline: no account, no network permission, no cloud streaming. Deterministic commands run instantly, and a unified Gemma 4 E2B multimodal model on the Tensor G6 NPU handles natural multi-screen goals and visual screenshot steps, while EmbeddingGemma-300m on the NPU ranks accessibility elements and powers compiled local skills. Voice commands use Android's built-in on-device SpeechRecognizer with accent biasing and n-best reranking; a 6 MB keyword spotter handles hands-free TikTok, Reels and Shorts.
+
+Safety is built in: banking, password-manager and authenticator apps are blocked; password fields are skipped; external actions (post, send, call, pay, buy, delete, install) pause at a manual confirmation gate; and touching the screen cancels the current action.
+
+Requires an ARM64 Pixel 11 or similar Android 17 device with the on-device model files installed by the user.

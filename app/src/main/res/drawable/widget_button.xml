@@ -1,0 +1,10 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="48dp" android:height="48dp"
+    android:viewportWidth="72" android:viewportHeight="72">
+    <!-- Display the center 72 units of the same wash the launcher masks. -->
+    <group android:translateX="-18" android:translateY="-18">
+        <path android:fillColor="@color/pixel_wash"
+            android:strokeWidth="1.4" android:strokeColor="#70ABDCFF"
+            android:pathData="M54,18.7a35.3,35.3 0,1 1,0,70.6a35.3,35.3 0,1 1,0,-70.6Z" />
+    </group>
+</vector>

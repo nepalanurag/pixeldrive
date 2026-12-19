@@ -1,0 +1,1 @@
+Adds Android 13 support and removes Play dependency metadata from the APK signature block.

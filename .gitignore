@@ -1,0 +1,26 @@
+.gradle/
+.kotlin/
+.idea/
+build/
+local.properties
+*.jks
+*.keystore
+*.apk
+*.aab
+*.pem
+*.p12
+.DS_Store
+*.litertlm
+
+/dist/
+
+# Freebuff desktop state and downloaded attachments
+.freebuff/
+.cloud-attachments/
+
+# Local device verification captures (screenshots and logs)
+docs/verify/
+
+# Large local assets (downloaded by scripts/download_models.sh)
+/models/
+/app/src/main/cpp/third_party/

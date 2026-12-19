@@ -1,0 +1,7 @@
+▁NEXT @next
+▁NEXT ▁VI DE O @next
+▁PRE VI OUS @previous
+▁LIKE @like
+▁PA US E @pause
+▁BACK @back
+▁ST O P @stop

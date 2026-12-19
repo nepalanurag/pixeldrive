@@ -1,0 +1,46 @@
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <string name="app_name" translatable="false">PixelDrive</string>
+    <string name="controls_name">PixelDrive Controls</string>
+    <string name="controls_wait">Connecting to PixelDrive Controls…</string>
+    <string name="controls_timeout">PixelDrive Controls didn’t connect. Tap Start to try again.</string>
+    <string name="controls_hint">Tap %1$s.\nBlocked? Return to PixelDrive.</string>
+    <string name="home_credit">No account · Runs only on this phone</string>
+    <string name="more_options">More options</string>
+    <string name="replay_setup">Replay setup</string>
+    <string name="sign_out">Reset settings</string>
+    <string name="widget_name">Start PixelDrive</string>
+    <string name="widget_description">Start an on-device PixelDrive session.</string>
+    <string name="add_widget">Add Widget to Home</string>
+    <string name="add_tile">Add to Quick Settings</string>
+    <string name="tile_already_added">PixelDrive is already in Quick Settings.</string>
+    <string name="manual_tile">Open Quick Settings, tap Edit, and add PixelDrive.</string>
+    <string name="manual_widget">Touch and hold an empty spot on your Home screen, then choose Widgets → PixelDrive → Start PixelDrive.</string>
+    <!-- The animation paints each dot independently. -->
+    <string name="connecting" tools:ignore="TypographyEllipsis">Connecting...</string>
+    <string name="listening">Listening</string>
+    <string name="voice_greeting">"Let's drive!"</string>
+    <string name="working">Working</string>
+    <string name="access">During a session, PixelDrive reads the focused window, taps, swipes and edits text on your behalf. Everything stays on this device. Return to PixelDrive and tap Stop to end control.</string>
+    <string name="meet_pip">Open the foil pouch to meet Pip</string>
+    <string name="greeting">"Hi, I'm Pip."</string>
+    <string name="enable_controls">Turn on %1$s to let PixelDrive use any apps you have installed.</string>
+    <string name="access_help_title">Did Android block PixelDrive?</string>
+    <string name="access_help">In App info, tap ⋮ and choose\n<b>Allow restricted settings</b>.</string>
+    <string name="open_app_info">Open App info</string>
+    <string name="retry_title">Back to Accessibility</string>
+    <string name="retry_help">Tap <b>PixelDrive Controls</b>, then turn on\n<b>Use PixelDrive Controls</b>.</string>
+    <string name="still_blocked">Still blocked?</string>
+    <string name="open_accessibility">Open Accessibility</string>
+    <string name="start_voice">Start PixelDrive with voice</string>
+    <string name="stop_session">Stop PixelDrive</string>
+    <string name="session_active">PixelDrive is active</string>
+    <string name="return_to_finish">Return to PixelDrive.</string>
+    <string name="pill_timeout">Max session length hit</string>
+    <string name="quick_tap_subtitle">On-device agent</string>
+    <string name="auto_confirm">3-second auto-confirm for external actions</string>
+    <string name="models_missing">On-device NPU models are not installed. Instant commands still work.</string>
+    <string name="session_ready">PixelDrive is ready</string>
+    <string name="no_network_note">No network permission is declared.</string>
+    <string name="continue_action">Continue</string>
+    <string name="pixeldrive_access_title">PixelDrive</string>
+</resources>

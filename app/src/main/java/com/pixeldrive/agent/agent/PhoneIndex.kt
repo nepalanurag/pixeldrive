@@ -1,0 +1,942 @@
+package com.pixeldrive.agent.agent
+
+import android.Manifest
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.database.ContentObserver
+import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.provider.ContactsContract
+import android.provider.Settings
+import android.util.Log
+import java.text.Normalizer
+import java.util.Locale
+import java.util.concurrent.Executors
+import kotlin.math.max
+import kotlin.math.min
+
+/** One ACTION_VIEW scheme/host pair discovered from an installed app's intent filters. */
+data class DeepLinkPattern(
+    val scheme: String,
+    val host: String? = null,
+    val activityName: String? = null,
+)
+
+/** Result of matching a URI against the local deep-link index. */
+data class DeepLinkMatch(
+    val app: PhoneApp,
+    val pattern: DeepLinkPattern,
+) {
+    val packageName: String get() = app.packageName
+    val activityName: String? get() = pattern.activityName
+}
+
+/** One launchable application indexed from PackageManager. */
+data class PhoneApp(
+    val label: String,
+    val packageName: String,
+    val activityName: String? = null,
+    val aliases: List<String> = emptyList(),
+    val deepLinks: List<DeepLinkPattern> = emptyList(),
+)
+
+/** One standard Android Settings destination indexed alongside launchable apps. */
+data class SettingsDestination(
+    val label: String,
+    val action: String,
+    val page: SettingsPage,
+    val aliases: List<String> = emptyList(),
+)
+
+enum class AppMatchKind { EXACT, FUZZY, SEMANTIC }
+
+data class AppMatch(val app: PhoneApp, val kind: AppMatchKind, val score: Float)
+
+/**
+ * Local, offline index of launchable apps and standard Android Settings pages.
+ * Names come from PackageManager.queryIntentActivities(); no app-name list is
+ * hardcoded. Resolution is literal-only: exact aliases/labels first, then
+ * high-confidence fuzzy prefix/edit matching (>= 0.80). It never calls an
+ * embedder, so unrelated commands cannot launch an app by semantic accident.
+ */
+class PhoneIndex(
+    apps: List<PhoneApp>,
+    settingsDestinations: List<SettingsDestination>,
+) {
+    val apps: List<PhoneApp> = apps
+        .filter { it.packageName.isNotBlank() && it.label.isNotBlank() }
+        .distinctBy { it.packageName }
+        .sortedBy { it.label.lowercase() }
+
+    val settingsDestinations: List<SettingsDestination> = settingsDestinations.sortedBy { it.label.lowercase() }
+
+    private val appsByPackage: Map<String, PhoneApp> = this.apps.associateBy { it.packageName }
+    private val deepLinksByScheme: Map<String, List<Pair<PhoneApp, DeepLinkPattern>>> = run {
+        val map = HashMap<String, MutableList<Pair<PhoneApp, DeepLinkPattern>>>()
+        for (app in this.apps) {
+            for (pattern in app.deepLinks) {
+                val scheme = pattern.scheme.trim().lowercase(Locale.ROOT)
+                if (scheme.isNotEmpty()) map.getOrPut(scheme) { mutableListOf() }.add(app to pattern)
+            }
+        }
+        map
+    }
+    fun appLabels(): List<String> = apps.map { it.label }.distinctBy { it.lowercase() }
+
+    /** Distinct deep-link schemes discovered for one installed package. */
+    fun deepLinkSchemesFor(packageName: String): List<String> =
+        appsByPackage[packageName]?.deepLinks
+            ?.map { it.scheme.trim().lowercase(Locale.ROOT) }
+            ?.filter { it.isNotEmpty() }
+            ?.distinct()
+            ?.sorted()
+            .orEmpty()
+
+    /**
+     * Resolves a URI against the in-RAM deep-link index. Exact hosts win over
+     * wildcard hosts, which win over scheme-only handlers. No PackageManager call.
+     */
+    fun resolveDeepLink(uri: String): DeepLinkMatch? {
+        val parsed = parseDeepLinkUri(uri) ?: return null
+        return bestDeepLinkMatch(deepLinksByScheme[parsed.scheme].orEmpty(), parsed)
+    }
+
+    /** Resolves a URI only against one package's discovered deep-link patterns. */
+    fun resolveDeepLink(uri: String, packageName: String): DeepLinkMatch? {
+        val parsed = parseDeepLinkUri(uri) ?: return null
+        val candidates = deepLinksByScheme[parsed.scheme].orEmpty()
+            .filter { it.first.packageName == packageName }
+        return bestDeepLinkMatch(candidates, parsed)
+    }
+
+    private fun bestDeepLinkMatch(
+        candidates: List<Pair<PhoneApp, DeepLinkPattern>>,
+        parsed: ParsedDeepLinkUri,
+    ): DeepLinkMatch? {
+        var best: DeepLinkMatch? = null
+        var bestScore = -1
+        for ((app, pattern) in candidates) {
+            val score = deepLinkHostScore(pattern.host, parsed.host)
+            if (score < 0) continue
+            if (score > bestScore || (score == bestScore && best != null && app.packageName < best.app.packageName)) {
+                bestScore = score
+                best = DeepLinkMatch(app, pattern)
+            }
+        }
+        return best
+    }
+
+    private data class ParsedDeepLinkUri(val scheme: String, val host: String?)
+
+    private fun parseDeepLinkUri(raw: String): ParsedDeepLinkUri? {
+        val trimmed = raw.trim()
+        val colon = trimmed.indexOf(':')
+        if (colon <= 0) return null
+        val scheme = trimmed.substring(0, colon).lowercase(Locale.ROOT)
+        if (!scheme.matches(Regex("[a-z][a-z0-9+.-]*"))) return null
+        val rest = trimmed.substring(colon + 1)
+        val host = if (rest.startsWith("//")) {
+            val authority = rest.removePrefix("//")
+                .substringBefore('/')
+                .substringBefore('?')
+                .substringBefore('#')
+            val hostPart = authority.substringAfterLast('@').substringBefore(':')
+            hostPart.lowercase(Locale.ROOT).takeIf { it.isNotBlank() }
+        } else null
+        return ParsedDeepLinkUri(scheme, host)
+    }
+
+    private fun deepLinkHostScore(patternHost: String?, uriHost: String?): Int {
+        val pattern = patternHost?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() } ?: return 1
+        if (uriHost.isNullOrBlank()) return -1
+        val host = uriHost.lowercase(Locale.ROOT)
+        if (pattern.startsWith("*.")) {
+            val suffix = pattern.removePrefix("*.")
+            return if (suffix.isNotEmpty() && host.endsWith(".$suffix")) 2 else -1
+        }
+        return if (host == pattern) 3 else -1
+    }
+
+    fun settingsFor(page: SettingsPage): SettingsDestination? =
+        settingsDestinations.firstOrNull { it.page == page }
+
+    @Suppress("UNUSED_PARAMETER")
+    fun resolveApp(
+        query: String,
+        embedder: ((String) -> FloatArray)? = null,
+        isDenied: (String) -> Boolean = { false },
+    ): AppMatch? {
+        val qNorm = normalizeQuery(query)
+        val qCompact = compact(qNorm)
+        if (qNorm.isEmpty() || qCompact.isEmpty()) return null
+        val pool = apps.filterNot { isDenied(it.packageName) }
+        if (pool.isEmpty()) return null
+
+        // 1. Exact label, alias, package name or package tail.
+        pool.firstOrNull { app ->
+            val candidates = candidateStrings(app)
+            candidates.any { cand ->
+                cand.normalized == qNorm || cand.compact == qCompact ||
+                    app.packageName.equals(query.trim(), ignoreCase = true) ||
+                    normalizeQuery(app.packageName) == qNorm
+            }
+        }?.let { return AppMatch(it, AppMatchKind.EXACT, 1f) }
+
+        // 2. High-confidence fuzzy label/alias/package matching only (>= 0.80).
+        return pool.mapNotNull { app ->
+            val best = candidateStrings(app).maxOfOrNull { cand -> fuzzyScore(qNorm, qCompact, cand) } ?: 0f
+            if (best >= FUZZY_MIN) AppMatch(app, AppMatchKind.FUZZY, best) else null
+        }.sortedWith(
+            compareByDescending<AppMatch> { it.score }.thenBy { it.app.label.length }.thenBy { it.app.label },
+        ).firstOrNull()
+    }
+
+    private data class Candidate(val normalized: String, val compact: String)
+
+    private fun candidateStrings(app: PhoneApp): List<Candidate> {
+        val strings = buildSet {
+            add(app.label)
+            addAll(app.aliases)
+            add(packageWords(app.packageName))
+            add(app.packageName.substringAfterLast('.'))
+        }
+        return strings.mapNotNull { raw ->
+            val n = normalizeQuery(raw)
+            if (n.isEmpty()) null else Candidate(n, compact(n))
+        }
+    }
+
+    private fun fuzzyScore(qNorm: String, qCompact: String, cand: Candidate): Float {
+        val cNorm = cand.normalized
+        val cCompact = cand.compact
+        if (cNorm.isEmpty() || cCompact.isEmpty()) return 0f
+        if (cNorm == qNorm || cCompact == qCompact) return 1f
+
+        // Prefix or containment on either normal or compact (space-free) forms.
+        if (qCompact.length >= 3 && cCompact.startsWith(qCompact)) return 0.88f
+        if (cCompact.length >= 3 && qCompact.startsWith(cCompact)) return 0.82f
+        if (qCompact.length >= 3 && cCompact.contains(qCompact)) return 0.80f
+
+        val qTokens = qNorm.split(' ').filter { it.isNotEmpty() }
+        val cTokens = cNorm.split(' ').filter { it.isNotEmpty() }
+        if (qTokens.isNotEmpty() && cTokens.isNotEmpty()) {
+            val hits = qTokens.count { it in cTokens }
+            if (hits == qTokens.size) return 0.86f
+        }
+
+        // Typo tolerance via normalized Levenshtein similarity on compact strings.
+        val distance = levenshtein(qCompact, cCompact)
+        val similarity = 1f - distance.toFloat() / max(qCompact.length, cCompact.length)
+        return if (similarity >= FUZZY_MIN) similarity else 0f
+    }
+
+    companion object {
+        private const val TAG = "PixelDriveApps"
+        private const val MAX_DEEP_LINKS_PER_APP = 64
+        private const val FUZZY_MIN = 0.80f
+
+        @Volatile private var cached: PhoneIndex? = null
+        private val refreshExecutor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "phone-index-refresh").apply { isDaemon = true }
+        }
+
+        /** Builds the index off the main thread so app startup is never blocked by discovery. */
+        fun warmAsync(context: Context) {
+            val app = context.applicationContext
+            runCatching { refreshExecutor.execute { runCatching { refresh(app) } } }
+        }
+
+        /** Rebuilds after a package change without blocking the broadcast receiver. */
+        fun refreshAsync(context: Context) = warmAsync(context)
+
+        /** Returns the singleton index, building it from PackageManager on first use. */
+        fun get(context: Context): PhoneIndex {
+            cached?.let { return it }
+            synchronized(this) {
+                cached?.let { return it }
+                val built = build(AndroidPhoneIndexSource(context.applicationContext))
+                cached = built
+                return built
+            }
+        }
+
+        /** Rebuilds the index after a package install/remove/update. */
+        fun refresh(context: Context): PhoneIndex =
+            refresh(AndroidPhoneIndexSource(context.applicationContext))
+
+        /** Shared refresh path; tests supply a pure [PhoneIndexSource]. */
+        internal fun refresh(source: PhoneIndexSource): PhoneIndex {
+            synchronized(this) {
+                val built = build(source)
+                cached = built
+                return built
+            }
+        }
+
+        internal fun cachedForTest(): PhoneIndex? = cached
+
+        internal fun clearCacheForTest() {
+            synchronized(this) { cached = null }
+        }
+
+        internal fun build(source: PhoneIndexSource): PhoneIndex {
+            val appsByPackage = LinkedHashMap<String, PhoneApp>()
+            for (entry in source.launcherApps()) {
+                val pkg = entry.packageName
+                if (pkg.isBlank()) continue
+                val appLabel = source.applicationLabel(pkg)
+                val label = appLabel.ifEmpty { entry.label }.ifEmpty { pkg }
+                val existing = appsByPackage[pkg]
+                if (existing == null || (existing.label == pkg && label != pkg)) {
+                    appsByPackage[pkg] = PhoneApp(
+                        label = label.take(64),
+                        packageName = pkg,
+                        activityName = entry.activityName,
+                        aliases = commonAliases(label, pkg),
+                    )
+                }
+            }
+            // Discover ACTION_VIEW deep links locally and attach them to each app.
+            val deepLinks = runCatching { discoverDeepLinks(source, appsByPackage) }.getOrElse { error ->
+                Log.w(TAG, "Deep-link discovery skipped: ${error.javaClass.simpleName}: ${error.message}")
+                emptyMap()
+            }
+            for ((pkg, patterns) in deepLinks) {
+                val existing = appsByPackage[pkg]
+                if (existing != null) {
+                    appsByPackage[pkg] = existing.copy(deepLinks = patterns)
+                } else {
+                    val label = source.applicationLabel(pkg).ifEmpty { pkg }
+                    appsByPackage[pkg] = PhoneApp(
+                        label = label.take(64),
+                        packageName = pkg,
+                        aliases = commonAliases(label, pkg),
+                        deepLinks = patterns,
+                    )
+                }
+            }
+            val index = PhoneIndex(appsByPackage.values.toList(), defaultSettings())
+            Log.i(
+                TAG,
+                "PhoneIndex built apps=${index.apps.size} settings=${index.settingsDestinations.size} " +
+                    "deepLinks=${index.apps.sumOf { it.deepLinks.size }}",
+            )
+            return index
+        }
+
+        private fun discoverDeepLinks(
+            source: PhoneIndexSource,
+            apps: Map<String, PhoneApp>,
+        ): Map<String, List<DeepLinkPattern>> {
+            val queryUris = DeepLinkDiscoveryRules.queryUris(apps.values)
+            val out = HashMap<String, MutableList<DeepLinkPattern>>()
+            // Query each category separately: Android requires every intent category
+            // to exist in the filter, so a BROWSABLE-only or DEFAULT-only filter must
+            // still be discovered.
+            for (queryUri in queryUris) {
+                val fallbackScheme = queryUri.substringBefore(':').lowercase(Locale.ROOT)
+                val fallbackHost = if (queryUri.contains("://")) {
+                    queryUri.substringAfter("://").substringBefore('/').substringBefore('?')
+                        .lowercase(Locale.ROOT).takeIf { it.isNotBlank() }
+                } else null
+                for (category in DeepLinkDiscoveryRules.CATEGORY_VARIANTS) {
+                    for (activity in source.resolveDeepLink(queryUri, category)) {
+                        val pkg = activity.packageName
+                        if (pkg.isBlank()) continue
+                        val matches = DeepLinkDiscoveryRules.parseFilter(
+                            activity.filter, fallbackScheme, fallbackHost,
+                        )
+                        for (match in matches) {
+                            val pattern = DeepLinkPattern(match.scheme, match.host, activity.activityName)
+                            val list = out.getOrPut(pkg) { mutableListOf() }
+                            if (list.size >= MAX_DEEP_LINKS_PER_APP) continue
+                            if (list.none {
+                                    it.scheme == pattern.scheme && it.host == pattern.host &&
+                                        it.activityName == pattern.activityName
+                                }
+                            ) list.add(pattern)
+                        }
+                    }
+                }
+            }
+            return out.mapValues { (_, list) ->
+                list.sortedWith(compareBy<DeepLinkPattern> { it.scheme }.thenBy { it.host ?: "" })
+                    .take(MAX_DEEP_LINKS_PER_APP)
+            }
+        }
+
+        internal fun defaultSettings(): List<SettingsDestination> = listOf(
+            SettingsDestination("Wi-Fi", Settings.ACTION_WIFI_SETTINGS, SettingsPage.WIFI, listOf("wifi", "wi-fi", "wireless", "internet")),
+            SettingsDestination("Bluetooth", Settings.ACTION_BLUETOOTH_SETTINGS, SettingsPage.BLUETOOTH, listOf("bluetooth")),
+            SettingsDestination("Display", Settings.ACTION_DISPLAY_SETTINGS, SettingsPage.DISPLAY, listOf("display", "screen", "brightness")),
+            SettingsDestination("Sound", Settings.ACTION_SOUND_SETTINGS, SettingsPage.SOUND, listOf("sound", "volume", "speaker")),
+            SettingsDestination("Battery", Intent.ACTION_POWER_USAGE_SUMMARY, SettingsPage.BATTERY, listOf("battery", "battery usage")),
+            SettingsDestination("Battery saver", Settings.ACTION_BATTERY_SAVER_SETTINGS, SettingsPage.BATTERY_SAVER, listOf("battery saver", "power saving")),
+            SettingsDestination("Apps", Settings.ACTION_APPLICATION_SETTINGS, SettingsPage.APPS, listOf("apps", "applications", "app info")),
+            SettingsDestination("Settings", Settings.ACTION_SETTINGS, SettingsPage.GENERAL, listOf("settings", "system settings", "preferences")),
+            SettingsDestination("Location", Settings.ACTION_LOCATION_SOURCE_SETTINGS, SettingsPage.LOCATION, listOf("location", "gps", "location services")),
+            SettingsDestination("Security", Settings.ACTION_SECURITY_SETTINGS, SettingsPage.SECURITY, listOf("security", "lock screen")),
+            SettingsDestination("Accessibility", Settings.ACTION_ACCESSIBILITY_SETTINGS, SettingsPage.ACCESSIBILITY, listOf("accessibility")),
+            SettingsDestination("About phone", Settings.ACTION_DEVICE_INFO_SETTINGS, SettingsPage.ABOUT_PHONE, listOf("about phone", "about device", "device info")),
+            SettingsDestination("Data usage", Settings.ACTION_DATA_USAGE_SETTINGS, SettingsPage.DATA_USAGE, listOf("data usage", "mobile data", "network usage")),
+            SettingsDestination("Night display", Settings.ACTION_NIGHT_DISPLAY_SETTINGS, SettingsPage.NIGHT_DISPLAY, listOf("night display", "night light", "blue light")),
+            SettingsDestination("NFC", Settings.ACTION_NFC_SETTINGS, SettingsPage.NFC, listOf("nfc")),
+        )
+
+        /**
+         * Builds common spoken aliases from the label and package name only.
+         * The generic keyword rules map standard Android app concepts (camera,
+         * clock, photos, messages, maps, camera, browser) to any matching app.
+         */
+        /** True when the query exactly names a visible control, so a row tap must win over app launch. */
+        fun isExactVisibleRow(query: String, visibleLabel: String?): Boolean {
+            if (visibleLabel.isNullOrBlank()) return false
+            val q = normalizeQuery(query)
+            return q.isNotEmpty() && q == normalizeQuery(visibleLabel)
+        }
+
+        internal fun commonAliases(label: String, packageName: String): List<String> {
+            val out = linkedSetOf<String>()
+            fun add(raw: String) {
+                val normalized = normalizeQuery(raw)
+                if (normalized.isNotEmpty()) out.add(normalized)
+            }
+            add(label)
+            add(label.replace(Regex("(?i)\\b(?:google|samsung|android|official|mobile|app)\\b"), " ").trim())
+            add(packageWords(packageName))
+            add(packageName.substringAfterLast('.'))
+            val haystack = listOf(label, packageName).joinToString(" ").lowercase()
+            val keywordAliases = listOf(
+                "camera" to listOf("camera", "cam"),
+                "camcorder" to listOf("camera", "camcorder"),
+                "clock" to listOf("clock", "alarm", "timer"),
+                "photo" to listOf("photos", "photo", "gallery"),
+                "gallery" to listOf("gallery", "photos", "photo"),
+                "map" to listOf("maps", "map", "navigation"),
+                "message" to listOf("messages", "message", "messaging", "sms", "texts"),
+                "sms" to listOf("messages", "message", "sms"),
+                "phone" to listOf("phone", "dialer"),
+                "dialer" to listOf("dialer", "phone"),
+                "setting" to listOf("settings", "settings app"),
+                "calendar" to listOf("calendar", "events"),
+                "contact" to listOf("contacts", "people"),
+                "calculator" to listOf("calculator", "calc"),
+                "file" to listOf("files", "file manager", "documents"),
+                "browser" to listOf("browser", "internet"),
+                "chrome" to listOf("browser", "chrome"),
+                "music" to listOf("music", "music player"),
+                "youtube" to listOf("youtube", "videos"),
+                "instagram" to listOf("instagram", "insta"),
+                "whatsapp" to listOf("whatsapp", "whats app"),
+                "spotify" to listOf("spotify", "music"),
+            )
+            for ((needle, aliases) in keywordAliases) {
+                if (haystack.contains(needle)) aliases.forEach(::add)
+            }
+            return out.toList()
+        }
+
+        private fun packageWords(packageName: String): String =
+            packageName.substringAfterLast('.')
+                .replace(Regex("(?<=[a-z0-9])(?=[A-Z])"), " ")
+                .replace(Regex("[_\\-.]+"), " ")
+                .trim()
+
+        private fun normalizeQuery(raw: String): String {
+            val stripped = raw.trim().lowercase()
+                .replace(Regex("\\b(?:the|app|application|please|open|launch|start)\\b"), " ")
+            return stripped.replace(Regex("[^a-z0-9]+"), " ").trim()
+        }
+
+        private fun compact(value: String): String = value.replace(" ", "")
+
+        private fun levenshtein(a: String, b: String): Int {
+            if (a == b) return 0
+            if (a.isEmpty()) return b.length
+            if (b.isEmpty()) return a.length
+            var prev = IntArray(b.length + 1) { it }
+            var cur = IntArray(b.length + 1)
+            for (i in 1..a.length) {
+                cur[0] = i
+                for (j in 1..b.length) {
+                    val cost = if (a[i - 1] == b[j - 1]) 0 else 1
+                    cur[j] = min(min(cur[j - 1] + 1, prev[j] + 1), prev[j - 1] + cost)
+                }
+                val tmp = prev
+                prev = cur
+                cur = tmp
+            }
+            return prev[b.length]
+        }
+    }
+}
+
+/** Android PackageManager adapter for [PhoneIndexSource]. */
+private class AndroidPhoneIndexSource(context: Context) : PhoneIndexSource {
+    private val pm = context.packageManager
+
+    override fun launcherApps(): List<LauncherAppEntry> {
+        val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        @Suppress("DEPRECATION")
+        val resolved = runCatching { pm.queryIntentActivities(launcher, 0) }.getOrDefault(emptyList())
+        return resolved.mapNotNull { ri ->
+            val info = ri.activityInfo ?: return@mapNotNull null
+            val pkg = info.packageName ?: return@mapNotNull null
+            if (pkg.isBlank()) return@mapNotNull null
+            val appLabel = applicationLabel(pkg)
+            val activityLabel = runCatching { ri.loadLabel(pm).toString().trim() }.getOrNull().orEmpty()
+            LauncherAppEntry(pkg, info.name, appLabel.ifEmpty { activityLabel }.ifEmpty { pkg })
+        }
+    }
+
+    override fun applicationLabel(packageName: String): String = runCatching {
+        pm.getApplicationLabel(pm.getApplicationInfo(packageName, 0)).toString().trim()
+    }.getOrNull().orEmpty()
+
+    override fun resolveDeepLink(queryUri: String, category: String): List<ResolvedDeepLinkActivity> {
+        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(queryUri)).addCategory(category)
+        @Suppress("DEPRECATION")
+        val resolved = runCatching {
+            pm.queryIntentActivities(intent, PackageManager.GET_RESOLVED_FILTER)
+        }.getOrDefault(emptyList())
+        return resolved.mapNotNull { ri ->
+            val info = ri.activityInfo ?: return@mapNotNull null
+            val pkg = info.packageName ?: return@mapNotNull null
+            if (pkg.isBlank()) return@mapNotNull null
+            val filter = ri.filter
+            val rawFilter = if (filter == null) null else {
+                val schemes = mutableListOf<String?>()
+                val schemeIt = filter.schemesIterator()
+                if (schemeIt != null) {
+                    while (schemeIt.hasNext()) schemes.add(schemeIt.next())
+                }
+                val authorities = mutableListOf<RawDeepLinkAuthority>()
+                val authorityIt = filter.authoritiesIterator()
+                if (authorityIt != null) {
+                    while (authorityIt.hasNext()) {
+                        val entry = authorityIt.next() ?: continue
+                        val host = entry.host
+                        val wildcard = host?.startsWith(".") == true || host?.startsWith("*.") == true || runCatching {
+                            val scheme = schemes.firstOrNull { !it.isNullOrBlank() }
+                                ?.trim()?.lowercase(Locale.ROOT) ?: "https"
+                            val bare = host?.removePrefix("*.")?.trimStart('.').orEmpty()
+                            bare.isNotEmpty() && filter.hasDataAuthority(Uri.parse("$scheme://probe.$bare"))
+                        }.getOrDefault(false)
+                        authorities.add(RawDeepLinkAuthority(host, wildcard))
+                    }
+                }
+                RawDeepLinkFilter(schemes, authorities)
+            }
+            ResolvedDeepLinkActivity(pkg, info.name, rawFilter)
+        }
+    }
+}
+
+/** One contact kept in RAM for STT biasing and dial/SMS/email resolution. */
+data class ContactRecord(
+    val displayName: String,
+    val number: String? = null,
+    val email: String? = null,
+)
+
+/**
+ * In-RAM contact snapshot. No disk cache and no network: names come from the
+ * local ContactsContract provider only when READ_CONTACTS is granted.
+ */
+class ContactIndex(val contacts: List<ContactRecord> = emptyList()) {
+    fun displayNames(): List<String> = contacts
+        .map { it.displayName }
+        .filter { it.isNotBlank() }
+        .distinctBy { normalize(it) }
+
+    fun resolve(query: String): ContactRecord? {
+        val q = normalize(query)
+        if (q.isEmpty()) return null
+        val qTokens = q.split(' ').filter { it.isNotEmpty() }
+        var best: ContactRecord? = null
+        var bestScore = 0
+        for (contact in contacts) {
+            val score = resolveScore(contact, q, qTokens)
+            if (score > bestScore) {
+                bestScore = score
+                best = contact
+            }
+        }
+        return best
+    }
+
+    /** Resolves a recipient only when the best contact match is unique (no score tie). */
+    fun resolveUnique(query: String): ContactRecord? {
+        val q = normalize(query)
+        if (q.isEmpty()) return null
+        val qTokens = q.split(' ').filter { it.isNotEmpty() }
+        var best: ContactRecord? = null
+        var bestScore = 0
+        var tied = false
+        for (contact in contacts) {
+            val score = resolveScore(contact, q, qTokens)
+            if (score > bestScore) {
+                bestScore = score
+                best = contact
+                tied = false
+            } else if (score > 0 && score == bestScore) {
+                tied = true
+            }
+        }
+        return if (bestScore > 0 && !tied) best else null
+    }
+
+    private fun resolveScore(contact: ContactRecord, q: String, qTokens: List<String>): Int {
+        val n = normalize(contact.displayName)
+        if (n.isEmpty()) return 0
+        val nTokens = n.split(' ').filter { it.isNotEmpty() }
+        return when {
+            n == q -> 100
+            n.startsWith("$q ") -> 80
+            qTokens.isNotEmpty() && qTokens.all { it in nTokens } -> 70
+            n.contains(q) -> 60
+            q.contains(n) -> 50
+            else -> 0
+        }
+    }
+
+    private fun prefixMatchScore(contact: ContactRecord, q: String, qTokens: List<String>): Int {
+        val n = normalize(contact.displayName)
+        if (n.isEmpty()) return 0
+        val nTokens = n.split(' ').filter { it.isNotEmpty() }
+        return when {
+            n == q -> 100
+            n.startsWith("$q ") -> 80
+            qTokens.isNotEmpty() && qTokens.all { it in nTokens } -> 70
+            else -> 0
+        }
+    }
+
+    fun phone(contact: String): String? {
+        val raw = contact.trim()
+        if (raw.isEmpty()) return null
+        if (looksLikePhone(raw)) return raw
+        return resolveUnique(raw)?.number
+    }
+
+    fun email(contact: String): String? {
+        val raw = contact.trim()
+        if (raw.isEmpty()) return null
+        if (raw.contains("@")) return raw
+        return resolveUnique(raw)?.email
+    }
+
+    /** Splits "Sam Carter hello there" into the longest uniquely matching contact and the rest. */
+    fun longestPrefixMatch(text: String): Pair<ContactRecord, String>? {
+        val words = text.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+        if (words.isEmpty() || contacts.isEmpty()) return null
+        val maxWords = contacts.maxOfOrNull { normalize(it.displayName).split(' ').size }
+            ?.coerceIn(1, 6) ?: 1
+        for (n in minOf(maxWords, words.size) downTo 1) {
+            val candidate = words.take(n).joinToString(" ")
+            val q = normalize(candidate)
+            if (q.isEmpty()) continue
+            val qTokens = q.split(' ').filter { it.isNotEmpty() }
+            var best: ContactRecord? = null
+            var bestScore = 0
+            var tied = false
+            for (contact in contacts) {
+                val score = prefixMatchScore(contact, q, qTokens)
+                if (score > bestScore) {
+                    bestScore = score
+                    best = contact
+                    tied = false
+                } else if (score > 0 && score == bestScore) {
+                    tied = true
+                }
+            }
+            if (bestScore > 0) {
+                if (tied) return null
+                val match = best ?: return null
+                return match to words.drop(n).joinToString(" ")
+            }
+        }
+        return null
+    }
+
+    companion object {
+        val EMPTY = ContactIndex(emptyList())
+
+        internal fun normalize(raw: String): String {
+            val folded = Normalizer.normalize(raw, Normalizer.Form.NFD)
+                .replace(Regex("\\p{M}+"), "")
+            return folded.lowercase(Locale.ROOT)
+                .replace(Regex("[^\\p{L}\\p{N}]+"), " ")
+                .trim()
+        }
+
+        private fun looksLikePhone(raw: String): Boolean =
+            Regex("""^[+\d][\d\s\-()]{4,}$""").matches(raw)
+    }
+}
+
+/** Loads and refreshes the in-RAM contact snapshot; never prompts for permission. */
+object ContactStore {
+    private const val TAG = "PixelDriveApps"
+    private const val MAX_CONTACTS = 100
+
+    @Volatile private var cached: ContactIndex? = null
+    @Volatile private var dirty = true
+    @Volatile private var observerRegistered = false
+    private val lock = Any()
+    private val executor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "contact-cache").apply { isDaemon = true }
+    }
+
+    fun hasPermission(context: Context): Boolean =
+        context.checkSelfPermission(Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED
+
+    /** Returns the cached snapshot, loading it on first use when permission is granted. */
+    fun get(context: Context): ContactIndex {
+        if (!hasPermission(context)) return ContactIndex.EMPTY
+        cached?.let { if (!dirty) return it }
+        return synchronized(lock) {
+            if (!hasPermission(context)) return ContactIndex.EMPTY
+            cached?.let { if (!dirty) return it }
+            val loaded = load(context)
+            cached = loaded
+            dirty = false
+            loaded
+        }
+    }
+
+    /** Non-blocking RAM snapshot for the fast path; null when no load has completed yet. */
+    fun snapshot(context: Context): ContactIndex? {
+        if (!hasPermission(context)) return ContactIndex.EMPTY
+        return cached
+    }
+
+    /** Force-reloads contacts; call on session start or after a contacts change. */
+    fun refresh(context: Context): ContactIndex {
+        if (!hasPermission(context)) {
+            cached = ContactIndex.EMPTY
+            dirty = false
+            return ContactIndex.EMPTY
+        }
+        return synchronized(lock) {
+            val loaded = load(context)
+            cached = loaded
+            dirty = false
+            loaded
+        }
+    }
+
+    fun refreshAsync(context: Context) {
+        if (!hasPermission(context)) return
+        val app = context.applicationContext
+        runCatching { executor.execute { runCatching { refresh(app) } } }
+    }
+
+    fun invalidate() {
+        dirty = true
+    }
+
+    /** Refreshes the cache when the local contacts provider changes. */
+    fun registerObserver(context: Context) {
+        if (observerRegistered) return
+        synchronized(lock) {
+            if (observerRegistered) return
+            val app = context.applicationContext
+            val observer = object : ContentObserver(Handler(Looper.getMainLooper())) {
+                override fun onChange(selfChange: Boolean) {
+                    dirty = true
+                    if (hasPermission(app)) refreshAsync(app)
+                }
+            }
+            runCatching {
+                app.contentResolver.registerContentObserver(ContactsContract.Contacts.CONTENT_URI, true, observer)
+            }
+            observerRegistered = true
+        }
+    }
+
+    internal fun resetForTest() {
+        synchronized(lock) {
+            cached = null
+            dirty = true
+        }
+    }
+
+    private fun load(context: Context): ContactIndex {
+        if (!hasPermission(context)) return ContactIndex.EMPTY
+        val resolver = context.contentResolver
+        data class Row(val id: Long, val name: String, val starred: Int, val times: Int)
+        val rows = mutableListOf<Row>()
+        runCatching {
+            val projection = arrayOf(
+                ContactsContract.Contacts._ID,
+                ContactsContract.Contacts.DISPLAY_NAME,
+                ContactsContract.Contacts.STARRED,
+                ContactsContract.Contacts.TIMES_CONTACTED,
+            )
+            resolver.query(
+                ContactsContract.Contacts.CONTENT_URI,
+                projection,
+                "${ContactsContract.Contacts.DISPLAY_NAME} IS NOT NULL AND ${ContactsContract.Contacts.DISPLAY_NAME} != ''",
+                null,
+                null,
+            )?.use { c ->
+                val idIdx = c.getColumnIndex(ContactsContract.Contacts._ID)
+                val nameIdx = c.getColumnIndex(ContactsContract.Contacts.DISPLAY_NAME)
+                val starIdx = c.getColumnIndex(ContactsContract.Contacts.STARRED)
+                val timesIdx = c.getColumnIndex(ContactsContract.Contacts.TIMES_CONTACTED)
+                while (c.moveToNext() && rows.size < 1000) {
+                    if (idIdx < 0 || nameIdx < 0) continue
+                    val name = c.getString(nameIdx)?.replace(Regex("\\s+"), " ")?.trim().orEmpty()
+                    if (name.isEmpty()) continue
+                    rows.add(
+                        Row(
+                            id = c.getLong(idIdx),
+                            name = name.take(64),
+                            starred = if (starIdx >= 0) c.getInt(starIdx) else 0,
+                            times = if (timesIdx >= 0) c.getInt(timesIdx) else 0,
+                        )
+                    )
+                }
+            }
+        }
+        val top = rows
+            .sortedWith(
+                compareByDescending<Row> { it.starred > 0 }
+                    .thenByDescending { it.times }
+                    .thenBy { it.name.lowercase(Locale.ROOT) }
+            )
+            .take(MAX_CONTACTS)
+        val phones = mutableMapOf<Long, String>()
+        val emails = mutableMapOf<Long, String>()
+        if (top.isNotEmpty()) {
+            val ids = top.map { it.id }
+            val placeholders = ids.joinToString(",") { "?" }
+            val args = ids.map { it.toString() }.toTypedArray()
+            runCatching {
+                resolver.query(
+                    ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                    arrayOf(
+                        ContactsContract.CommonDataKinds.Phone.CONTACT_ID,
+                        ContactsContract.CommonDataKinds.Phone.NUMBER,
+                    ),
+                    "${ContactsContract.CommonDataKinds.Phone.CONTACT_ID} IN ($placeholders)",
+                    args,
+                    null,
+                )?.use { c ->
+                    val idIdx = c.getColumnIndex(ContactsContract.CommonDataKinds.Phone.CONTACT_ID)
+                    val numIdx = c.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
+                    while (c.moveToNext()) {
+                        if (idIdx < 0 || numIdx < 0) continue
+                        val id = c.getLong(idIdx)
+                        val number = c.getString(numIdx)?.trim().orEmpty()
+                        if (number.isNotEmpty() && !phones.containsKey(id)) phones[id] = number
+                    }
+                }
+            }
+            runCatching {
+                resolver.query(
+                    ContactsContract.CommonDataKinds.Email.CONTENT_URI,
+                    arrayOf(
+                        ContactsContract.CommonDataKinds.Email.CONTACT_ID,
+                        ContactsContract.CommonDataKinds.Email.ADDRESS,
+                    ),
+                    "${ContactsContract.CommonDataKinds.Email.CONTACT_ID} IN ($placeholders)",
+                    args,
+                    null,
+                )?.use { c ->
+                    val idIdx = c.getColumnIndex(ContactsContract.CommonDataKinds.Email.CONTACT_ID)
+                    val addrIdx = c.getColumnIndex(ContactsContract.CommonDataKinds.Email.ADDRESS)
+                    while (c.moveToNext()) {
+                        if (idIdx < 0 || addrIdx < 0) continue
+                        val id = c.getLong(idIdx)
+                        val address = c.getString(addrIdx)?.trim().orEmpty()
+                        if (address.isNotEmpty() && !emails.containsKey(id)) emails[id] = address
+                    }
+                }
+            }
+        }
+        val contacts = top.map { ContactRecord(it.name, phones[it.id], emails[it.id]) }
+        Log.i(TAG, "Contact cache loaded contacts=${contacts.size}")
+        return ContactIndex(contacts)
+    }
+}
+
+/** Pure view-id tail humanizer used by accessibility nodes without text/description. */
+object AccessibilityLabels {
+    private val genericViewIds = setOf(
+        "icon", "image", "img", "view", "item", "layout", "container", "root", "content",
+        "group", "list", "recycler", "cell", "parent", "child", "widget", "button",
+    )
+
+    fun humanizeViewId(viewId: String?): String? {
+        val raw = viewId?.trim().orEmpty()
+        if (raw.isEmpty()) return null
+        val tail = raw.substringAfterLast('/').substringAfterLast(':')
+        if (tail.isEmpty()) return null
+        val spaced = tail
+            .replace(Regex("(?<=[a-z0-9])(?=[A-Z])"), " ")
+            .replace(Regex("(?<=[A-Z])(?=[A-Z][a-z])"), " ")
+            .replace(Regex("[_\\-.]+"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .lowercase()
+        if (spaced.isEmpty() || spaced.all { it.isDigit() }) return null
+        if (spaced in genericViewIds) return null
+        return spaced.take(64)
+    }
+}
+
+/** Pure helpers for generic list navigation synonyms ("open the first one", "next"). */
+object ListNavigation {
+    private val chromeLabels = setOf(
+        "back", "navigate up", "up", "close", "cancel", "clear", "clear query", "more options",
+        "menu", "overflow menu", "options", "search", "search settings", "profile", "account",
+        "settings", "filter", "sort", "share", "favorite", "favorites", "directions", "layers",
+        "home", "explore", "saved", "tabs", "mic", "voice search", "open navigation drawer",
+        "navigation drawer", "map type", "my location", "recenter", "current location",
+        "recents", "recent apps", "see all", "show all", "select", "edit", "done",
+    )
+
+    private val nextControlLabels = setOf(
+        "next", "next one", "next item", "next page", "next photo", "next picture", "next button",
+        "forward", "forward button", "arrow forward",
+    )
+
+    private val prevControlLabels = setOf(
+        "previous", "previous one", "previous item", "previous page", "previous photo", "previous picture",
+        "previous button", "prev", "prev button",
+    )
+
+    enum class NextGesture { VERTICAL_FORWARD, HORIZONTAL_FORWARD }
+
+    private fun norm(label: String): String =
+        label.lowercase().replace(Regex("\\s*\\[[^\\]]*]\\s*$"), "").replace(Regex("[^a-z0-9]+"), " ").trim()
+
+    fun isChromeLabel(label: String): Boolean = norm(label) in chromeLabels
+
+    fun isNextControlLabel(label: String): Boolean = norm(label) in nextControlLabels
+
+    fun isPrevControlLabel(label: String): Boolean = norm(label) in prevControlLabels
+
+    /** Picks the first real content row/thumbnail after excluding app-bar chrome and edits. */
+    fun pickFirst(nodes: List<PickNode>): PickNode? =
+        nodes.asSequence()
+            .filter { it.kind == "tap" }
+            .filter { it.label.isNotBlank() && !isChromeLabel(it.label) }
+            .sortedWith(compareBy<PickNode> { it.bounds.top }.thenBy { it.bounds.left })
+            .firstOrNull()
+
+    /** Chooses a vertical scroll for lists/grids and a horizontal swipe for single-item viewers. */
+    fun nextGesture(nodes: List<PickNode>, verticalFeed: Boolean = false): NextGesture {
+        if (verticalFeed) return NextGesture.VERTICAL_FORWARD
+        val content = nodes.filter {
+            it.kind == "tap" && it.label.isNotBlank() && !isChromeLabel(it.label) && !isNextControlLabel(it.label)
+        }
+        val rowBuckets = content.map { it.bounds.centerY / 80 }.distinct().size
+        return if (content.size >= 4 && rowBuckets >= 3) NextGesture.VERTICAL_FORWARD
+        else NextGesture.HORIZONTAL_FORWARD
+    }
+}
