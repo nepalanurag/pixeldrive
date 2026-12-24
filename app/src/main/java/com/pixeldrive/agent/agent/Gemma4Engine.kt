@@ -27,9 +27,14 @@ internal object Gemma4SharedEngine {
     private const val CACHE_SUBDIR = "litertlm-gemma4"
 
     private val lock = Any()
+    private val hookLock = Any()
+    private val beforeReleaseHooks = mutableListOf<Pair<Any, () -> Unit>>()
     private var engine: Engine? = null
     private var loadedPath: String? = null
 
+    /** Monotonically increasing counter incremented on every engine load or release. */
+    @Volatile var generation: Long = 0L
+        private set
     @Volatile var backendName: String? = null
         private set
     @Volatile var visionBackendName: String? = null
@@ -40,6 +45,24 @@ internal object Gemma4SharedEngine {
         private set
     @Volatile var lastError: String? = null
         private set
+
+    /**
+     * Register a callback invoked strictly before the native [Engine] is closed.
+     * Callbacks must NOT acquire [Gemma4SharedEngine]'s lock or re-enter [ensureEngine].
+     */
+    fun registerBeforeRelease(owner: Any, callback: () -> Unit) = synchronized(hookLock) {
+        beforeReleaseHooks.removeAll { it.first === owner }
+        beforeReleaseHooks.add(owner to callback)
+    }
+
+    fun unregisterBeforeRelease(owner: Any) = synchronized(hookLock) {
+        beforeReleaseHooks.removeAll { it.first === owner }
+    }
+
+    private fun runBeforeReleaseHooks() {
+        val hooks = synchronized(hookLock) { beforeReleaseHooks.map { it.second } }
+        hooks.forEach { runCatching { it() } }
+    }
 
     fun ensureEngine(file: File, nativeLibraryDir: String, cacheDir: File): Engine? = synchronized(lock) {
         val existing = engine
@@ -65,6 +88,7 @@ internal object Gemma4SharedEngine {
             candidate.initialize()
             engine = candidate
             loadedPath = file.absolutePath
+            generation++
             backendName = "NPU"
             visionBackendName = "NPU"
             visionBackendFallback = false
@@ -94,6 +118,7 @@ internal object Gemma4SharedEngine {
             candidate.initialize()
             engine = candidate
             loadedPath = file.absolutePath
+            generation++
             backendName = "NPU"
             visionBackendName = "GPU"
             visionBackendFallback = true
@@ -135,8 +160,12 @@ internal object Gemma4SharedEngine {
 
     private fun releaseLocked() {
         val old = engine
+        if (old != null) {
+            runBeforeReleaseHooks()
+        }
         engine = null
         loadedPath = null
+        generation++
         if (old != null) {
             Log.i(TAG, "LiteRT-LM Gemma 4 E2B engine released")
             runCatching { old.close() }

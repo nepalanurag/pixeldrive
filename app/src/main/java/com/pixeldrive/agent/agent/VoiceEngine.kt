@@ -5,8 +5,11 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioFormat
 import android.media.AudioManager
+import android.media.AudioPlaybackConfiguration
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.Build
@@ -14,6 +17,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -113,6 +117,12 @@ class VoiceEngine internal constructor(
     private val localeProvider: () -> String = {
         context?.let { AgentSettings.sttLocale(it) } ?: AgentSettings.LOCALE_EN_IN
     },
+    private val cachedLocaleProvider: () -> String? = {
+        context?.let { AgentSettings.cachedSttLocale(it) }
+    },
+    private val cachedLocaleSaver: (String) -> Unit = { tag ->
+        context?.let { AgentSettings.setCachedSttLocale(it, tag) }
+    },
     private val contactRefresh: () -> Unit = {
         context?.let { runCatching { ContactStore.refreshAsync(it) } }
     },
@@ -129,9 +139,12 @@ class VoiceEngine internal constructor(
     private val pipeJobFactory: ((CommandPipeSession, VoiceRecognizer, Long, Long) -> Job)? = null,
     private val sdkInt: Int = Build.VERSION.SDK_INT,
     private val main: MainPoster = HandlerMainPoster(),
+    private val playbackTracker: MediaPlaybackTracker = MediaPlaybackTracker(clock = { SystemClock.uptimeMillis() }),
+    private val onMediaStateChanged: (Boolean) -> Unit = {},
 ) : AutoCloseable {
     interface Callback {
         fun onKeyword(keyword: String)
+        fun onWakeWord(wakeWord: WakeWord) {}
         fun onSpeechActivity()
         fun onStatus(status: String)
         /** Text from the system on-device recognizer. */
@@ -140,13 +153,14 @@ class VoiceEngine internal constructor(
         fun onPartialTranscript(text: String) {}
     }
 
-    enum class Mode { NONE, BLIND_KWS, COMMAND }
+    enum class Mode { NONE, BLIND_KWS, WAKE_KWS, COMMAND }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var job: Job? = null
     @Volatile private var loopGeneration = 0L
     @Volatile private var mode = Mode.NONE
-    private var spotter: KeywordSpotter? = null
+    private var wakeSpotter: KeywordSpotter? = null
+    private var blindSpotter: KeywordSpotter? = null
     private var commandAudio: AudioRecord? = null
     private var audioEffects: AudioEffectSession? = null
     private val commandAudioOwner = Any()
@@ -180,20 +194,118 @@ class VoiceEngine internal constructor(
     @Volatile private var pipeFinalDelivered = false
     @Volatile private var lastPartialText = ""
     private var partialCommit: Runnable? = null
+    @Volatile private var lastReportedMediaActive = false
+    @Volatile private var explicitVoiceSession = false
+    private var audioFocusRequest: AudioFocusRequest? = null
+    private var audioFocusHeld = false
+    private val playbackCallback: AudioManager.AudioPlaybackCallback? =
+        if (sdkInt >= Build.VERSION_CODES.O && audioManager != null) {
+            object : AudioManager.AudioPlaybackCallback() {
+                override fun onPlaybackConfigChanged(configs: MutableList<AudioPlaybackConfiguration>) {
+                    val hasMedia = configs.any { cfg ->
+                        val usage = runCatching { cfg.audioAttributes.usage }.getOrDefault(AudioAttributes.USAGE_UNKNOWN)
+                        MediaPlaybackTracker.isMediaUsage(usage)
+                    }
+                    val prev = lastReportedMediaActive
+                    playbackTracker.onCallbackState(hasMedia)
+                    val nowActive = playbackTracker.isEffectivelyActive(fallbackActive = isMusicActiveRaw())
+                    lastReportedMediaActive = nowActive
+                    if (prev != nowActive) {
+                        Log.i("PixelDriveVoice", "Speaker media playback active=$nowActive (callback=$hasMedia)")
+                        onMediaStateChanged(nowActive)
+                    }
+                }
+            }
+        } else null
 
     init {
         AgentModels.nativeHooks.bind(ModelSlot.KWS, this) { releaseKwsNative() }
+        val cb = playbackCallback
+        val am = audioManager
+        if (cb != null && am != null) {
+            runCatching {
+                am.registerAudioPlaybackCallback(cb, Handler(Looper.getMainLooper()))
+                val initial = am.activePlaybackConfigurations.any { cfg ->
+                    val usage = runCatching { cfg.audioAttributes.usage }.getOrDefault(AudioAttributes.USAGE_UNKNOWN)
+                    MediaPlaybackTracker.isMediaUsage(usage)
+                }
+                playbackTracker.onCallbackState(initial)
+                lastReportedMediaActive = playbackTracker.isEffectivelyActive(fallbackActive = isMusicActiveRaw())
+            }
+        }
     }
 
     /** Test/diagnostic hooks for KWS native model lifecycle. */
-    fun kwsLoaded(): Boolean = spotter != null
-    fun prepareKwsForTest(): Boolean = runCatching { ensureSpotter(); spotter != null }.getOrDefault(false)
+    fun kwsLoaded(): Boolean = wakeSpotter != null || blindSpotter != null
+    fun prepareKwsForTest(): Boolean = runCatching { ensureSpotter(wakeOnly = true); wakeSpotter != null }.getOrDefault(false)
 
     fun currentMode(): Mode = mode
+    internal fun currentEffectiveLocaleForTest(): String = effectiveLocale
     fun isPaused(): Boolean = paused
     fun isUsingAudioSourcePipe(): Boolean = usingAudioSourcePipe
 
-    private fun isMusicActive(): Boolean = runCatching { audioManager?.isMusicActive == true }.getOrDefault(false)
+    private fun isMusicActiveRaw(): Boolean = runCatching { audioManager?.isMusicActive == true }.getOrDefault(false)
+
+    private fun isHeadsetConnected(): Boolean = runCatching {
+        audioManager?.getDevices(AudioManager.GET_DEVICES_OUTPUTS)?.any { isHeadsetType(it.type) } == true
+    }.getOrDefault(false)
+
+    fun setExplicitVoiceSession(active: Boolean) {
+        explicitVoiceSession = active
+    }
+
+    /** True while USAGE_MEDIA / USAGE_GAME / USAGE_UNKNOWN playback is active or within the sticky post-media cooldown. */
+    fun isSpeakerMediaActive(): Boolean {
+        val active = playbackTracker.isEffectivelyActive(fallbackActive = isMusicActiveRaw())
+        lastReportedMediaActive = active
+        return active
+    }
+
+    private fun isMusicActive(): Boolean = isSpeakerMediaActive()
+
+    /** Request transient audio focus so playing video pauses/ducks while capturing the user's command. */
+    fun requestCommandAudioFocus(): Boolean {
+        val am = audioManager ?: return false
+        if (audioFocusHeld) return true
+        val ok = if (sdkInt >= Build.VERSION_CODES.O) {
+            val req = audioFocusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                .setAcceptsDelayedFocusGain(false)
+                .setWillPauseWhenDucked(true)
+                .setOnAudioFocusChangeListener { }
+                .build()
+                .also { audioFocusRequest = it }
+            runCatching { am.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED }.getOrDefault(false)
+        } else {
+            @Suppress("DEPRECATION")
+            runCatching {
+                am.requestAudioFocus(null, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT) ==
+                    AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            }.getOrDefault(false)
+        }
+        audioFocusHeld = ok
+        Log.i("PixelDriveVoice", "AudioFocus transient requested granted=$ok")
+        return ok
+    }
+
+    /** Abandon transient audio focus immediately after final transcript, cancel, or silence timeout. */
+    fun abandonCommandAudioFocus() {
+        if (!audioFocusHeld) return
+        audioFocusHeld = false
+        val am = audioManager ?: return
+        if (sdkInt >= Build.VERSION_CODES.O) {
+            audioFocusRequest?.let { runCatching { am.abandonAudioFocusRequest(it) } }
+        } else {
+            @Suppress("DEPRECATION")
+            runCatching { am.abandonAudioFocus(null) }
+        }
+        Log.i("PixelDriveVoice", "AudioFocus transient abandoned")
+    }
 
     private fun hasMicPermission(): Boolean = micPermission()
 
@@ -208,7 +320,7 @@ class VoiceEngine internal constructor(
         paused = false
         audioSourceFallbackTried = false
         pipeTimeoutStreak = 0
-        effectiveLocale = localeProvider()
+        effectiveLocale = cachedLocaleProvider()?.takeIf { it.isNotBlank() } ?: localeProvider()
         localeFallbackTried = false
         contactRefresh()
         if (!systemSttAvailable()) {
@@ -432,7 +544,7 @@ class VoiceEngine internal constructor(
                     pipeTimeoutStreak = 0
                     Log.w(
                         "PixelDriveVoice",
-                        "System STT pipe saw speech energy but no transcript for $SttAudioSourcePolicy.PIPE_TIMEOUT_FALLBACK_COUNT timeouts; falling back to standard mic input",
+                        "System STT pipe saw speech energy but no transcript for ${SttAudioSourcePolicy.PIPE_TIMEOUT_FALLBACK_COUNT} timeouts; falling back to standard mic input",
                     )
                     stopCommandPipe()
                     stopSystemRecognizer()
@@ -441,6 +553,9 @@ class VoiceEngine internal constructor(
                 }
                 stopCommandPipe()
                 if (error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS) {
+                    stopSystemRecognizer()
+                    mode = Mode.NONE
+                    commAudio.release(commandAudioOwner)
                     callback.onStatus("Microphone permission is required.")
                     return
                 }
@@ -451,13 +566,24 @@ class VoiceEngine internal constructor(
                     if (fallback != effectiveLocale) {
                         Log.w("PixelDriveVoice", "System STT locale=$effectiveLocale unavailable (error=$error); retrying locale=$fallback")
                         effectiveLocale = fallback
+                        runCatching { cachedLocaleSaver(fallback) }
                         scheduleSystemRestart(generation, 60L)
                         return
                     }
                 }
                 Log.w("PixelDriveVoice", "System STT error=$error locale=$effectiveLocale")
-                val delayMs = if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY) 300L else 120L
-                scheduleSystemRestart(generation, delayMs)
+                when (error) {
+                    SpeechRecognizer.ERROR_SERVER_DISCONNECTED,
+                    SpeechRecognizer.ERROR_CLIENT -> {
+                        stopSystemRecognizer()
+                        scheduleSystemRestart(generation, 250L)
+                    }
+                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> {
+                        runCatching { systemRecognizer?.cancel() }
+                        scheduleSystemRestart(generation, 300L)
+                    }
+                    else -> scheduleSystemRestart(generation, 120L)
+                }
             }
             override fun onPartialResults(partialResults: Bundle?) {
                 if (token != listenerToken || loopGeneration != generation || mode != Mode.COMMAND || paused) return
@@ -490,7 +616,10 @@ class VoiceEngine internal constructor(
                         "PixelDriveVoice",
                         "System STT -> ${chosen.take(120)} (final partial, biasing=${activeBiasing.size})",
                     )
-                    if (chosen.isNotEmpty()) callback.onTranscript(chosen)
+                    if (chosen.isNotEmpty()) {
+                        if (MediaSpeechGuard.isValidUtterance(chosen)) callback.onTranscript(chosen)
+                        else Log.d("PixelDriveVoice", "Dropped sub-threshold partial fragment '${chosen.take(24)}'")
+                    }
                     scheduleSystemRestart(generation, 60L)
                 }
             }
@@ -511,12 +640,16 @@ class VoiceEngine internal constructor(
                 callback.onSpeechActivity()
                 if (text.isNotEmpty()) {
                     pipeTimeoutStreak = 0
-                    val source = if (usedPartial) "partial fallback" else "${candidates.size} results"
-                    Log.i(
-                        "PixelDriveVoice",
-                        "System STT -> ${text.take(120)} ($source, biasing=${activeBiasing.size})",
-                    )
-                    callback.onTranscript(text)
+                    if (MediaSpeechGuard.isValidUtterance(text)) {
+                        val source = if (usedPartial) "partial fallback" else "${candidates.size} results"
+                        Log.i(
+                            "PixelDriveVoice",
+                            "System STT -> ${text.take(120)} ($source, biasing=${activeBiasing.size})",
+                        )
+                        callback.onTranscript(text)
+                    } else {
+                        Log.d("PixelDriveVoice", "Dropped sub-threshold transcript '${text.take(24)}'")
+                    }
                 }
                 scheduleSystemRestart(generation, 60L)
             }
@@ -551,7 +684,10 @@ class VoiceEngine internal constructor(
                 "System STT -> ${chosen.take(120)} (end-of-speech partial, biasing=${activeBiasing.size})",
             )
             callback.onSpeechActivity()
-            if (chosen.isNotEmpty()) callback.onTranscript(chosen)
+            if (chosen.isNotEmpty()) {
+                if (MediaSpeechGuard.isValidUtterance(chosen)) callback.onTranscript(chosen)
+                else Log.d("PixelDriveVoice", "Dropped sub-threshold end-of-speech fragment '${chosen.take(24)}'")
+            }
             scheduleSystemRestart(generation, 60L)
         }
         partialCommit = commit
@@ -583,6 +719,7 @@ class VoiceEngine internal constructor(
         paused = true
         cancelPartialCommit()
         stopCommandPipe()
+        abandonCommandAudioFocus()
         commAudio.release(commandAudioOwner)
         systemRestart?.let { main.removeCallbacks(it) }
         systemRestart = null
@@ -615,6 +752,10 @@ class VoiceEngine internal constructor(
 
     private fun scheduleSystemRestart(generation: Long, delayMs: Long) {
         if (loopGeneration != generation || mode != Mode.COMMAND || paused) return
+        if (MediaSpeechGuard.shouldUseWakeOnly(isSpeakerMediaActive(), isHeadsetConnected(), explicitVoiceSession)) {
+            Log.i("PixelDriveVoice", "Skipping STT restart while speaker media is active (wake-word-only mode)")
+            return
+        }
         scheduleSystemRestartMain(generation, delayMs)
     }
 
@@ -666,7 +807,15 @@ class VoiceEngine internal constructor(
         else main.post { stopSystemRecognizer() }
     }
 
-    fun startBlindKws(): Boolean {
+    fun startBlindKws(): Boolean = startKwsMode(Mode.BLIND_KWS, wakeOnly = false, "Hands-free keywords ready")
+
+    /**
+     * Wake-word-only listening while speaker media is active (strictly "hey pixel" / "pixel").
+     * Never keeps continuous SpeechRecognizer STT hot over video dialogue.
+     */
+    fun startWakeKws(): Boolean = startKwsMode(Mode.WAKE_KWS, wakeOnly = true, "Say \"Hey Pixel\" or tap")
+
+    private fun startKwsMode(targetMode: Mode, wakeOnly: Boolean, readyStatus: String): Boolean {
         if (!hasMicPermission()) {
             callback.onStatus("Microphone permission is required.")
             return false
@@ -674,21 +823,22 @@ class VoiceEngine internal constructor(
         stopLoop()
         val generation = ++loopGeneration
         paused = false
-        mode = Mode.BLIND_KWS
+        mode = targetMode
         val owner = Any()
         job = scope.launch {
             val acquired = runCatching { AgentModels.residency.acquire(ModelSlot.KWS) != null }.getOrDefault(false)
             if (!acquired) {
                 callback.onStatus("Keyword spotter unavailable.")
-                if (loopGeneration == generation && mode == Mode.BLIND_KWS) mode = Mode.NONE
+                if (loopGeneration == generation && mode == targetMode) mode = Mode.NONE
                 return@launch
             }
             var recorder: AudioRecord? = null
             try {
-                ensureSpotter()
-                recorder = newRecorder(owner)
+                val kwsEngine = ensureSpotter(wakeOnly = wakeOnly)
+                // Passive WAKE_KWS avoids MODE_IN_COMMUNICATION so Spatial Audio does not glitch.
+                recorder = newRecorder(owner, useCommAudio = !wakeOnly)
                 commandAudio = recorder
-                runKwsLoop(recorder)
+                runKwsLoop(kwsEngine, recorder, targetMode, wakeOnly, readyStatus)
             } catch (_: Throwable) {
                 callback.onStatus("Keyword spotter unavailable.")
             } finally {
@@ -698,9 +848,9 @@ class VoiceEngine internal constructor(
                     runCatching { recorder.release() }
                     if (commandAudio == null) releaseAudioEffects()
                 }
-                commAudio.release(owner)
+                if (!wakeOnly) commAudio.release(owner)
                 runCatching { AgentModels.residency.release(ModelSlot.KWS) }
-                if (loopGeneration == generation && mode == Mode.BLIND_KWS) mode = Mode.NONE
+                if (loopGeneration == generation && mode == targetMode) mode = Mode.NONE
             }
         }
         return true
@@ -708,6 +858,7 @@ class VoiceEngine internal constructor(
 
     fun stop() {
         stopLoop()
+        abandonCommandAudioFocus()
         paused = false
         mode = Mode.NONE
     }
@@ -729,7 +880,7 @@ class VoiceEngine internal constructor(
     }
 
     @SuppressLint("MissingPermission")
-    private fun buildRecorder(): AudioRecord {
+    private fun buildRecorder(useVoiceCommunication: Boolean = true): AudioRecord {
         if (!hasMicPermission()) throw SecurityException("RECORD_AUDIO permission is required")
         val minBuf = AudioRecord.getMinBufferSize(
             SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
@@ -740,31 +891,36 @@ class VoiceEngine internal constructor(
             .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
             .build()
         return AudioRecord.Builder()
-            // VOICE_COMMUNICATION enables the platform echo canceller and noise suppressor.
-            .setAudioSource(MediaRecorder.AudioSource.VOICE_COMMUNICATION)
+            // VOICE_COMMUNICATION enables platform AEC for command/blind modes; MIC avoids Spatial Audio glitch in passive wake mode.
+            .setAudioSource(
+                if (useVoiceCommunication) MediaRecorder.AudioSource.VOICE_COMMUNICATION
+                else MediaRecorder.AudioSource.MIC
+            )
             .setAudioFormat(fmt)
             .setBufferSizeInBytes(minBuf * 2)
             .build()
     }
 
     /** Creates, attaches AEC/NS and starts a recorder for keyword spotting. */
-    private fun newRecorder(owner: Any): AudioRecord {
-        commAudio.acquire(owner)
+    private fun newRecorder(owner: Any, useCommAudio: Boolean = true): AudioRecord {
+        if (useCommAudio) commAudio.acquire(owner)
         val recorder = try {
-            buildRecorder()
+            buildRecorder(useVoiceCommunication = useCommAudio)
         } catch (t: Throwable) {
-            commAudio.release(owner)
+            if (useCommAudio) commAudio.release(owner)
             throw t
         }
         try {
             releaseAudioEffects()
-            val session = attachAudioEffects(recorder)
-            audioEffects = session
+            if (useCommAudio) {
+                val session = attachAudioEffects(recorder)
+                audioEffects = session
+            }
             recorder.startRecording()
         } catch (t: Throwable) {
             releaseAudioEffects()
             runCatching { recorder.release() }
-            commAudio.release(owner)
+            if (useCommAudio) commAudio.release(owner)
             throw t
         }
         return recorder
@@ -921,8 +1077,11 @@ class VoiceEngine internal constructor(
         return if (samples == 0) 0.0 else sqrt(sum / samples)
     }
 
-    private fun ensureSpotter() {
-        if (spotter != null) return
+    private fun ensureSpotter(wakeOnly: Boolean): KeywordSpotter {
+        if (wakeOnly) wakeSpotter?.let { return it } else blindSpotter?.let { return it }
+        val file = if (wakeOnly) KWS_WAKE_KEYWORDS else KWS_KEYWORDS
+        val score = if (wakeOnly) KwsLoopPolicy.WAKE_SCORE else KwsLoopPolicy.BLIND_SCORE
+        val threshold = if (wakeOnly) KwsLoopPolicy.WAKE_THRESHOLD else KwsLoopPolicy.BLIND_THRESHOLD
         val config = KeywordSpotterConfig(
             featConfig = FeatureConfig(sampleRate = SAMPLE_RATE, featureDim = 80),
             modelConfig = OnlineModelConfig(
@@ -937,24 +1096,35 @@ class VoiceEngine internal constructor(
                 debug = false,
             ),
             maxActivePaths = 4,
-            keywordsFile = KWS_KEYWORDS,
-            keywordsScore = 1.5f,
-            keywordsThreshold = 0.25f,
+            keywordsFile = file,
+            keywordsScore = score,
+            keywordsThreshold = threshold,
             numTrailingBlanks = 1,
         )
         val ctx = context ?: error("Context required for keyword spotter")
-        spotter = KeywordSpotter(assetManager = ctx.assets, config = config)
+        val created = KeywordSpotter(assetManager = ctx.assets, config = config)
+        if (wakeOnly) wakeSpotter = created else blindSpotter = created
+        Log.i(
+            "PixelDriveVoice",
+            "KWS loaded mode=${if (wakeOnly) "WAKE_KWS" else "BLIND_KWS"} file=$file score=$score threshold=$threshold",
+        )
+        return created
     }
 
-    /** Runs in BLIND_KWS mode: continuous keyword spotting with zero screenshots. */
-    private suspend fun runKwsLoop(recorder: AudioRecord) {
-        val engine = spotter ?: return
+    /** Runs in BLIND_KWS or WAKE_KWS mode: continuous keyword spotting with zero screenshots. */
+    private suspend fun runKwsLoop(
+        engine: KeywordSpotter,
+        recorder: AudioRecord,
+        targetMode: Mode,
+        wakeOnly: Boolean,
+        readyStatus: String,
+    ) {
         val stream = engine.createStream()
         val chunk = ShortArray(1600)
         val samples = FloatArray(chunk.size)
-        callback.onStatus("Hands-free keywords ready")
+        callback.onStatus(readyStatus)
         try {
-            while (mode == Mode.BLIND_KWS && currentCoroutineContextActive()) {
+            while (mode == targetMode && currentCoroutineContextActive()) {
                 val n = recorder.read(chunk, 0, chunk.size)
                 if (n <= 0) continue
                 var energy = 0.0
@@ -963,17 +1133,30 @@ class VoiceEngine internal constructor(
                     samples[i] = v
                     energy += (v * v).toDouble()
                 }
-                if (sqrt(energy / n) > 0.02) callback.onSpeechActivity()
+                if (!wakeOnly && sqrt(energy / n) > 0.02) callback.onSpeechActivity()
                 stream.acceptWaveform(if (n == samples.size) samples else samples.copyOf(n), SAMPLE_RATE)
                 while (engine.isReady(stream)) {
                     engine.decode(stream)
                     val result = engine.getResult(stream)
-                    val matched = if (result.keyword.isNotBlank()) BlindAppPolicy.parseKwsOutput(result.keyword) else null
-                    if (matched != null) {
-                        callback.onSpeechActivity()
-                        callback.onKeyword(matched.name.lowercase())
+                    // Keep transducer state intact across chunks; reset and break ONLY on a hit.
+                    if (KwsLoopPolicy.shouldResetAndBreak(result.keyword)) {
+                        engine.reset(stream)
+                        if (wakeOnly) {
+                            val wake = BlindAppPolicy.parseWakeWord(result.keyword)
+                            if (wake != null) {
+                                Log.i("PixelDriveVoice", "Wake word detected: $wake")
+                                callback.onSpeechActivity()
+                                callback.onWakeWord(wake)
+                            }
+                        } else {
+                            val matched = BlindAppPolicy.parseKwsOutput(result.keyword)
+                            if (matched != null) {
+                                callback.onSpeechActivity()
+                                callback.onKeyword(matched.name.lowercase())
+                            }
+                        }
+                        break
                     }
-                    engine.reset(stream)
                 }
             }
         } finally {
@@ -994,8 +1177,14 @@ class VoiceEngine internal constructor(
     }
 
     override fun close() {
+        val cb = playbackCallback
+        val am = audioManager
+        if (cb != null && am != null && sdkInt >= Build.VERSION_CODES.O) {
+            runCatching { am.unregisterAudioPlaybackCallback(cb) }
+        }
         stopLoop()
         stopSystemStt()
+        abandonCommandAudioFocus()
         paused = false
         mode = Mode.NONE
         releaseAudio()
@@ -1006,8 +1195,10 @@ class VoiceEngine internal constructor(
     }
 
     private fun releaseKwsNative() {
-        runCatching { spotter?.release() }
-        spotter = null
+        runCatching { wakeSpotter?.release() }
+        runCatching { blindSpotter?.release() }
+        wakeSpotter = null
+        blindSpotter = null
     }
 
     companion object {
@@ -1017,7 +1208,8 @@ class VoiceEngine internal constructor(
         private const val KWS_DECODER = KWS_DIR + "decoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx"
         private const val KWS_JOINER = KWS_DIR + "joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx"
         private const val KWS_TOKENS = KWS_DIR + "tokens.txt"
-        private const val KWS_KEYWORDS = KWS_DIR + "keywords.txt"
+        const val KWS_KEYWORDS = KWS_DIR + "keywords.txt"
+        const val KWS_WAKE_KEYWORDS = KWS_DIR + "wake_keywords.txt"
     }
 }
 
@@ -1115,6 +1307,51 @@ object SttAudioSourcePolicy {
 }
 
 /**
+ * Sticky media-playback tracker backed by AudioPlaybackCallback (USAGE_MEDIA,
+ * USAGE_GAME, USAGE_UNKNOWN) plus isMusicActive fallback. Holds true for
+ * [cooldownMs] after playback stops so brief silent cuts, pauses, or Reel/Short
+ * transitions never open a false-trigger gap.
+ */
+class MediaPlaybackTracker(
+    val cooldownMs: Long = POST_MEDIA_COOLDOWN_MS,
+    private val clock: () -> Long = { SystemClock.uptimeMillis() },
+) {
+    @Volatile private var callbackActive = false
+    @Volatile private var lastActiveAtMs = Long.MIN_VALUE
+
+    fun onCallbackState(active: Boolean, nowMs: Long = clock()) {
+        callbackActive = active
+        if (active) lastActiveAtMs = nowMs
+    }
+
+    fun isPlayingNow(fallbackActive: Boolean = false): Boolean = callbackActive || fallbackActive
+
+    fun isEffectivelyActive(fallbackActive: Boolean = false, nowMs: Long = clock()): Boolean {
+        if (callbackActive || fallbackActive) {
+            lastActiveAtMs = nowMs
+            return true
+        }
+        if (lastActiveAtMs == Long.MIN_VALUE) return false
+        val elapsed = nowMs - lastActiveAtMs
+        return elapsed in 0 until cooldownMs
+    }
+
+    fun reset() {
+        callbackActive = false
+        lastActiveAtMs = Long.MIN_VALUE
+    }
+
+    companion object {
+        const val POST_MEDIA_COOLDOWN_MS = 2_800L
+
+        fun isMediaUsage(usage: Int): Boolean =
+            usage == AudioAttributes.USAGE_MEDIA ||
+                usage == AudioAttributes.USAGE_GAME ||
+                usage == AudioAttributes.USAGE_UNKNOWN
+    }
+}
+
+/**
  * Pure speaker-bleed policy for voice transcripts while media plays on the phone
  * speaker. Un-prefixed speech is dropped unless it is an explicit confirmation
  * reply (with a pending gate) or an explicit stop/close assistant command.
@@ -1124,14 +1361,38 @@ object MediaSpeechGuard {
         """^(?:hey\s+pixel|okay\s+pixel|ok\s+pixel|pixel)\b[\s,:\-]*(.*)$""",
         RegexOption.IGNORE_CASE,
     )
-
+    private val fillerFragments = setOf("uh", "um", "umm", "er", "ah", "hmm", "hm", "oh", "eh", "mm")
     private val pendingReplies = setOf("yes", "no", "cancel", "stop")
     private val explicitClose = setOf("stop assistant", "close assistant")
 
     fun shouldFilter(isMusicActive: Boolean, headsetConnected: Boolean): Boolean =
         isMusicActive && !headsetConnected
 
-    fun shouldKeepSessionAlive(isMusicActive: Boolean): Boolean = isMusicActive
+    /** Stop continuous SpeechRecognizer STT during speaker media playback. */
+    @Suppress("UNUSED_PARAMETER")
+    fun shouldKeepSessionAlive(isMusicActive: Boolean): Boolean = false
+
+    /** Switch to wake-word-only listening when speaker media is active without explicit invocation. */
+    fun shouldUseWakeOnly(
+        speakerMediaActive: Boolean,
+        headsetConnected: Boolean,
+        explicitlyInvoked: Boolean = false,
+    ): Boolean = speakerMediaActive && !headsetConnected && !explicitlyInvoked
+
+    /** Rejects empty, punctuation-only, or 0-word ambient noise fragments before routing. */
+    fun isValidUtterance(raw: String): Boolean {
+        val cleaned = raw.lowercase(Locale.ROOT).replace(Regex("[^a-z0-9\\s]"), " ")
+            .replace(Regex("\\s+"), " ").trim()
+        if (cleaned.isEmpty()) return false
+        val words = cleaned.split(' ').filter { it.isNotEmpty() }
+        if (words.isEmpty()) return false
+        if (words.size == 1) {
+            val w = words[0]
+            if (w in fillerFragments) return false
+            if (w.length < 2 && w.none { it.isDigit() }) return false
+        }
+        return true
+    }
 
     /** True when a live partial transcript may be shown on the overlay. */
     fun shouldShowPartial(
@@ -1219,7 +1480,7 @@ object TranscriptReranker {
                 if (biasTokens.isEmpty()) continue
                 if (norm == bias) {
                     score += 3.0
-                } else if (bias.length >= 4 && (norm.contains(bias) || bias.contains(norm))) {
+                } else if (norm.isNotEmpty() && bias.length >= 4 && (norm.contains(bias) || bias.contains(norm))) {
                     score += 2.0
                 } else {
                     val hits = biasTokens.count { it in tokens }
@@ -1229,5 +1490,126 @@ object TranscriptReranker {
             candidate to score
         }
         return scored.sortedWith(compareByDescending<Pair<String, Double>> { it.second }.thenBy { cleaned.indexOf(it.first) }).first().first
+    }
+}
+
+/** Pure policy for sherpa-onnx KWS stream resets and passive idle stay-alive. */
+object KwsLoopPolicy {
+    const val WAKE_SCORE = 2.0f
+    const val WAKE_THRESHOLD = 0.18f
+    const val BLIND_SCORE = 1.5f
+    const val BLIND_THRESHOLD = 0.25f
+
+    /** Only reset and break out of the transducer decode loop on an actual keyword hit. */
+    fun shouldResetAndBreak(keyword: String): Boolean = keyword.isNotBlank()
+
+    /** Keeps passive wake-word listening alive past 12 s quiet timeout unless quick-tap auto-dismiss is set. */
+    fun shouldKeepIdleWakeAlive(isWakeKws: Boolean, autoDismissOnSilence: Boolean): Boolean =
+        isWakeKws && !autoDismissOnSilence
+}
+
+/** Idle voice-mode policy: WAKE_KWS by default unless user enabled open-mic or is in an active follow-up window. */
+object WakeWordIdlePolicy {
+    const val FOLLOW_UP_WINDOW_MS = 7_000L
+
+    fun shouldUseWakeOnly(
+        openMicDefault: Boolean,
+        speakerMediaActive: Boolean,
+        headsetConnected: Boolean,
+        explicitlyInvoked: Boolean,
+        followUpActive: Boolean,
+    ): Boolean {
+        if (explicitlyInvoked || followUpActive) return false
+        if (speakerMediaActive && !headsetConnected) return true
+        return !openMicDefault
+    }
+}
+
+/**
+ * Drops long declarative ambient room chatter during active STT windows (for example
+ * "Your computer takes around 400" or "It's because I do not like the outside") while
+ * passing commands, questions, short fragments, carry-over phrases, and app/UI targets.
+ */
+object AmbientChatterGate {
+    private val wakePrefix = Regex("""^(?:hey|ok|okay)\s+pixel\b|^pixel\b""", RegexOption.IGNORE_CASE)
+    private val chatterOpener = Regex(
+        """^(?:it'?s\s+because|i\s+think|i\s+don'?t|i\s+do\s+not|i\s+didn'?t|you\s+know|your\s+computer|he\s+said|she\s+said|they\s+said|we\s+are|we\s+were|that'?s\s+why|because\s+i)\b""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val questionStarter = setOf(
+        "what", "what's", "whats", "which", "who", "where", "when", "why", "how",
+        "is", "are", "can", "could", "would", "will", "do", "does", "did", "am",
+    )
+    private val strongVerbs = setOf(
+        "open", "launch", "start", "close", "exit", "quit", "tap", "click", "press", "hit",
+        "select", "choose", "pick", "pause", "resume", "skip", "stop", "mute", "unmute",
+        "turn", "toggle", "switch", "enable", "disable", "flip", "capture", "shoot", "snap",
+        "record", "delete", "remove", "trash", "erase", "send", "reply", "call", "dial", "ring",
+        "email", "mail", "navigate", "drive", "directions", "find", "look", "show", "view", "see",
+        "read", "check", "tell", "summarize", "summarise", "explain", "describe", "translate",
+        "set", "create", "add", "schedule", "remind", "scroll", "swipe", "refresh", "reload",
+        "lock", "screenshot", "type", "write", "enter", "input", "buy", "purchase", "order",
+        "clear", "pay", "transfer", "install", "uninstall", "share", "copy", "paste", "download", "upload",
+        "bookmark", "unlike", "follow", "repost", "retweet", "zoom", "back", "home",
+        "timer", "alarm", "flashlight", "torch", "volume", "louder", "quieter", "brightness",
+        "silent", "vibrate", "battery", "charging", "wifi", "wi-fi", "bluetooth", "nfc", "dark",
+        "camera", "selfie", "settings", "next", "previous", "prev", "first", "second", "third",
+    )
+    private val navPhrase = Regex("""\b(?:go\s+(?:back|home|to\s+(?:settings|wi-?fi|bluetooth|display|battery|home))|come\s+back)\b""")
+    private val ambiguousVerbs = setOf("like", "message", "text", "post", "tweet", "play", "search")
+    private val nonImperativePrev = setOf(
+        "is", "was", "were", "are", "not", "don't", "dont", "do", "my", "his", "her", "their", "our", "your", "the", "a", "an",
+    )
+    private val takeTargets = setOf("photo", "picture", "pic", "selfie", "shot", "video", "screenshot")
+    private val carryOverPhrases = Regex(
+        """^(?:(?:and\s+)?(?:this|that)\s+one\s+(?:as\s+well|too|also)|same\s+thing|do\s+(?:it|that)\s+again|repeat\s+(?:it|that))$""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    fun isLikelyChatter(
+        raw: String,
+        installedAppLabels: List<String> = emptyList(),
+        screenLabels: List<String> = emptyList(),
+    ): Boolean {
+        val cleaned = raw.trim().lowercase(Locale.ROOT)
+            .replace(Regex("[^a-z0-9'\\s-]"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        if (cleaned.isEmpty()) return true
+        if (wakePrefix.containsMatchIn(cleaned)) return false
+        if (carryOverPhrases.matches(cleaned)) return false
+        val words = cleaned.split(' ').filter { it.isNotEmpty() }
+        // Keep short utterances (1-3 words) so single words like "Slip" still get Ask("What do you mean?").
+        if (words.size <= 3) return false
+        if (chatterOpener.containsMatchIn(cleaned)) return true
+        // Questions and polite requests pass immediately.
+        if (words[0] in questionStarter && (cleaned.contains("battery") || cleaned.contains("charging") ||
+                cleaned.contains("version") || cleaned.contains("screen") || cleaned.contains("capital") ||
+                words[0] in setOf("can", "could", "would", "what", "what's", "whats", "where", "who", "how", "which", "when", "why") ||
+                raw.trim().endsWith("?"))
+        ) {
+            return false
+        }
+        // "take" counts as a command only with a phone capture/nav object (drops "take yourself some relief...").
+        if ("take" in words && words.any { it in takeTargets }) return false
+        if (navPhrase.containsMatchIn(cleaned)) return false
+        if (words.any { it in strongVerbs }) return false
+        for (i in words.indices) {
+            val w = words[i]
+            if (w in ambiguousVerbs) {
+                val prev = if (i > 0) words[i - 1] else null
+                if (prev == null || prev !in nonImperativePrev) return false
+            }
+        }
+        // Allow utterances explicitly naming an installed app or visible UI target.
+        for (label in installedAppLabels) {
+            val norm = label.lowercase(Locale.ROOT).trim()
+            if (norm.length >= 3 && Regex("""\b${Regex.escape(norm)}\b""").containsMatchIn(cleaned)) return false
+        }
+        for (label in screenLabels) {
+            val norm = label.lowercase(Locale.ROOT).trim()
+            if (norm.length >= 4 && Regex("""\b${Regex.escape(norm)}\b""").containsMatchIn(cleaned)) return false
+        }
+        return true
     }
 }

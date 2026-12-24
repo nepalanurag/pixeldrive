@@ -61,22 +61,31 @@ class SkillStore private constructor(context: Context) :
     }
 
     override fun save(skill: Skill) {
-        enforceQuota(addingBytes = SkillPruner.estimateBytes(skill))
-        val values = valuesFor(skill)
-        writableDatabase.insertWithOnConflict("skills", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val delta = (SkillPruner.estimateBytes(skill) - sizeOf(skill.skillId)).coerceAtLeast(0L)
+            enforceQuota(addingBytes = delta, excludeSkillId = skill.skillId)
+            db.insertWithOnConflict("skills", null, valuesFor(skill), SQLiteDatabase.CONFLICT_REPLACE)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
     }
 
     /** Atomic patch for self-healing: steps k..n and compiled_version_code update together. */
     override fun update(skill: Skill) {
-        enforceQuota(addingBytes = 0L)
-        writableDatabase.beginTransaction()
+        val db = writableDatabase
+        db.beginTransaction()
         try {
+            val delta = (SkillPruner.estimateBytes(skill) - sizeOf(skill.skillId)).coerceAtLeast(0L)
+            enforceQuota(addingBytes = delta, excludeSkillId = skill.skillId)
             val values = valuesFor(skill)
-            val updated = writableDatabase.update("skills", values, "skill_id = ?", arrayOf(skill.skillId))
-            if (updated == 0) writableDatabase.insertOrThrow("skills", null, values)
-            writableDatabase.setTransactionSuccessful()
+            val updated = db.update("skills", values, "skill_id = ?", arrayOf(skill.skillId))
+            if (updated == 0) db.insertOrThrow("skills", null, values)
+            db.setTransactionSuccessful()
         } finally {
-            writableDatabase.endTransaction()
+            db.endTransaction()
         }
     }
 
@@ -99,7 +108,16 @@ class SkillStore private constructor(context: Context) :
     /** Runs the pure pruning policy and deletes the chosen rows. */
     fun prune(installedPackages: Set<String>): PruneDecision {
         val decision = SkillPruner.plan(all(), installedPackages, sizeOf = { sizeOf(it.skillId) })
-        for (id in decision.deleteIds) delete(id)
+        if (decision.deleteIds.isNotEmpty()) {
+            val db = writableDatabase
+            db.beginTransaction()
+            try {
+                for (id in decision.deleteIds) delete(id)
+                db.setTransactionSuccessful()
+            } finally {
+                db.endTransaction()
+            }
+        }
         return decision
     }
 
@@ -112,13 +130,30 @@ class SkillStore private constructor(context: Context) :
         }?.map { it.name } ?: emptyList()
     }
 
-    private fun enforceQuota(addingBytes: Long) {
-        val current = totalBytes()
+    private fun enforceQuota(addingBytes: Long, excludeSkillId: String? = null) {
+        var current = totalBytes()
         if (current + addingBytes <= SkillPruner.HARD_CAP_BYTES) return
         // Drop lowest-utility LRU entries until under the soft limit.
-        for (skill in all().sortedBy { it.lastUsedAt }) {
-            if (totalBytes() + addingBytes <= SkillPruner.SOFT_LIMIT_BYTES) break
-            delete(skill.skillId)
+        val victims = mutableListOf<Pair<String, Long>>()
+        readableDatabase.query(
+            "skills",
+            arrayOf("skill_id", "bytes"),
+            null,
+            null,
+            null,
+            null,
+            "last_used_at ASC",
+        ).use { c ->
+            while (c.moveToNext()) {
+                val id = c.getString(0)
+                if (id == excludeSkillId) continue
+                victims.add(id to c.getLong(1))
+            }
+        }
+        for ((id, bytes) in victims) {
+            if (current + addingBytes <= SkillPruner.SOFT_LIMIT_BYTES) break
+            delete(id)
+            current = (current - bytes).coerceAtLeast(0L)
         }
     }
 

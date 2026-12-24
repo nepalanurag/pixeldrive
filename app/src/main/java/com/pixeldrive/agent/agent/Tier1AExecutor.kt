@@ -41,8 +41,17 @@ class Tier1AExecutor(
                 Result(true, "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})")
             InstantCommand.BatteryLevel -> {
                 val bm = context.getSystemService(BatteryManager::class.java)
-                val pct = bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1
-                if (pct in 0..100) Result(true, "Battery is at $pct%") else Result(false, "Battery level is not available.")
+                val sticky = context.registerReceiver(null, android.content.IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+                val rawLevel = sticky?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+                val rawScale = sticky?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+                val pctFromIntent = if (rawLevel >= 0 && rawScale > 0) (rawLevel * 100) / rawScale else -1
+                val pct = (bm?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY) ?: -1)
+                    .takeIf { it in 0..100 } ?: pctFromIntent
+                val status = sticky?.getIntExtra(BatteryManager.EXTRA_STATUS, BatteryManager.BATTERY_STATUS_UNKNOWN)
+                    ?: BatteryManager.BATTERY_STATUS_UNKNOWN
+                val plugged = sticky?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0
+                val msg = BatteryStatusFormatter.format(pct, status, plugged)
+                if (msg != null) Result(true, msg) else Result(false, "Battery level is not available.")
             }
             InstantCommand.GoBack -> {
                 val ok = ax.performGlobalAction(AccessibilityService.GLOBAL_ACTION_BACK)
@@ -63,6 +72,11 @@ class Tier1AExecutor(
             InstantCommand.Recents -> {
                 val ok = ax.performGlobalAction(AccessibilityService.GLOBAL_ACTION_RECENTS)
                 Result(ok, if (ok) "Recent apps" else "Could not open recent apps")
+            }
+            InstantCommand.ClearAllApps -> {
+                val ok = ax.performGlobalAction(AccessibilityService.GLOBAL_ACTION_RECENTS)
+                if (!ok) Result(false, "Could not open recent apps")
+                else Result(true, "Opened recent apps")
             }
             InstantCommand.LockScreen -> {
                 val ok = ax.performGlobalAction(AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN)
@@ -506,5 +520,21 @@ internal object RingerModeFallbackPolicy {
             " Open Sound settings and allow Do Not Disturb access."
         }
         return prefix + suffix
+    }
+}
+
+/** Pure formatter for 0-step BatteryManager queries (level + charging state). */
+object BatteryStatusFormatter {
+    fun format(percent: Int, status: Int, plugged: Int): String? {
+        if (percent !in 0..100) return null
+        val isCharging = status == android.os.BatteryManager.BATTERY_STATUS_CHARGING || plugged != 0
+        val state = when {
+            status == android.os.BatteryManager.BATTERY_STATUS_FULL -> "full"
+            isCharging -> "charging"
+            status == android.os.BatteryManager.BATTERY_STATUS_DISCHARGING ||
+                status == android.os.BatteryManager.BATTERY_STATUS_NOT_CHARGING -> "not charging"
+            else -> null
+        }
+        return if (state != null) "Battery is at $percent% ($state)" else "Battery is at $percent%"
     }
 }

@@ -14,6 +14,8 @@ enum class BlindApp(val packages: Set<String>) {
 
 enum class BlindAction { NEXT, PREVIOUS, LIKE, PAUSE, BACK, STOP }
 
+enum class WakeWord { HEY_PIXEL, PIXEL }
+
 enum class GestureType { SWIPE_UP, SWIPE_DOWN, DOUBLE_TAP, TAP }
 
 data class BlindGesture(
@@ -65,10 +67,25 @@ object BlindAppPolicy {
     }
 
     /**
+     * Normalize a sherpa-onnx wake-word result ("@hey_pixel", "@pixel", or BPE tokens).
+     * Strictly matches Pixel wake phrases only so media words never wake command STT.
+     */
+    fun parseWakeWord(raw: String): WakeWord? {
+        val cleaned = raw.lowercase().replace("▁", "").replace("@", "").replace("_", " ")
+            .replace(Regex("\\s+"), "").trim()
+        return when {
+            cleaned == "heypixel" || cleaned.contains("heypixel") -> WakeWord.HEY_PIXEL
+            cleaned == "pixel" -> WakeWord.PIXEL
+            else -> null
+        }
+    }
+
+    /**
      * Normalize a sherpa-onnx keyword result. The BPE model returns tokens such
      * as "▁N E X T" or an @keyword label; both map to a BlindAction.
      */
     fun parseKwsOutput(raw: String): BlindAction? {
+        if (parseWakeWord(raw) != null) return null
         val cleaned = raw.lowercase().replace("▁", "").replace("@", "").replace(" ", "").trim()
         if (cleaned.isEmpty()) return null
         return when {

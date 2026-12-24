@@ -184,6 +184,22 @@ class PhoneIndex(
             }
         }?.let { return AppMatch(it, AppMatchKind.EXACT, 1f) }
 
+        // 1b. Exact match after stripping a common platform/vendor prefix (e.g. "Google Maps" -> "Maps").
+        val unprefixed = qNorm.replaceFirst(Regex("^(?:google|android|samsung|microsoft)\\s+"), "").trim()
+        if (unprefixed.isNotEmpty() && unprefixed != qNorm) {
+            val uCompact = compact(unprefixed)
+            pool.firstOrNull { app ->
+                candidateStrings(app).any { cand -> cand.normalized == unprefixed || cand.compact == uCompact }
+            }?.let { return AppMatch(it, AppMatchKind.EXACT, 0.98f) }
+        }
+
+        // 1c. Exact match on a distinctive package-name segment (e.g. "twitter" -> com.twitter.android).
+        if (qNorm.length >= 3 && !qNorm.contains(' ')) {
+            pool.firstOrNull { app ->
+                packageTokens(app.packageName).any { it == qNorm || it == qCompact }
+            }?.let { return AppMatch(it, AppMatchKind.EXACT, 0.96f) }
+        }
+
         // 2. High-confidence fuzzy label/alias/package matching only (>= 0.80).
         return pool.mapNotNull { app ->
             val best = candidateStrings(app).maxOfOrNull { cand -> fuzzyScore(qNorm, qCompact, cand) } ?: 0f
@@ -370,7 +386,7 @@ class PhoneIndex(
         internal fun defaultSettings(): List<SettingsDestination> = listOf(
             SettingsDestination("Wi-Fi", Settings.ACTION_WIFI_SETTINGS, SettingsPage.WIFI, listOf("wifi", "wi-fi", "wireless", "internet")),
             SettingsDestination("Bluetooth", Settings.ACTION_BLUETOOTH_SETTINGS, SettingsPage.BLUETOOTH, listOf("bluetooth")),
-            SettingsDestination("Display", Settings.ACTION_DISPLAY_SETTINGS, SettingsPage.DISPLAY, listOf("display", "screen", "brightness")),
+            SettingsDestination("Display", Settings.ACTION_DISPLAY_SETTINGS, SettingsPage.DISPLAY, listOf("display", "screen", "brightness", "dark mode", "dark theme")),
             SettingsDestination("Sound", Settings.ACTION_SOUND_SETTINGS, SettingsPage.SOUND, listOf("sound", "volume", "speaker")),
             SettingsDestination("Battery", Intent.ACTION_POWER_USAGE_SUMMARY, SettingsPage.BATTERY, listOf("battery", "battery usage")),
             SettingsDestination("Battery saver", Settings.ACTION_BATTERY_SAVER_SETTINGS, SettingsPage.BATTERY_SAVER, listOf("battery saver", "power saving")),
@@ -384,6 +400,23 @@ class PhoneIndex(
             SettingsDestination("Night display", Settings.ACTION_NIGHT_DISPLAY_SETTINGS, SettingsPage.NIGHT_DISPLAY, listOf("night display", "night light", "blue light")),
             SettingsDestination("NFC", Settings.ACTION_NFC_SETTINGS, SettingsPage.NFC, listOf("nfc")),
         )
+
+        /**
+         * Maps a single toggle target (for example "dark mode", "wi-fi", "bluetooth")
+         * to its universal Android Settings destination using [defaultSettings] aliases.
+         */
+        fun settingsPageForToggleTarget(rawLabel: String): SettingsPage? {
+            val norm = rawLabel.lowercase().replace(Regex("[^a-z0-9]+"), " ").trim()
+            if (norm.isEmpty()) return null
+            val compact = norm.replace(" ", "")
+            return defaultSettings()
+                .firstOrNull { dest ->
+                    dest.page != SettingsPage.GENERAL && dest.aliases.any { alias ->
+                        val a = alias.lowercase().replace(Regex("[^a-z0-9]+"), " ").trim()
+                        a == norm || a.replace(" ", "") == compact
+                    }
+                }?.page
+        }
 
         /**
          * Builds common spoken aliases from the label and package name only.
@@ -407,6 +440,13 @@ class PhoneIndex(
             add(label.replace(Regex("(?i)\\b(?:google|samsung|android|official|mobile|app)\\b"), " ").trim())
             add(packageWords(packageName))
             add(packageName.substringAfterLast('.'))
+            val pkgLower = packageName.lowercase(Locale.ROOT)
+            if (pkgLower == "com.twitter.android") {
+                add("twitter"); add("x"); add("tweet")
+            }
+            if (pkgLower == "com.zhiliaoapp.musically" || pkgLower == "com.ss.android.ugc.trill") {
+                add("tiktok"); add("tik tok")
+            }
             val haystack = listOf(label, packageName).joinToString(" ").lowercase()
             val keywordAliases = listOf(
                 "camera" to listOf("camera", "cam"),
@@ -428,6 +468,7 @@ class PhoneIndex(
                 "chrome" to listOf("browser", "chrome"),
                 "music" to listOf("music", "music player"),
                 "youtube" to listOf("youtube", "videos"),
+                "twitter" to listOf("twitter", "x"),
                 "instagram" to listOf("instagram", "insta"),
                 "whatsapp" to listOf("whatsapp", "whats app"),
                 "spotify" to listOf("spotify", "music"),
@@ -437,6 +478,16 @@ class PhoneIndex(
             }
             return out.toList()
         }
+
+        private val boilerplatePackageTokens = setOf(
+            "com", "org", "net", "io", "ai", "app", "apps", "android", "google", "mobile", "client", "revanced", "ugc", "lite",
+        )
+
+        private fun packageTokens(packageName: String): List<String> =
+            packageName.lowercase(Locale.ROOT)
+                .split('.')
+                .map { it.trim() }
+                .filter { it.length >= 3 && it !in boilerplatePackageTokens }
 
         private fun packageWords(packageName: String): String =
             packageName.substringAfterLast('.')
@@ -893,11 +944,18 @@ object AccessibilityLabels {
 object ListNavigation {
     private val chromeLabels = setOf(
         "back", "navigate up", "up", "close", "cancel", "clear", "clear query", "more options",
-        "menu", "overflow menu", "options", "search", "search settings", "profile", "account",
+        "more", "menu", "overflow menu", "options", "search", "search settings", "profile", "account",
         "settings", "filter", "sort", "share", "favorite", "favorites", "directions", "layers",
         "home", "explore", "saved", "tabs", "mic", "voice search", "open navigation drawer",
-        "navigation drawer", "map type", "my location", "recenter", "current location",
+        "show navigation drawer", "navigation drawer", "map type", "my location", "recenter", "current location",
         "recents", "recent apps", "see all", "show all", "select", "edit", "done",
+        "notifications", "notifications tab", "creations", "creations new content", "create",
+        "collections", "photos", "for you", "following", "subscriptions", "library", "you",
+        "inbox", "messages", "grok", "communities", "scroll to top", "add tab", "new posts", "new tweets", "show new posts", "x",
+        "post options", "tweet options", "post", "new post", "compose", "create post", "create tweet",
+        "unmute", "mute", "repost", "retweet", "like", "unlike", "reply", "bookmark", "remove bookmark",
+        "comment", "share post", "copy link", "updates", "got it", "dismiss", "not now", "learn more",
+        "free up space", "turn on backup", "backed up", "backing up",
     )
 
     private val nextControlLabels = setOf(
@@ -915,19 +973,225 @@ object ListNavigation {
     private fun norm(label: String): String =
         label.lowercase().replace(Regex("\\s*\\[[^\\]]*]\\s*$"), "").replace(Regex("[^a-z0-9]+"), " ").trim()
 
-    fun isChromeLabel(label: String): Boolean = norm(label) in chromeLabels
+    fun isChromeLabel(label: String): Boolean {
+        val n = norm(label)
+        if (n in chromeLabels) return true
+        return n.startsWith("creations ") || n.endsWith(" navigation drawer") ||
+            n.endsWith(" tab") || n.startsWith("show navigation ") || n.startsWith("open navigation ") ||
+            n.endsWith(" options") || n.endsWith(" menu") || n.startsWith("signed in as ") ||
+            n.contains(" backed up") || n.contains(" backing up") || n.contains(" storage used")
+    }
 
     fun isNextControlLabel(label: String): Boolean = norm(label) in nextControlLabels
 
     fun isPrevControlLabel(label: String): Boolean = norm(label) in prevControlLabels
 
-    /** Picks the first real content row/thumbnail after excluding app-bar chrome and edits. */
-    fun pickFirst(nodes: List<PickNode>): PickNode? =
-        nodes.asSequence()
-            .filter { it.kind == "tap" }
-            .filter { it.label.isNotBlank() && !isChromeLabel(it.label) }
-            .sortedWith(compareBy<PickNode> { it.bounds.top }.thenBy { it.bounds.left })
-            .firstOrNull()
+    private fun isChromeBand(node: PickNode): Boolean {
+        val h = (node.bounds.bottom - node.bounds.top).coerceAtLeast(0)
+        // Top app bar / chip row (small height near top) and bottom tab navigation bar.
+        if (node.bounds.top < 170 && h < 160) return true
+        if (node.bounds.bottom > 900 && node.bounds.top > 780) return true
+        return false
+    }
+
+    private val memoryHeaderRegex = Regex(
+        """^(?:featured|memories|spotlight|highlights)\b|\byears?\s+ago\b|^selfies\s+\d{4}$|^best\s+of\b|^trip\s+to\b"""
+    )
+    private val adBadgeRegex = Regex(
+        """(?i)(?:^|[\s,·•|(\[])(?:ad|ads|promoted|sponsored|advertisement)(?:$|[\s,·•|)\]])"""
+    )
+    private val mediaOnlyLabels = setOf(
+        "image", "photo", "video", "embedded video", "play video", "gif", "media",
+        "picture", "media preview", "video player", "tweet photo", "post image",
+        "play", "unmute", "mute",
+    )
+    private val mediaOnlyRegex = Regex(
+        """^(?:embedded|play|pause|watch)\s+(?:video|gif|media|clip|photo|image)$"""
+    )
+    private val mediaViewIdRegex = Regex(
+        """(?i)(?:media|image|photo|video|player|tweet_media|card_media|media_container)"""
+    )
+    private val goalMediaCue = Regex(
+        """(?i)\b(?:photo|picture|pic|image|video|gif|media|clip|reel|short|thumbnail)\b"""
+    )
+    private val handleOnlyRegex = Regex("""^@[a-zA-Z0-9_]{1,30}$""")
+    private val profileViewIdRegex = Regex(
+        """(?i)(?:profile_image|profile_header|avatar|user_image|user_name|author_name|screen_name|header_profile|tweet_header)"""
+    )
+    private val feedActionLabelRegex = Regex(
+        """^(?:like|unlike|repost|retweet|reply|bookmark|share|comment|impressions|views|quote)(?:\s+\d.*)?$"""
+    )
+    private val feedActionViewIdRegex = Regex(
+        """(?i)(?:inline_like|inline_retweet|inline_repost|inline_reply|inline_bookmark|like_button|retweet_button|repost_button|reply_button|bookmark_button)"""
+    )
+
+    fun isFeaturedOrMemoryLabel(label: String): Boolean =
+        memoryHeaderRegex.containsMatchIn(norm(label))
+
+    fun isAdOrPromoted(label: String, context: String? = null): Boolean =
+        adBadgeRegex.containsMatchIn(label) || (!context.isNullOrBlank() && adBadgeRegex.containsMatchIn(context))
+
+    /** True for feed action buttons (Like, Repost, Reply, Bookmark, Share, Views). */
+    fun isFeedActionLabel(label: String, viewId: String? = null): Boolean {
+        val n = norm(label)
+        if (feedActionLabelRegex.matches(n)) return true
+        val id = viewId.orEmpty()
+        return id.isNotEmpty() && feedActionViewIdRegex.containsMatchIn(id)
+    }
+
+    /** True for author avatar/name/handle profile-header links that open a profile instead of a post. */
+    fun isAuthorProfileLink(node: PickNode): Boolean {
+        val trimmed = node.label.trim()
+        val n = norm(trimmed)
+        if (handleOnlyRegex.matches(trimmed)) return true
+        if (n == "profile" || n == "avatar" || n.endsWith(" profile") || n.endsWith(" avatar") || n.startsWith("view profile")) {
+            return true
+        }
+        val id = node.viewId.orEmpty()
+        return id.isNotEmpty() && profileViewIdRegex.containsMatchIn(id)
+    }
+
+    private fun authorMatches(authorQuery: String, label: String, context: String?): Boolean {
+        val q = norm(authorQuery.removePrefix("@"))
+        if (q.isEmpty()) return false
+        val hay = norm(listOfNotNull(label, context).joinToString(" "))
+        if (hay.isEmpty()) return false
+        val tokens = hay.split(' ').filter { it.isNotEmpty() }
+        val qTokens = q.split(' ').filter { it.isNotEmpty() }
+        if (qTokens.all { qt -> tokens.any { t -> t == qt || (qt.length >= 4 && t.startsWith(qt)) } }) return true
+        return q.length >= 3 && hay.replace(" ", "").contains(q.replace(" ", ""))
+    }
+
+    /**
+     * Picks a post/tweet body card (skipping promoted ads, media-only nodes, chrome,
+     * and author profile-header links). When [author] is provided, requires a match
+     * against the card's label or context so the wrong post is never opened.
+     */
+    fun pickPost(nodes: List<PickNode>, author: String? = null, allowMedia: Boolean = false): PickNode? {
+        val candidates = nodes.filter { n ->
+            n.kind == "tap" && n.label.isNotBlank() &&
+                !isChromeLabel(n.label) &&
+                !isFeedActionLabel(n.label, n.viewId) &&
+                !isAuthorProfileLink(n) &&
+                !isFeaturedOrMemoryLabel(n.label) &&
+                !isAdOrPromoted(n.label, n.context) &&
+                (allowMedia || !isMediaOnlyNode(n.label, n.viewId))
+        }
+        if (candidates.isEmpty()) return null
+        val scoped = if (!author.isNullOrBlank()) {
+            candidates.filter { authorMatches(author, it.label, it.context) }
+        } else candidates
+        if (scoped.isEmpty()) return null
+        val inViewport = scoped.filterNot { isChromeBand(it) }
+        val pool = inViewport.ifEmpty { scoped }
+        return pool.sortedWith(
+            compareBy<PickNode> {
+                val clippedTop = if (it.bounds.top < 160) 1 else 0
+                clippedTop
+            }.thenBy {
+                val area = (it.bounds.right - it.bounds.left).coerceAtLeast(0) *
+                    (it.bounds.bottom - it.bounds.top).coerceAtLeast(0)
+                if (area >= 20_000) 0 else 1
+            }
+                .thenBy { it.bounds.top }
+                .thenBy { it.bounds.left }
+        ).firstOrNull()
+    }
+
+    private fun actionVerbMatches(verb: String, node: PickNode): Boolean {
+        val v = verb.lowercase()
+        val n = norm(node.label)
+        val base = n.split(' ').firstOrNull().orEmpty()
+        return when (v) {
+            "like" -> base == "like" && node.selected != true
+            "unlike" -> base == "unlike" || (base == "like" && node.selected == true)
+            "repost", "retweet" -> base == "repost" || base == "retweet"
+            "bookmark" -> base == "bookmark"
+            else -> base == v
+        }
+    }
+
+    /**
+     * Picks a feed action button (Like/Unlike/Repost/Bookmark), scoped to [author] when given
+     * and ignoring top-edge clipped headerless action bars from scrolled-off posts.
+     */
+    fun pickFeedAction(nodes: List<PickNode>, verb: String, author: String? = null): PickNode? {
+        val matchingVerb = nodes.filter { it.kind == "tap" && actionVerbMatches(verb, it) }
+        if (matchingVerb.isEmpty()) return null
+        val unclipped = matchingVerb.filterNot { it.bounds.top < 190 && it.context.isNullOrBlank() }
+        val pool = if (!author.isNullOrBlank()) {
+            unclipped.filter { !it.context.isNullOrBlank() && authorMatches(author, "", it.context) }
+        } else {
+            val fullyVisible = unclipped.filter { it.bounds.top >= 190 && it.bounds.bottom <= 900 }
+            val withContext = fullyVisible.filter { !it.context.isNullOrBlank() }
+            withContext.ifEmpty { fullyVisible.ifEmpty { unclipped } }
+        }
+        if (pool.isEmpty()) return null
+        return if (!author.isNullOrBlank()) {
+            pool.minByOrNull { it.bounds.top }
+        } else {
+            // Primary visible post's action bar sits cleanly below the top header and closest to center.
+            pool.minByOrNull { kotlin.math.abs(it.bounds.centerY - 560) }
+        }
+    }
+
+    /** True for embedded media nodes (images/videos/GIFs) that open a lightbox rather than a thread. */
+    fun isMediaOnlyNode(label: String, viewId: String? = null): Boolean {
+        val n = norm(label)
+        if (n in mediaOnlyLabels || mediaOnlyRegex.matches(n)) return true
+        val id = viewId.orEmpty()
+        return id.isNotEmpty() && mediaViewIdRegex.containsMatchIn(id)
+    }
+
+    fun goalRequestsMedia(goal: String): Boolean = goalMediaCue.containsMatchIn(goal)
+
+    /** True when tapping a tall feed/tweet card should target its upper text band instead of center media. */
+    fun shouldUseTextBandTap(node: PickNode, allowMedia: Boolean = false, packageName: String? = null): Boolean {
+        if (allowMedia) return false
+        val height = (node.bounds.bottom - node.bounds.top).coerceAtLeast(0)
+        return height > 260 && (packageName == "com.twitter.android" || height > 320)
+    }
+
+    /**
+     * Computes a safe upper text-band tap point for tall tweet/feed cards so tapping
+     * does not hit embedded media in the vertical midpoint, the left avatar, or the right menu.
+     */
+    fun safeTapPoint(node: PickNode, packageName: String? = null): Pair<Int, Int> {
+        val height = (node.bounds.bottom - node.bounds.top).coerceAtLeast(0)
+        val width = (node.bounds.right - node.bounds.left).coerceAtLeast(0)
+        if (height > 260 && (packageName == "com.twitter.android" || height > 320)) {
+            val x = (node.bounds.left + (width * 0.35).toInt()).coerceIn(node.bounds.left, node.bounds.right)
+            val yOffset = minOf((height * 0.22).toInt(), 95)
+            val y = (node.bounds.top + yOffset).coerceIn(node.bounds.top, node.bounds.bottom)
+            return x to y
+        }
+        return node.bounds.centerX to node.bounds.centerY
+    }
+
+    /**
+     * Picks the first real content card/tile after excluding top/bottom navigation chrome,
+     * app-bar icons, generic tab labels, Featured/Memories carousel cards, promoted/ad cards,
+     * and (unless [allowMedia] is true) embedded media-only nodes.
+     * Prefers main-viewport cards over tiny chrome.
+     */
+    fun pickFirst(nodes: List<PickNode>, allowMedia: Boolean = false): PickNode? {
+        val nonChromeLabel = nodes.filter { it.kind == "tap" && it.label.isNotBlank() && !isChromeLabel(it.label) }
+        if (nonChromeLabel.isEmpty()) return null
+        val inViewport = nonChromeLabel.filterNot { isChromeBand(it) }
+        val nonFeatured = inViewport.filterNot { isFeaturedOrMemoryLabel(it.label) }
+        val nonAd = nonFeatured.filterNot { isAdOrPromoted(it.label, it.context) }
+        val nonMedia = if (allowMedia) nonAd else nonAd.filterNot { isMediaOnlyNode(it.label, it.viewId) }
+        val pool = nonMedia.ifEmpty { nonAd.ifEmpty { nonFeatured.ifEmpty { inViewport.ifEmpty { nonChromeLabel } } } }
+        return pool.sortedWith(
+            compareBy<PickNode> {
+                val area = (it.bounds.right - it.bounds.left).coerceAtLeast(0) *
+                    (it.bounds.bottom - it.bounds.top).coerceAtLeast(0)
+                if (area >= 20_000) 0 else 1
+            }
+                .thenBy { it.bounds.top }
+                .thenBy { it.bounds.left }
+        ).firstOrNull()
+    }
 
     /** Chooses a vertical scroll for lists/grids and a horizontal swipe for single-item viewers. */
     fun nextGesture(nodes: List<PickNode>, verticalFeed: Boolean = false): NextGesture {

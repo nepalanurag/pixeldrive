@@ -75,9 +75,14 @@ object NonLlmUiMatcher {
         "call", "dial", "transfer", "trash",
     )
 
+    private val nonRiskyMenuLabel = Regex(
+        """^(?:post|tweet|message|reply|call|item|chat|comment|video|photo)\s+(?:options|menu|details|info|settings|actions|history)$"""
+    )
+
     fun riskyKeyword(text: String?): String? {
         if (text.isNullOrBlank()) return null
         val t = text.lowercase().trim()
+        if (nonRiskyMenuLabel.matches(t)) return null
         return riskyKeywords.firstOrNull { keyword ->
             Regex("""(^|\b)${Regex.escape(keyword)}($|\b)""").containsMatchIn(t)
         }

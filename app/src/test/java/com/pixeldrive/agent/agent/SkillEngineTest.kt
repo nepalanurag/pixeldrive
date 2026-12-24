@@ -451,4 +451,100 @@ class SkillEngineTest {
         }
         assertTrue(repo.prune(setOf(pkg)).deleteIds.isEmpty())
     }
+
+    @Test fun matcherSkipsCorruptAndEmptySkillsAndPrefersMatchingVersionCode() {
+        val distiller = SkillDistiller(embedder, { "sk-v1" }, { 1L })
+        val v1 = distiller.distill(timerTrajectory().copy(versionCode = 100L))!!
+        val v2 = v1.copy(skillId = "sk-v2", compiledVersionCode = 200L)
+        val emptySteps = v1.copy(skillId = "sk-empty", steps = emptyList(), compiledVersionCode = 200L)
+        val corruptEmbedding = v1.copy(skillId = "sk-corrupt", embeddingFp16 = byteArrayOf(1, 2, 3), compiledVersionCode = 200L)
+        val matcher = SkillMatcher(embedder, distiller)
+        val match = matcher.findBest("set a timer for 7 minutes", pkg, 200L, listOf(corruptEmbedding, emptySteps, v1, v2))
+        assertNotNull(match)
+        assertEquals("sk-v2", match!!.skill.skillId)
+    }
+
+    @Test fun executorBlocksSecurityDeniedStepsWithoutHealingAndRespectsExpectedVersionAndTargetPackage() {
+        val clock = FakeClock()
+        val repo = InMemorySkillRepository { clock.now }
+        val base = SkillDistiller(embedder, { "sk-sec" }, { clock.now }).distill(timerTrajectory())!!
+        repo.save(base)
+
+        var healerCalls = 0
+        val countingHealer = object : Tier2Healer {
+            override fun heal(skill: Skill, failedStepIndex: Int, params: Map<String, String>, goal: String): HealResult {
+                healerCalls++
+                return HealResult.Failed
+            }
+        }
+        val blockedDriver = object : SkillUiDriver {
+            var blocked = false
+            override fun snapshot() = snapshot(100, "w", listOf(UiNode(viewId = "$pkg:id/timer_btn", text = "Timer")))
+            override fun execute(step: SkillStep, resolved: ResolvedAnchor?, params: Map<String, String>): Boolean {
+                blocked = true
+                return false
+            }
+            override fun waitFor(predicate: (UiSnapshot) -> Boolean, timeoutMs: Long) = true
+            override fun isSecurityBlocked(): Boolean = blocked
+        }
+        val blockedResult = SelfHealingExecutor(repo, blockedDriver, countingHealer, { clock.now })
+            .replay(base, mapOf("duration_seconds" to "300"), "set a timer for 5 minutes")
+        assertFalse(blockedResult.success)
+        assertEquals(FailureReason.SECURITY_BLOCKED, blockedResult.failureReason)
+        assertEquals(0, healerCalls)
+
+        // Explicit pre.expectedVersionCode mismatch halts at step 0 and triggers heal.
+        val versioned = base.copy(
+            skillId = "sk-ver",
+            steps = base.steps.mapIndexed { idx, step ->
+                if (idx == 0) step.copy(pre = step.pre.copy(expectedVersionCode = 100L)) else step
+            },
+        )
+        repo.save(versioned)
+        var otherPkgAfterHeal = false
+        val wrongPkgAfterDriver = object : SkillUiDriver {
+            override fun snapshot() = if (otherPkgAfterHeal) {
+                UiSnapshot("com.android.launcher", 999L, "home", emptyList())
+            } else {
+                snapshot(200, "w", listOf(UiNode(viewId = "$pkg:id/timer_btn", text = "Timer")))
+            }
+            override fun execute(step: SkillStep, resolved: ResolvedAnchor?, params: Map<String, String>) = true
+            override fun waitFor(predicate: (UiSnapshot) -> Boolean, timeoutMs: Long) = true
+        }
+        val healToOtherPkg = object : Tier2Healer {
+            override fun heal(skill: Skill, failedStepIndex: Int, params: Map<String, String>, goal: String): HealResult {
+                healerCalls++
+                otherPkgAfterHeal = true
+                return HealResult.Healed(listOf(base.steps.first()))
+            }
+        }
+        val verResult = SelfHealingExecutor(repo, wrongPkgAfterDriver, healToOtherPkg, { clock.now })
+            .replay(versioned, mapOf("duration_seconds" to "300"), "set a timer for 5 minutes")
+        assertTrue(verResult.success)
+        assertTrue(verResult.healed)
+        assertEquals(0, verResult.haltedAtStep)
+        assertEquals(1, healerCalls)
+        // Must NOT overwrite compiledVersionCode with launcher's 999L.
+        assertEquals(100L, repo.all().first { it.skillId == "sk-ver" }.compiledVersionCode)
+    }
+
+    @Test fun distillerHandlesCompoundDurationsContactPunctuationAndWordBoundaries() {
+        val distiller = SkillDistiller(embedder, { "sk-dur" }, { 1L })
+        val timer = distiller.distill(timerTrajectory())!!
+        assertEquals("90", distiller.extractParams(timer, "set a timer for 1 minute 30 seconds")!!["duration_seconds"])
+        assertEquals("3615", distiller.extractParams(timer, "set a timer for 1 hour 15 seconds")!!["duration_seconds"])
+
+        val contactTraj = VerifiedTrajectory(
+            goal = "message al on WhatsApp",
+            targetPackage = "com.whatsapp",
+            versionCode = 1L,
+            steps = listOf(
+                TrajectoryStep(action = "TYPE", anchorText = "Message", textTemplate = "Call al later", prePackage = "com.whatsapp")
+            ),
+            finalStateVerified = true,
+        )
+        val contactSkill = distiller.distill(contactTraj)!!
+        assertEquals("Call {contact} later", contactSkill.steps[0].textTemplate)
+        assertEquals("Mom", distiller.extractParams(contactSkill, "call Mom.")!!["contact"])
+    }
 }

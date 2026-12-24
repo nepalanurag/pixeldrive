@@ -99,8 +99,100 @@ class MediaSpeechGuardTest {
         assertTrue(MediaSpeechGuard.shouldFilter(true, false))
     }
 
-    @Test fun activeMediaKeepsTheQuietSessionAlive() {
-        assertTrue(MediaSpeechGuard.shouldKeepSessionAlive(true))
+    @Test fun activeMediaStopsContinuousSttAndUsesWakeOnlyWithStickyCooldown() {
+        assertFalse(MediaSpeechGuard.shouldKeepSessionAlive(true))
         assertFalse(MediaSpeechGuard.shouldKeepSessionAlive(false))
+
+        assertTrue(MediaSpeechGuard.shouldUseWakeOnly(speakerMediaActive = true, headsetConnected = false, explicitlyInvoked = false))
+        assertFalse(MediaSpeechGuard.shouldUseWakeOnly(speakerMediaActive = true, headsetConnected = true, explicitlyInvoked = false))
+        assertFalse(MediaSpeechGuard.shouldUseWakeOnly(speakerMediaActive = true, headsetConnected = false, explicitlyInvoked = true))
+        assertFalse(MediaSpeechGuard.shouldUseWakeOnly(speakerMediaActive = false, headsetConnected = false, explicitlyInvoked = false))
+
+        var now = 1_000L
+        val tracker = MediaPlaybackTracker(cooldownMs = 2_800L, clock = { now })
+        assertFalse(tracker.isEffectivelyActive(fallbackActive = false))
+        tracker.onCallbackState(true)
+        assertTrue(tracker.isEffectivelyActive(fallbackActive = false))
+        // Stop playback: stays sticky for 2.8 s to cover silent cuts/transitions.
+        tracker.onCallbackState(false)
+        now = 3_799L
+        assertTrue("sticky cooldown keeps media guard active", tracker.isEffectivelyActive(fallbackActive = false))
+        now = 3_800L
+        assertFalse("cooldown expired", tracker.isEffectivelyActive(fallbackActive = false))
+
+        assertTrue(MediaPlaybackTracker.isMediaUsage(android.media.AudioAttributes.USAGE_MEDIA))
+        assertTrue(MediaPlaybackTracker.isMediaUsage(android.media.AudioAttributes.USAGE_GAME))
+        assertTrue(MediaPlaybackTracker.isMediaUsage(android.media.AudioAttributes.USAGE_UNKNOWN))
+        assertFalse(MediaPlaybackTracker.isMediaUsage(android.media.AudioAttributes.USAGE_NOTIFICATION))
+
+        assertFalse(MediaSpeechGuard.isValidUtterance(""))
+        assertFalse(MediaSpeechGuard.isValidUtterance("..."))
+        assertFalse(MediaSpeechGuard.isValidUtterance("uh"))
+        assertFalse(MediaSpeechGuard.isValidUtterance("hmm"))
+        assertFalse(MediaSpeechGuard.isValidUtterance("a"))
+        assertTrue(MediaSpeechGuard.isValidUtterance("scroll"))
+        assertTrue(MediaSpeechGuard.isValidUtterance("go back"))
+
+        assertEquals(WakeWord.HEY_PIXEL, BlindAppPolicy.parseWakeWord("▁HE Y ▁PI X EL"))
+        assertEquals(WakeWord.HEY_PIXEL, BlindAppPolicy.parseWakeWord("@hey_pixel"))
+        assertEquals(WakeWord.PIXEL, BlindAppPolicy.parseWakeWord("@pixel"))
+        assertNull(BlindAppPolicy.parseWakeWord("next"))
+        assertNull("wake words must not trigger blind actions", BlindAppPolicy.parseKwsOutput("@hey_pixel"))
+    }
+
+    @Test fun defaultWakeKwsFollowUpWindowAndAmbientChatterGate() {
+        assertEquals(7_000L, WakeWordIdlePolicy.FOLLOW_UP_WINDOW_MS)
+        // Default idle (openMicDefault=false) uses WAKE_KWS even when media is off.
+        assertTrue(WakeWordIdlePolicy.shouldUseWakeOnly(openMicDefault = false, speakerMediaActive = false, headsetConnected = false, explicitlyInvoked = false, followUpActive = false))
+        assertFalse(WakeWordIdlePolicy.shouldUseWakeOnly(openMicDefault = false, speakerMediaActive = false, headsetConnected = false, explicitlyInvoked = true, followUpActive = false))
+        assertFalse(WakeWordIdlePolicy.shouldUseWakeOnly(openMicDefault = false, speakerMediaActive = false, headsetConnected = false, explicitlyInvoked = false, followUpActive = true))
+        assertFalse(WakeWordIdlePolicy.shouldUseWakeOnly(openMicDefault = true, speakerMediaActive = false, headsetConnected = false, explicitlyInvoked = false, followUpActive = false))
+        // Speaker media without headset always forces WAKE_KWS unless invoked or in follow-up window.
+        assertTrue(WakeWordIdlePolicy.shouldUseWakeOnly(openMicDefault = true, speakerMediaActive = true, headsetConnected = false, explicitlyInvoked = false, followUpActive = false))
+
+        // Ambient chatter must be dropped before NPU.
+        for (chatter in listOf(
+            "Your computer takes around 400",
+            "It's because I do not like the outside",
+            "Sam is message on the box said",
+            "Take yourself some relief and go to come with me",
+            "I think we should grab dinner later tonight",
+        )) {
+            assertTrue("Expected chatter rejection: $chatter", AmbientChatterGate.isLikelyChatter(chatter))
+        }
+        // Real commands, questions, short fragments, carry-overs, and app/UI labels must pass.
+        for (cmd in listOf(
+            "Slip",
+            "Scroll",
+            "Open the camera and take a picture",
+            "Open YouTube and search for lofi beats, then play the first video",
+            "What's my battery percentage?",
+            "Is my phone charging?",
+            "Tap on that first tweet",
+            "Delete this picture",
+            "This one as well",
+            "Like this video",
+            "Message Alice on WhatsApp",
+            "hey pixel open maps",
+        )) {
+            assertFalse("Expected command to pass: $cmd", AmbientChatterGate.isLikelyChatter(cmd))
+        }
+        assertFalse(
+            "explicit installed app name passes",
+            AmbientChatterGate.isLikelyChatter("let us check Spotify right now", installedAppLabels = listOf("Spotify")),
+        )
+
+        // TakeoverController 600 ms grace window ignores overlay Send tap, but force=true always aborts.
+        val takeover = TakeoverController()
+        val t = takeover.beginAction(1_000L)
+        takeover.suppressTouchFor(1_000L, TakeoverController.OVERLAY_SEND_GRACE_MS)
+        assertFalse(takeover.onUserTouch(1_200L).cancelled)
+        assertTrue(takeover.isCurrent(t))
+        assertTrue("systemui force abort must bypass grace window", takeover.onUserTouch(1_250L, force = true).cancelled)
+        assertFalse(takeover.isCurrent(t))
+        val t2 = takeover.beginAction(2_000L)
+        takeover.suppressTouchFor(2_000L, 600L)
+        assertTrue("real touch after grace window cancels", takeover.onUserTouch(2_601L).cancelled)
+        assertFalse(takeover.isCurrent(t2))
     }
 }

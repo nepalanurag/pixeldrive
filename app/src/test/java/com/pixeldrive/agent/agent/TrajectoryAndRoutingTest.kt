@@ -458,6 +458,72 @@ class TrajectoryAndRoutingTest {
             listOf("1. open_app WhatsApp -> ok (screen changed)"),
         )
         assertTrue(nextPrompt.contains("Goal: open WhatsApp and tap the search bar"))
-        assertTrue(nextPrompt.contains("3: Search [tap]"))
+        assertTrue(nextPrompt.contains("3: Search [tap, mid]"))
+    }
+
+    @Test fun shouldCompileNpuSkillRejectsUnsafeIncompleteOrOpenAppOnlyTrajectories() {
+        val openSettings = TrajectoryStep(action = "OPEN_APP", textTemplate = "Settings", prePackage = "com.launcher", postPackage = "com.android.settings")
+        val tapDisplay = TrajectoryStep(action = "TAP", anchorText = "Display & touch", x = 500, y = 400, prePackage = "com.android.settings", postPackage = "com.android.settings")
+        val tapDark = TrajectoryStep(action = "TAP", anchorText = "Use dark theme", x = 500, y = 300, prePackage = "com.android.settings", postPackage = "com.android.settings")
+
+        assertTrue(
+            "valid multi-step trajectory compiles",
+            AgentRuntime.shouldCompileNpuSkill("open Settings and turn on dark mode", "com.android.settings", listOf(openSettings, tapDisplay, tapDark)),
+        )
+        assertFalse(
+            "empty trajectory rejected",
+            AgentRuntime.shouldCompileNpuSkill("toggle dark mode", "com.android.settings", emptyList()),
+        )
+        assertFalse(
+            "denied target package rejected",
+            AgentRuntime.shouldCompileNpuSkill("open Settings", "com.chase.sig.android", listOf(tapDisplay)),
+        )
+        assertFalse(
+            "denied step prePackage rejected",
+            AgentRuntime.shouldCompileNpuSkill(
+                "tap Display", "com.android.settings",
+                listOf(tapDisplay.copy(prePackage = "com.bitwarden.mobile")),
+            ),
+        )
+        assertFalse(
+            "denied step postPackage rejected",
+            AgentRuntime.shouldCompileNpuSkill(
+                "tap Display", "com.android.settings",
+                listOf(tapDisplay.copy(postPackage = "com.google.android.apps.authenticator2")),
+            ),
+        )
+        assertFalse(
+            "OPEN_APP-only trajectory rejected so pre-opened compound goals do not compile hollow skills",
+            AgentRuntime.shouldCompileNpuSkill("open Settings and turn on dark mode", "com.android.settings", listOf(openSettings)),
+        )
+        assertFalse(
+            "informational question rejected",
+            AgentRuntime.shouldCompileNpuSkill("what is the capital of France?", "com.android.settings", listOf(tapDisplay)),
+        )
+        assertFalse(
+            "non-executable ASK/ANSWER/LOOK/INVALID steps rejected",
+            AgentRuntime.shouldCompileNpuSkill("find photo", "com.example.app", listOf(tapDisplay, TrajectoryStep(action = "ASK", textTemplate = "Which one?"))),
+        )
+        assertFalse(
+            "anchorless and coordless TAP rejected",
+            AgentRuntime.shouldCompileNpuSkill("tap something", "com.android.settings", listOf(TrajectoryStep(action = "TAP", prePackage = "com.android.settings"))),
+        )
+        assertFalse(
+            "empty TYPE step rejected",
+            AgentRuntime.shouldCompileNpuSkill("type hello", "com.example.app", listOf(TrajectoryStep(action = "TYPE", textTemplate = "", prePackage = "com.example.app"))),
+        )
+        assertFalse(
+            "unverified toggle goal with no flipped switch rejected",
+            AgentRuntime.shouldCompileNpuSkill("toggle dark mode", "com.android.settings", listOf(tapDisplay, tapDark), switchFlipped = false),
+        )
+        assertFalse(
+            "trajectory with a rejected unrelated switch tap rejected",
+            AgentRuntime.shouldCompileNpuSkill("toggle dark mode", "com.android.settings", listOf(tapDisplay, tapDark), switchFlipped = true, hadRejectedSwitch = true),
+        )
+        val stuckTap = TrajectoryStep(action = "TAP", anchorText = "Use wireless debugging", x = 848, y = 188, prePackage = "com.android.settings")
+        assertFalse(
+            "stuck loop repeating the same tap 3+ times rejected",
+            AgentRuntime.shouldCompileNpuSkill("toggle dark mode", "com.android.settings", listOf(stuckTap, stuckTap, stuckTap), switchFlipped = true),
+        )
     }
 }

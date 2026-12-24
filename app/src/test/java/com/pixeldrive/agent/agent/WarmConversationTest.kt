@@ -80,4 +80,23 @@ class WarmConversationTest {
         assertFalse(tracker.hasConversation)
         assertEquals("engine_release", tracker.lastResetReason)
     }
+
+    @Test fun preOpenedCompoundGoalStartsFreshAtStepTwoAndReusesWarmCache() {
+        val tracker = WarmConversationTracker()
+        val compoundGoal = "open settings and turn on dark mode"
+        // Pre-opened compound goal starts with history = ["1. open_app Settings -> ok"], so first agent stepNumber = 2.
+        val first = tracker.decide(compoundGoal, stepNumber = 2)
+        assertFalse("first model call after pre-open must send the full prompt", first.reuse)
+        tracker.markConversation(compoundGoal)
+
+        val second = tracker.decide(compoundGoal, stepNumber = 3)
+        assertTrue("subsequent step reuses warm KV prefix with delta prompt", second.reuse)
+        tracker.markReused()
+        assertEquals(1, tracker.reuseCount)
+
+        assertTrue(tracker.decide(compoundGoal, stepNumber = 5).reuse)
+        val capped = tracker.decide(compoundGoal, stepNumber = 6)
+        assertFalse("step >= 6 resets to stay inside token budget", capped.reuse)
+        assertEquals("step_cap", capped.resetReason)
+    }
 }

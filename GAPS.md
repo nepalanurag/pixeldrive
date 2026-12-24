@@ -38,6 +38,8 @@ cancels work.
   screenshot support; some secure/DRM windows block capture by design.
 - The agent deliberately asks for clarification (for example on an unclear
   single word or an unnamed visual item) rather than guessing taps.
-- `app/libs/sherpa-onnx-2.0.4.aar` is a ~55 MiB binary dependency tracked because
-  `app/build.gradle.kts` references it locally; GitHub shows a file-size warning
-  for it.
+- `app/libs/sherpa-onnx-2.0.4.aar` (~55 MiB) is gitignored and fetched at build
+  setup time by `scripts/download_deps.sh` from the official
+  `k2-fsa/sherpa-onnx` `v2.0.4` release with SHA-256 verification;
+  `verifySherpaOnnxAar` checks it offline during `preBuild`. Runtime remains
+  100% offline.

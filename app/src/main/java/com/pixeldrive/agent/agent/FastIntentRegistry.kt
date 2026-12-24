@@ -51,10 +51,16 @@ object FastIntentRegistry {
     private val version = Regex(
         """^(?:what(?:'s| is)?|which|show|tell me)(?: the)? android version(?: (?:is this|am i (?:running|on)|do i have))?\??$|^android version\??$|^(?:what )?android (?:version )?am i (?:running|on)\??$"""
     )
-    private val battery = Regex(
-        """^(?:what(?:'s| is)|show|check|tell me)(?: the| my)? battery(?: (?:level|percentage|percent|status))?\??$|^battery(?: (?:level|percentage|percent))?\??$|^how much battery(?: (?:do i have|is left))?\??$"""
+    private val versionPhrase = Regex(
+        """^(?!.*\b(?:update|upgrade|install|download|open|tap|click|and|then)\b).*\b(?:android|os)\s+version\b.*$"""
     )
-    private val back = Regex("""^(?:go|navigate|take me|press)? ?back(?:\s*(?:a|one) (?:page|screen|step))?$|^previous (?:page|screen)$""")
+    private val battery = Regex(
+        """^(?:what(?:'s| is)|show|check|tell me)(?: the| my)? battery(?: (?:level|percentage|percent|status))?\??$|^battery(?: (?:level|percentage|percent|status))?\??$|^how much battery(?: (?:do i have|is left|left))?\??$|^(?:is|are)\s+(?:my|the)\s+(?:phone|device|battery)\s+charging\??$|^am\s+i\s+charging\??$"""
+    )
+    private val batteryPhrase = Regex(
+        """^(?!.*\b(?:open|go\s+to|settings|saver|usage|health|optimize|drain|and|then)\b).*\bbattery\b.*\b(?:percent(?:age)?|level|charge|charging|left)\b.*$"""
+    )
+    private val back = Regex("""^(?:(?:go|navigate|take me|press|come)\s+)?back(?:\s+(?:a|one)\s+(?:page|screen|step)|\s+up)?$|^previous\s+(?:page|screen)$""")
     private val home = Regex("""^(?:go|navigate|return|take me)(?: to)?(?: the)? home(?: screen)?$|^home(?: screen)?$|^press home$""")
     private val closeCurrent = Regex(
         """^(?:close|exit|quit)\s+(?:it|this|that|the\s+(?:app|camera|screen|window|page))$"""
@@ -76,7 +82,10 @@ object FastIntentRegistry {
         """^(?:go\s+to|open|show|pull\s+down|bring\s+up)(?:\s+the)?\s+(?:quick\s+settings(?:\s+panel)?|qs\s+panel)$"""
     )
     private val recents = Regex(
-        """^(?:go\s+to|open|show|view)(?:\s+the)?\s+(?:recent\s+apps?|recents?)$"""
+        """^(?:(?:go\s+to|open|show|view)(?:\s+the)?\s+)?(?:recent\s+apps?|recents?)$"""
+    )
+    private val clearAllApps = Regex(
+        """^(?:clear|close|dismiss|kill|swipe\s+away)\s+(?:all\s+(?:the\s+)?|my\s+|every\s+)?(?:active\s+|open\s+|running\s+|recent\s+|background\s+)?apps$"""
     )
     private val lockScreen = Regex(
         """^lock$|^lock\s+(?:the\s+)?(?:screen|phone|device)$|^lock\s+my\s+phone$"""
@@ -140,18 +149,19 @@ object FastIntentRegistry {
         contacts: ContactIndex = ContactIndex.EMPTY,
         nowMillis: Long = System.currentTimeMillis(),
     ): InstantCommand? {
-        val text = CommandParser.normalize(raw)
+        val text = CommandParser.stripPolitePrefix(CommandParser.normalize(raw))
         if (text.isEmpty() || text.length > 160) return null
 
         // User-stored shortcuts and deep links win over generic built-ins.
         matchStored(text, storedIntents)?.let { return InstantCommand.StoredIntentMatch(it) }
 
-        if (version.matches(text)) return InstantCommand.AndroidVersion
-        if (battery.matches(text)) return InstantCommand.BatteryLevel
+        if (version.matches(text) || versionPhrase.matches(text)) return InstantCommand.AndroidVersion
+        if (battery.matches(text) || batteryPhrase.matches(text)) return InstantCommand.BatteryLevel
         if (back.matches(text)) return InstantCommand.GoBack
         if (home.matches(text) || closeCurrent.matches(text)) return InstantCommand.GoHome
         if (notificationPanel.matches(text)) return InstantCommand.NotificationPanel
         if (quickSettings.matches(text)) return InstantCommand.QuickSettings
+        if (clearAllApps.matches(text)) return InstantCommand.ClearAllApps
         if (recents.matches(text)) return InstantCommand.Recents
         if (lockScreen.matches(text)) return InstantCommand.LockScreen
         if (screenshot.matches(text)) return InstantCommand.TakeScreenshot

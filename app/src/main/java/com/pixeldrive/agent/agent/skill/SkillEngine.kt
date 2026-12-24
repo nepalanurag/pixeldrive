@@ -73,12 +73,18 @@ class SkillMatcher(
         if (queryVec.isEmpty()) return null
         var best: SkillMatch? = null
         for (skill in skills) {
-            if (!skill.verified) continue
+            if (!skill.verified || skill.steps.isEmpty()) continue
+            if (skill.embeddingFp16.isEmpty() || skill.embeddingFp16.size % 2 != 0) continue
             if (foregroundPackage != null && skill.targetPackage != foregroundPackage) continue
             val score = EmbeddingCodec.cosine(queryVec, skill.embedding())
             if (score < threshold) continue
             val params = distiller.extractParams(skill, utterance) ?: continue
-            if (best == null || score > best.score) best = SkillMatch(skill, score, params)
+            val versionMatches = versionCode > 0 && skill.compiledVersionCode == versionCode
+            val bestVersionMatches = best != null && versionCode > 0 && best.skill.compiledVersionCode == versionCode
+            val better = best == null ||
+                score > best.score + 1e-6 ||
+                (kotlin.math.abs(score - best.score) <= 1e-6 && versionMatches && !bestVersionMatches)
+            if (better) best = SkillMatch(skill, score, params)
         }
         return best
     }
@@ -91,6 +97,8 @@ interface SkillUiDriver {
     fun waitFor(predicate: (UiSnapshot) -> Boolean, timeoutMs: Long): Boolean
     /** False after human takeover, new input, or session end. */
     fun isActive(): Boolean = true
+    /** True when execution was halted by SecurityGuardrails or a rejected ConfirmationGate. */
+    fun isSecurityBlocked(): Boolean = false
 }
 
 sealed interface HealResult {
@@ -177,6 +185,10 @@ class SelfHealingExecutor(
                 haltedAt = stepIndex
                 return healFrom(skill, params, goal, stepIndex, stepsExecuted, started, ::record, vlmCalls)
             }
+            if (!launchesApp && pre.expectedVersionCode != null && snapshot.versionCode != pre.expectedVersionCode) {
+                haltedAt = stepIndex
+                return healFrom(skill, params, goal, stepIndex, stepsExecuted, started, ::record, vlmCalls)
+            }
             if (pre.expectedWindowHash != null && snapshot.windowHash != pre.expectedWindowHash) {
                 haltedAt = stepIndex
                 return healFrom(skill, params, goal, stepIndex, stepsExecuted, started, ::record, vlmCalls)
@@ -199,7 +211,13 @@ class SelfHealingExecutor(
                 return record(fail(stepIndex, stepsExecuted, started, FailureReason.CANCELLED))
             }
 
+            if (driver.isSecurityBlocked()) {
+                return record(fail(stepIndex, stepsExecuted, started, FailureReason.SECURITY_BLOCKED))
+            }
             val ok = try { driver.execute(step, resolved, params) } catch (_: Exception) { false }
+            if (driver.isSecurityBlocked()) {
+                return record(fail(stepIndex, stepsExecuted, started, FailureReason.SECURITY_BLOCKED))
+            }
             if (!driver.isActive()) {
                 return record(fail(stepIndex, stepsExecuted, started, FailureReason.CANCELLED))
             }
@@ -263,7 +281,7 @@ class SelfHealingExecutor(
         val vlmCalls = priorVlmCalls + 1
         if (outcome is HealResult.Healed && outcome.newSteps.isNotEmpty()) {
             val after = driver.snapshot()
-            val newVersion = after?.versionCode ?: skill.compiledVersionCode
+            val newVersion = after?.takeIf { it.packageName == skill.targetPackage }?.versionCode ?: skill.compiledVersionCode
             val patched = skill.copy(
                 steps = skill.steps.take(stepIndex) + outcome.newSteps,
                 compiledVersionCode = newVersion,

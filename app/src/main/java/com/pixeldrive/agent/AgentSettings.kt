@@ -10,6 +10,8 @@ object AgentSettings {
     private const val STT_LOCALE = "stt_locale"
     private const val QUIET_TIMEOUT = "quiet_timeout_seconds"
     private const val HANDS_FREE_KWS = "hands_free_kws"
+    private const val OPEN_MIC_DEFAULT = "open_mic_default"
+    private const val CACHED_STT_LOCALE = "cached_stt_locale"
     const val LOCALE_DEVICE = "device"
     const val LOCALE_EN_IN = "en-IN"
     const val DEFAULT_QUIET_TIMEOUT_SECONDS = 12
@@ -31,6 +33,31 @@ object AgentSettings {
         if (!p.contains(HANDS_FREE_KWS)) {
             p.edit().putBoolean(HANDS_FREE_KWS, false).apply()
         }
+        if (!p.contains(OPEN_MIC_DEFAULT)) {
+            p.edit().putBoolean(OPEN_MIC_DEFAULT, false).apply()
+        }
+    }
+
+    /** Continuous open-mic STT is opt-in; wake-word-only KWS is the default idle mode. */
+    fun openMicDefaultEnabled(context: Context): Boolean =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(OPEN_MIC_DEFAULT, false)
+
+    fun setOpenMicDefaultEnabled(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putBoolean(OPEN_MIC_DEFAULT, enabled)
+            .apply()
+    }
+
+    /** Cached working offline STT locale after fallback (e.g. en-US after en-IN error=13). */
+    fun cachedSttLocale(context: Context): String? =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(CACHED_STT_LOCALE, null)
+            ?.trim()?.takeIf { it.isNotEmpty() }
+
+    fun setCachedSttLocale(context: Context, tag: String?) {
+        val edit = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+        if (tag.isNullOrBlank()) edit.remove(CACHED_STT_LOCALE)
+        else edit.putString(CACHED_STT_LOCALE, tag.trim())
+        edit.apply()
     }
 
     /** Hands-free keyword spotting is opt-in; normal SpeechRecognizer stays active by default. */
@@ -68,7 +95,10 @@ object AgentSettings {
 
     fun setSttLocale(context: Context, tag: String) {
         val normalized = if (tag.trim().equals(LOCALE_DEVICE, ignoreCase = true)) LOCALE_DEVICE else LOCALE_EN_IN
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(STT_LOCALE, normalized).apply()
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString(STT_LOCALE, normalized)
+            .remove(CACHED_STT_LOCALE)
+            .apply()
     }
 
     /** Cycles en-IN -> device default for accent/locale selection. */

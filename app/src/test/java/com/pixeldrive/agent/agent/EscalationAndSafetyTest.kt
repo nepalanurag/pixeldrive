@@ -22,9 +22,10 @@ class EscalationAndSafetyTest {
         assertEquals(BlindApp.TIKTOK, blind.blindApp)
         assertFalse(blind.needsScreenshot)
 
-        val compiled = EscalationLadder.decide("toggle dark mode", "com.android.settings", hasCompiledSkill = true, hasTpuRouter = true)
-        assertEquals(Tier.TIER1B_COMPILED, compiled.tier)
-        assertFalse(compiled.needsScreenshot)
+        // Compiled skill replay is disabled on the live path so stale scripts never execute.
+        val noReplay = EscalationLadder.decide("toggle dark mode", "com.android.settings", hasCompiledSkill = true, hasTpuRouter = true)
+        assertEquals(Tier.TIER1B_ROUTER, noReplay.tier)
+        assertFalse(noReplay.needsScreenshot)
 
         val router = EscalationLadder.decide("toggle dark mode", "com.android.settings", hasCompiledSkill = false, hasTpuRouter = true)
         assertEquals(Tier.TIER1B_ROUTER, router.tier)
@@ -50,9 +51,9 @@ class EscalationAndSafetyTest {
         val screenQa = EscalationLadder.decide("which dish on this menu is good?", "com.example.food", hasTpuRouter = true)
         assertFalse(EscalationLadder.requiresSkillLookup(screenQa))
         val router = EscalationLadder.decide("toggle dark mode", "com.android.settings", hasTpuRouter = true)
-        assertTrue(EscalationLadder.requiresSkillLookup(router))
+        assertFalse("compiled skill lookup is disabled on the live path", EscalationLadder.requiresSkillLookup(router))
         val vlmOnly = EscalationLadder.decide("toggle dark mode", "com.android.settings", hasTpuRouter = false)
-        assertTrue(EscalationLadder.requiresSkillLookup(vlmOnly))
+        assertFalse("compiled skill lookup is disabled on the live path", EscalationLadder.requiresSkillLookup(vlmOnly))
         assertEquals(Tier.TIER2_VLM, EscalationLadder.routerMissTier(hasVlm = true))
         assertEquals(Tier.TIER1B_ROUTER, EscalationLadder.routerMissTier(hasVlm = false))
     }
@@ -351,5 +352,30 @@ class EscalationAndSafetyTest {
         val repeated = """<tool_call>{"action_type":"click","coordinate":[500,411]}</tool_call>
             <tool_call>{"action_type":"click","coordinate":[600,500]}</tool_call>"""
         assertEquals(AgentAction.Tap(500, 411), AgentActionParser.parse(repeated))
+    }
+
+    @Test fun compoundWhatsAppAndSettingsFlowsPreserveConfirmationAndSwitchRouting() {
+        val wa = NpuAgentPrompt.parseCompoundOpen("open WhatsApp and send hello to Alice")
+        assertEquals(NpuAgentPrompt.CompoundOpen("WhatsApp", "send hello to Alice"), wa)
+        assertNotNull(
+            "compound rest 'send hello to Alice' must be detected by ConfirmationPolicy so fast path cannot bypass gating",
+            ConfirmationPolicy.detect(wa!!.rest),
+        )
+        val waSendUi = ConfirmationPolicy.detectUi("Send", "com.whatsapp:id/send", "com.whatsapp")
+        assertNotNull(waSendUi)
+        assertEquals(ActionKind.WHATSAPP_SEND, waSendUi!!.kind)
+
+        // Mis-indexed type focusing a risky button or PIN label must be gated/blocked.
+        assertEquals(ActionKind.WHATSAPP_SEND, ConfirmationPolicy.detectUi("Send", "com.whatsapp:id/send", "com.whatsapp")?.kind)
+        assertTrue(SecurityGuardrails.sensitiveField(false, 0, "Enter your PIN"))
+
+        // Compound Settings flow routes cleanly into AccessibilityGoal.Tap(preferSwitch = true, desiredOn = true).
+        val settings = NpuAgentPrompt.parseCompoundOpen("open Settings and turn on dark mode")
+        assertEquals(NpuAgentPrompt.CompoundOpen("Settings", "turn on dark mode"), settings)
+        assertNull(ConfirmationPolicy.detect(settings!!.rest))
+        assertEquals(
+            AccessibilityGoal.Tap("dark mode", preferSwitch = true, desiredOn = true),
+            AccessibilityGoalParser.parse(settings.rest),
+        )
     }
 }

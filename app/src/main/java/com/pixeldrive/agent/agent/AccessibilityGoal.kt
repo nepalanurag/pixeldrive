@@ -6,6 +6,8 @@ enum class CameraAction { TOGGLE, FLIP_FRONT, FLIP_BACK, SHUTTER, START_RECORDIN
 sealed interface AccessibilityGoal {
     data class Tap(val label: String, val preferSwitch: Boolean = false, val desiredOn: Boolean? = null) : AccessibilityGoal
     data class Scroll(val direction: String) : AccessibilityGoal
+    data object Refresh : AccessibilityGoal
+    data object ShowLastPhoto : AccessibilityGoal
     data class TypeText(val text: String) : AccessibilityGoal
     data class Search(val text: String) : AccessibilityGoal
     data class Camera(val action: CameraAction) : AccessibilityGoal
@@ -13,6 +15,8 @@ sealed interface AccessibilityGoal {
     data object Next : AccessibilityGoal
     data object Previous : AccessibilityGoal
     data object FirstItem : AccessibilityGoal
+    data class OpenPost(val author: String? = null) : AccessibilityGoal
+    data class FeedAction(val verb: String, val author: String? = null) : AccessibilityGoal
 }
 
 /** Deterministic parser for natural camera commands. */
@@ -48,18 +52,30 @@ object CameraCommandParser {
             """^stop\s+video\s+recording$""", RegexOption.IGNORE_CASE
     )
 
+    private val openCameraPrefix = Regex(
+        """^(?:(?:open|launch|start)\s+(?:the\s+)?camera(?:\s+app)?(?:\s+(?:and\s+then|and|then))?\s+|camera\s+(?:and\s+then\s+|and\s+|then\s+)?)(?=\S)""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    private fun matchSingleAction(text: String): CameraAction? = when {
+        flipFront.matches(text) -> CameraAction.FLIP_FRONT
+        flipBack.matches(text) -> CameraAction.FLIP_BACK
+        toggle.matches(text) -> CameraAction.TOGGLE
+        shutter.matches(text) -> CameraAction.SHUTTER
+        startRecording.matches(text) -> CameraAction.START_RECORDING
+        stopRecording.matches(text) -> CameraAction.STOP_RECORDING
+        else -> null
+    }
+
     fun parse(raw: String): CameraAction? {
         val text = CommandParser.normalize(raw)
         if (text.isEmpty()) return null
-        return when {
-            flipFront.matches(text) -> CameraAction.FLIP_FRONT
-            flipBack.matches(text) -> CameraAction.FLIP_BACK
-            toggle.matches(text) -> CameraAction.TOGGLE
-            shutter.matches(text) -> CameraAction.SHUTTER
-            startRecording.matches(text) -> CameraAction.START_RECORDING
-            stopRecording.matches(text) -> CameraAction.STOP_RECORDING
-            else -> null
+        matchSingleAction(text)?.let { return it }
+        val rest = openCameraPrefix.replaceFirst(text, "").trim()
+        if (rest.isNotEmpty() && rest != text) {
+            return matchSingleAction(rest)
         }
+        return null
     }
 
     private data class SequencePattern(val regex: Regex, val actions: List<CameraAction>)
@@ -112,10 +128,12 @@ object CameraCommandParser {
      * or null unless the whole phrase is only camera/delete steps and connectors.
      */
     fun parseSequence(raw: String): List<CameraAction>? {
-        val text = raw.lowercase()
+        val rawNorm = raw.lowercase()
             .replace(Regex("""[!?,.;:]+"""), " ")
             .replace(Regex("""\s+"""), " ")
             .trim()
+        val stripped = openCameraPrefix.replaceFirst(rawNorm, "").trim()
+        val text = if (stripped.isNotEmpty()) stripped else rawNorm
         if (text.isEmpty() || text.length > 220) return null
         val hits = mutableListOf<SequenceHit>()
         for (pattern in sequencePatterns) {
@@ -149,6 +167,18 @@ object AccessibilityGoalParser {
         """^(?:scroll|swipe)\s+(up|down|left|right)(?:\s+(?:a\s+bit|slightly|the\s+(?:screen|page)|this\s+(?:screen|page)))?$""",
         RegexOption.IGNORE_CASE,
     )
+    private val bareScroll = Regex(
+        """^(?:keep\s+)?scroll(?:ing)?(?:\s+more)?$""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val refresh = Regex(
+        """^(?:(?:refresh|reload)(?:\s+(?:the\s+|this\s+|my\s+)?(?:feed|page|screen|timeline|app))?|pull\s+(?:down\s+)?to\s+refresh)$""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val showLastPhoto = Regex(
+        """^(?:show|open|view|see)\s+(?:me\s+)?(?:the\s+|that\s+|my\s+|last\s+)?(?:picture|photo|pic|image|shot)(?:\s+(?:that\s+|which\s+)?(?:we|i|you)\s+(?:just\s+)?(?:took|clicked|captured|snapped)|\s+(?:just\s+)?taken)?$""",
+        RegexOption.IGNORE_CASE,
+    )
     private val nextItem = Regex(
         """^(?:(?:scroll|swipe|go|move|jump)\s+(?:to\s+)?(?:the\s+)?next(?:\s+(?:one|item|page|photo|picture|video|clip|reel|short))?|(?:show|open|play)\s+(?:me\s+)?(?:the\s+)?next(?:\s+(?:one|item|page|photo|picture|video|clip|reel|short))?|skip(?:\s+(?:to\s+)?(?:the\s+)?(?:next\s+)?(?:this\s+|the\s+)?(?:video|clip|reel|short|one|item))?|next(?:\s+(?:one|item|page|photo|picture|video|clip|reel|short))?)$""",
         RegexOption.IGNORE_CASE,
@@ -158,7 +188,15 @@ object AccessibilityGoalParser {
         RegexOption.IGNORE_CASE,
     )
     private val firstItem = Regex(
-        """^(?:(?:open|tap|click|select|choose|pick)\s+(?:the\s+)?(?:first|1st)(?:\s+(?:one|item|result|option|photo|picture|place|match))?|(?:the\s+)?first\s+(?:one|item|result|option))$""",
+        """^(?:(?:open|tap|click|select|choose|pick|play|watch)\s+(?:on\s+)?(?:the\s+|that\s+|this\s+)?(?:first|1st)(?:\s+(?:one|item|result|option|photo|picture|pic|image|video|clip|reel|short|post|tweet|thread|place|match))?|(?:the\s+|that\s+|this\s+)?first\s+(?:one|item|result|option|photo|picture|pic|image|video|clip|reel|short|post|tweet|thread))$""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val openPost = Regex(
+        """^(?:open|tap|click|read|view)\s+(?:on\s+)?(?:the\s+|that\s+|this\s+)?(?:tweet|post|thread)(?:\s+(?:from|by)\s+(.+))?$""",
+        RegexOption.IGNORE_CASE,
+    )
+    private val feedAction = Regex(
+        """^(like|unlike|repost|retweet|bookmark)\s+(?:on\s+)?(?:the\s+|that\s+|this\s+)?(?:tweet|post)(?:\s+(?:from|by)\s+(.+))?$""",
         RegexOption.IGNORE_CASE,
     )
     private val typeText = Regex(
@@ -168,6 +206,9 @@ object AccessibilityGoalParser {
     private val search = Regex(
         """^(?:search|look\s+up)\s+(?:for\s+)?["']?(.+?)["']?$""",
         RegexOption.IGNORE_CASE,
+    )
+    private val compoundSearchFollowUp = Regex(
+        """(?i)(?:,\s*|\s+)(?:then|and\s+then|after\s+that|and\s+(?:play|open|tap|click|select|tell|send|type|press|check|scroll|pick))\b"""
     )
     private val turnOn = Regex("""^(?:turn\s+on|switch\s+on|enable)\s+(.+)$""", RegexOption.IGNORE_CASE)
     private val turnOff = Regex("""^(?:turn\s+off|switch\s+off|disable)\s+(.+)$""", RegexOption.IGNORE_CASE)
@@ -183,21 +224,34 @@ object AccessibilityGoalParser {
     private val leading = Regex("""^(?:the|this|that|a|an)\s+""", RegexOption.IGNORE_CASE)
 
     fun parse(raw: String): AccessibilityGoal? {
-        val text = CommandParser.normalize(raw)
+        val text = CommandParser.stripPolitePrefix(CommandParser.normalize(raw))
         if (text.isEmpty() || text.length > 160) return null
         CameraCommandParser.parse(text)?.let { return AccessibilityGoal.Camera(it) }
         CameraCommandParser.parseSequence(text)?.let { return AccessibilityGoal.CameraSequence(it) }
         scroll.matchEntire(text)?.let { return AccessibilityGoal.Scroll(it.groupValues[1].lowercase()) }
+        if (bareScroll.matches(text)) return AccessibilityGoal.Scroll("down")
+        if (refresh.matches(text)) return AccessibilityGoal.Refresh
+        if (showLastPhoto.matches(text)) return AccessibilityGoal.ShowLastPhoto
         if (nextItem.matches(text)) return AccessibilityGoal.Next
         if (prevItem.matches(text)) return AccessibilityGoal.Previous
         if (firstItem.matches(text)) return AccessibilityGoal.FirstItem
+        feedAction.matchEntire(text)?.let { m ->
+            val verb = m.groupValues[1].lowercase()
+            val author = m.groupValues[2].trim().trim('"', '\'').takeIf { it.isNotEmpty() && it.length <= 48 && !hasMultiStepConnector(it) }
+            if (m.groupValues[2].isBlank() || author != null) return AccessibilityGoal.FeedAction(verb, author)
+        }
+        openPost.matchEntire(text)?.let { m ->
+            val author = m.groupValues[1].trim().trim('"', '\'').takeIf { it.isNotEmpty() && it.length <= 48 && !hasMultiStepConnector(it) }
+            if (m.groupValues[1].isBlank() || author != null) return AccessibilityGoal.OpenPost(author)
+        }
         typeText.matchEntire(text)?.let { m ->
             val text = m.groupValues[1].trim()
             if (text.isNotEmpty() && text.length <= 2048) return AccessibilityGoal.TypeText(text)
         }
         search.matchEntire(text)?.let { m ->
-            val text = m.groupValues[1].trim()
-            if (text.isNotEmpty() && text.length <= 120) return AccessibilityGoal.Search(text)
+            val query = m.groupValues[1].trim()
+            val hasFollowUp = compoundSearchFollowUp.containsMatchIn(query)
+            if (query.isNotEmpty() && query.length <= 120 && !hasFollowUp) return AccessibilityGoal.Search(query)
         }
         switchState.matchEntire(text)?.let { m ->
             val label = cleanLabel(m.groupValues[1]) ?: return null
@@ -232,15 +286,34 @@ object AccessibilityGoalParser {
         return null
     }
 
+    private val bareDemonstrative = setOf(
+        "it", "this", "that", "these", "those", "this one", "that one", "one",
+    )
+    private val genericMediaOrItemNouns = setOf(
+        "video", "clip", "reel", "short", "photo", "picture", "post", "link", "item", "result", "option", "one", "card",
+    )
+    private val leadingDemonstrative = Regex("""^(?:this|that|these|those)\s+(.+)$""", RegexOption.IGNORE_CASE)
+
+    private fun isAmbiguousReference(raw: String): Boolean {
+        val trimmed = raw.trim().trim('"', '\'').lowercase()
+        if (trimmed in bareDemonstrative) return true
+        val match = leadingDemonstrative.matchEntire(trimmed) ?: return false
+        val rest = trailing.replace(match.groupValues[1].trim(), "").trim()
+        return rest in genericMediaOrItemNouns
+    }
+
+    private fun hasMultiStepConnector(text: String): Boolean =
+        Regex("""(?i)\s+(?:and|then|after\s+that|next)\s+""").containsMatchIn(text)
+
     private fun cleanLabel(raw: String): String? {
+        if (isAmbiguousReference(raw)) return null
         var label = raw.trim().trim('"', '\'')
         while (true) {
             val next = trailing.replace(leading.replaceFirst(label, "").trim(), "").trim()
             if (next == label) break
             label = next
         }
-        val multiStep = Regex("""(?i)\s+(?:and|then|after\s+that|next)\s+""").containsMatchIn(label)
-        return label.takeIf { it.isNotEmpty() && it.length <= 80 && !multiStep }
+        return label.takeIf { it.isNotEmpty() && it.length <= 80 && !hasMultiStepConnector(label) }
     }
 }
 

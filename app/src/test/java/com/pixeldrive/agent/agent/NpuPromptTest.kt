@@ -23,13 +23,15 @@ class NpuPromptTest {
         assertTrue(schema.getBoolean("additionalProperties") == false)
         val properties = schema.getJSONObject("properties")
         assertEquals(
-            setOf("index", "label", "text", "direction", "app", "action"),
+            setOf("index", "label", "text", "direction", "app", "submit", "note", "action"),
             properties.keys().asSequence().toSet(),
         )
         assertEquals("integer", properties.getJSONObject("index").getString("type"))
         assertEquals("string", properties.getJSONObject("label").getString("type"))
         assertEquals("string", properties.getJSONObject("text").getString("type"))
         assertEquals("string", properties.getJSONObject("app").getString("type"))
+        assertEquals("boolean", properties.getJSONObject("submit").getString("type"))
+        assertEquals("string", properties.getJSONObject("note").getString("type"))
         val directions = properties.getJSONObject("direction").getJSONArray("enum").let { arr ->
             (0 until arr.length()).map { arr.getString(it) }.toSet()
         }
@@ -53,6 +55,7 @@ class NpuPromptTest {
         )
         assertEquals(RouterPick.Type(null, "hello"), NpuAgentPrompt.parse("""{"action":"type hello"}"""))
         assertEquals(RouterPick.Scroll("down"), NpuAgentPrompt.parse("""{"action":"scroll","direction":"down"}"""))
+        assertEquals(RouterPick.Scroll("down"), NpuAgentPrompt.parse("""{"action":"scroll DOWN"}"""))
         assertEquals(RouterPick.OpenApp("Spotify"), NpuAgentPrompt.parse("""{"action":"open_app","app":"Spotify"}"""))
         assertEquals(RouterPick.Back, NpuAgentPrompt.parse("""{"action":"back"}"""))
         assertEquals(RouterPick.Home, NpuAgentPrompt.parse("""{"action":"home"}"""))
@@ -77,7 +80,7 @@ class NpuPromptTest {
     @Test fun systemPromptIsCompactAndTeachesModelDrivenDecisions() {
         val prompt = NpuAgentPrompt.systemPrompt()
         val words = prompt.split(Regex("\\s+")).filter { it.isNotBlank() }.size
-        assertTrue("system prompt holds the static rules once and stays bounded, was $words", words in 210..320)
+        assertTrue("system prompt holds the static rules once and stays bounded, was $words", words in 210..430)
         for (token in listOf(
             "Goal", "App", "Keyboard", "Focused", "Elements", "History",
             "tap", "type", "scroll", "open_app", "back", "home",
@@ -90,6 +93,9 @@ class NpuPromptTest {
         }
         assertFalse(prompt.contains("playbook", ignoreCase = true))
         assertFalse(prompt.contains("escalate_vision"))
+        assertFalse(prompt.contains("when in doubt, choose ask", ignoreCase = true))
+        assertTrue(prompt.contains("shutter/capture"))
+        assertTrue(prompt.contains("even if the screen stayed the same"))
     }
 
     @Test fun warmDeltaPromptIsCompactAndFreshFallbackUsesFullPrompt() {
@@ -130,7 +136,7 @@ class NpuPromptTest {
         assertTrue(delta.contains("App: com.android.settings"))
         assertTrue(delta.contains("Keyboard: hidden"))
         assertTrue(delta.contains("Focused: none"))
-        assertTrue(delta.contains("1: Use dark theme [switch, checked=true]"))
+        assertTrue(delta.contains("1: Use dark theme [switch, checked=true, mid]"))
         assertTrue(delta.contains("3. tap [5] Use dark theme -> ok (screen changed, switch off->on, state now on)"))
         assertTrue(delta.contains("2. tap [8] Dark theme -> ok (screen changed)"))
         assertFalse("delta drops older history already in the KV cache", delta.contains("1. tap [10] Display & touch"))
@@ -348,10 +354,10 @@ class NpuPromptTest {
         assertTrue(visible.contains("App: com.twitter.android"))
         assertTrue(visible.contains("Keyboard: visible"))
         assertTrue(visible.contains("Focused: Search"))
-        val like = visible.indexOf("2: Like [tap, selected=false] (in: @alice Just shipped)")
-        val wifi = visible.indexOf("4: Wi-Fi [switch, checked=true, selected=true]")
-        val reply = visible.indexOf("3: Reply [tap]")
-        val unlike = visible.indexOf("1: Unlike [tap, selected=true] (in: @bob Another post)")
+        val like = visible.indexOf("2: Like [tap, selected=false, top, edge] (in: @alice Just shipped)")
+        val wifi = visible.indexOf("4: Wi-Fi [switch, checked=true, selected=true, top, edge]")
+        val reply = visible.indexOf("3: Reply [tap, top, edge]")
+        val unlike = visible.indexOf("1: Unlike [tap, selected=true, bot] (in: @bob Another post)")
         assertTrue("selected/context fields must be formatted: $visible", like >= 0)
         assertTrue("switch state must be formatted", wifi >= 0)
         assertTrue("unlike state/context must be formatted", unlike >= 0)
@@ -446,11 +452,44 @@ class NpuPromptTest {
     @Test fun unclearSingleWordGoalIsDetectedAgainstElementsAndApps() {
         val nodes = listOf(node(1, "Camera"), node(2, "Display & touch"), node(3, "Dark theme"))
         assertTrue(NpuAgentPrompt.isUnclearSingleWord("Slip", nodes, listOf("Phone", "Messages", "Camera")))
+        assertTrue(NpuAgentPrompt.isUnclearSingleWord("Slip", listOf(node(1, "Flip camera")), emptyList()))
+        assertTrue("short substring inside label must not hide unclear word", NpuAgentPrompt.isUnclearSingleWord("lip", listOf(node(1, "Flip camera")), emptyList()))
+        assertTrue("2-letter substring inside label must not hide unclear word", NpuAgentPrompt.isUnclearSingleWord("is", nodes, emptyList()))
+        assertTrue("2-letter substring inside label must not hide unclear word", NpuAgentPrompt.isUnclearSingleWord("ip", nodes, emptyList()))
         assertFalse(NpuAgentPrompt.isUnclearSingleWord("Camera", nodes, emptyList()))
         assertFalse(NpuAgentPrompt.isUnclearSingleWord("Slip", nodes, listOf("Slip")))
         assertFalse(NpuAgentPrompt.isUnclearSingleWord("display", nodes, emptyList()))
+        assertFalse(NpuAgentPrompt.isUnclearSingleWord("WiFi", listOf(node(1, "Wi-Fi", "switch")), emptyList()))
+        assertFalse(NpuAgentPrompt.isUnclearSingleWord("insta", emptyList(), listOf("Instagram")))
+        assertFalse(NpuAgentPrompt.isUnclearSingleWord("ok", listOf(node(1, "OK")), emptyList()))
         assertFalse(NpuAgentPrompt.isUnclearSingleWord("back", nodes, emptyList()))
+        for (cmd in listOf("pause", "play", "resume", "skip", "prev", "like", "save", "copy", "paste", "undo", "screenshot", "selfie", "call", "post", "tweet", "confirm")) {
+            assertFalse("valid single-word command '$cmd' must not be rejected", NpuAgentPrompt.isUnclearSingleWord(cmd, emptyList(), emptyList()))
+        }
         assertFalse(NpuAgentPrompt.isUnclearSingleWord("open camera", nodes, emptyList()))
+    }
+
+    @Test fun systemPromptCoversUnlabeledVisualFallbackLabels() {
+        val prompt = NpuAgentPrompt.systemPrompt()
+        assertTrue(prompt.contains("unlabeled (element/View/ImageView)"))
+        assertTrue(prompt.contains("that video"))
+        assertTrue(prompt.contains("videos, photos, icons, feed cards, menus"))
+    }
+
+    @Test fun switchEffectPrefersLabelKindAndViewIdOverSharedWidgetId() {
+        val darkBefore = PickNode(1, "Use dark theme", "switch", checked = false, viewId = "android:id/switch_widget")
+        val wifiBefore = PickNode(2, "Wi-Fi", "switch", checked = true, viewId = "android:id/switch_widget")
+        val afterFlipped = listOf(
+            PickNode(1, "Use dark theme", "switch", checked = true, viewId = "android:id/switch_widget"),
+            PickNode(2, "Wi-Fi", "switch", checked = true, viewId = "android:id/switch_widget"),
+        )
+        assertEquals("off->on", AgentRuntime.switchEffect(darkBefore, afterFlipped))
+        assertNull("unchanged switch sharing the same viewId must not report a flip", AgentRuntime.switchEffect(wifiBefore, afterFlipped))
+        val afterOff = listOf(
+            PickNode(1, "Use dark theme", "switch", checked = false, viewId = "android:id/switch_widget"),
+            PickNode(2, "Wi-Fi", "switch", checked = false, viewId = "android:id/switch_widget"),
+        )
+        assertEquals("on->off", AgentRuntime.switchEffect(wifiBefore, afterOff))
     }
 
     @Test fun pickNodeStateAndTinyVisibilityFilter() {
@@ -513,5 +552,390 @@ class NpuPromptTest {
 
         val labelled = LiteRtVisionEngine.normalizeExtraction("""{"index":2}""", prompt, marks)!!
         assertTrue(labelled.contains("\"label\":\"Like\""))
+    }
+
+    @Test fun accessibilityMatchPolicyRejectsGenericSubstrings() {
+        assertNull(AccessibilityMatchPolicy.labelScore("Mode", "dark mode"))
+        assertNull(AccessibilityMatchPolicy.labelScore("Wireless debugging", "dark mode"))
+        assertNull(AccessibilityMatchPolicy.labelScore("Use wireless debugging", "dark mode"))
+        assertNull(AccessibilityMatchPolicy.labelScore("Darkened", "dark"))
+        assertEquals(0, AccessibilityMatchPolicy.labelScore("Dark theme", "dark theme"))
+        assertEquals(5, AccessibilityMatchPolicy.labelScore("Wi-Fi", "wifi"))
+        assertNotNull(AccessibilityMatchPolicy.labelScore("Use dark theme", "dark theme"))
+        assertNotNull(AccessibilityMatchPolicy.labelScore("Use Wi-Fi", "Wi-Fi"))
+    }
+
+    @Test fun switchTargetGuardBlocksUnrelatedSwitchAndAllowsValidMatches() {
+        assertFalse(
+            SwitchTargetGuard.isPlausible(
+                goal = "toggle dark mode",
+                switchLabel = "Use wireless debugging",
+                switchContext = "Debug mode when Wi-Fi is connected",
+                screenTitle = "Wireless debugging",
+                semanticSimilarity = { 0.35 },
+            )
+        )
+        assertFalse(
+            "shared generic word 'mode' must not let Airplane mode match dark mode",
+            SwitchTargetGuard.isPlausible(
+                goal = "toggle dark mode",
+                switchLabel = "Airplane mode",
+                screenTitle = "Network & internet",
+            )
+        )
+        assertTrue(
+            SwitchTargetGuard.isPlausible(
+                goal = "toggle dark mode",
+                switchLabel = "Use dark theme",
+                screenTitle = "Dark theme",
+            )
+        )
+        assertTrue(
+            "generic switch label on matching screen title passes",
+            SwitchTargetGuard.isPlausible(
+                goal = "toggle dark mode",
+                switchLabel = "On",
+                screenTitle = "Dark theme",
+            )
+        )
+        assertTrue(
+            SwitchTargetGuard.isPlausible(
+                goal = "turn on wifi",
+                switchLabel = "Use Wi-Fi",
+                screenTitle = "Internet",
+            )
+        )
+        assertTrue(
+            "high semantic cosine allows genuine synonyms",
+            SwitchTargetGuard.isPlausible(
+                goal = "turn on blue light filter",
+                switchLabel = "Use Night Light",
+                screenTitle = "Display",
+                semanticSimilarity = { 0.78 },
+            )
+        )
+        assertTrue(
+            "pronoun-only toggle goal cannot be rejected lexically",
+            SwitchTargetGuard.isPlausible(goal = "toggle it", switchLabel = "Use wireless debugging"),
+        )
+    }
+
+    @Test fun phoneStateScreenTitleAppearsInFullAndDeltaPrompts() {
+        val state = PhoneState("com.android.settings", keyboardVisible = false, focusedElement = null, screenTitle = "Wireless debugging")
+        val full = NpuAgentPrompt.prompt("toggle dark mode", "com.android.settings", emptyList(), emptyList(), phoneState = state)
+        val delta = NpuAgentPrompt.deltaPrompt("com.android.settings", emptyList(), emptyList(), phoneState = state)
+        assertTrue(full.contains("Screen: Wireless debugging"))
+        assertTrue(delta.contains("Screen: Wireless debugging"))
+        assertTrue(NpuAgentPrompt.systemPrompt().contains("Never tap an unrelated switch"))
+    }
+
+    @Test fun singleToggleAutoFinishAndVoiceDedupPolicies() {
+        assertTrue(AgentLoopPolicy.isSingleToggleGoal("toggle dark mode"))
+        assertTrue(AgentLoopPolicy.isSingleToggleGoal("turn on wifi"))
+        assertTrue(AgentLoopPolicy.isSingleToggleGoal("turn off bluetooth"))
+        assertFalse(AgentLoopPolicy.isSingleToggleGoal("open Settings and turn on dark mode"))
+        assertFalse(AgentLoopPolicy.isSingleToggleGoal("toggle dark mode twice"))
+
+        assertEquals(null, AgentLoopPolicy.desiredSwitchState("toggle dark mode"))
+        assertEquals(true, AgentLoopPolicy.desiredSwitchState("turn on dark mode"))
+        assertEquals(false, AgentLoopPolicy.desiredSwitchState("turn off dark mode"))
+
+        assertTrue(AgentLoopPolicy.isToggleSatisfied("toggle dark mode", "off->on"))
+        assertTrue(AgentLoopPolicy.isToggleSatisfied("toggle dark mode", "on->off"))
+        assertTrue(AgentLoopPolicy.isToggleSatisfied("turn on dark mode", "off->on"))
+        assertFalse(AgentLoopPolicy.isToggleSatisfied("turn on dark mode", "on->off"))
+        assertTrue(AgentLoopPolicy.isToggleSatisfied("turn off dark mode", "on->off"))
+        assertFalse(AgentLoopPolicy.isToggleSatisfied("toggle dark mode", null))
+        assertFalse(AgentLoopPolicy.isToggleSatisfied("open Settings and turn on dark mode", "off->on"))
+
+        assertTrue(AgentLoopPolicy.allowsRepeatedTap("volume up"))
+        assertTrue(AgentLoopPolicy.allowsRepeatedTap("take a photo again"))
+        assertFalse(AgentLoopPolicy.allowsRepeatedTap("click picture"))
+        assertEquals(2, AgentLoopPolicy.MAX_GUARD_REJECTIONS_PER_SCREEN)
+
+        assertTrue(VoiceDedupPolicy.isDuplicate("click picture", "click picture!", 800L))
+        assertFalse(VoiceDedupPolicy.isDuplicate("click picture", "click picture", 1600L))
+        assertFalse(VoiceDedupPolicy.isDuplicate("flip camera", "click picture", 300L))
+
+        assertEquals(SettingsPage.DISPLAY, PhoneIndex.settingsPageForToggleTarget("dark mode"))
+        assertEquals(SettingsPage.DISPLAY, PhoneIndex.settingsPageForToggleTarget("dark theme"))
+        assertEquals(SettingsPage.WIFI, PhoneIndex.settingsPageForToggleTarget("wi-fi"))
+        assertEquals(SettingsPage.BLUETOOTH, PhoneIndex.settingsPageForToggleTarget("bluetooth"))
+        assertNull(PhoneIndex.settingsPageForToggleTarget("some random app toggle"))
+    }
+
+    @Test fun repeatTapLockKeyAndEffectFormattingAndCameraOpenCaptureParsing() {
+        val k1 = AgentLoopPolicy.tapElementKey("com.google.android.GoogleCamera", "Take photo", 540, 1799)
+        val k2 = AgentLoopPolicy.tapElementKey("com.google.android.googlecamera", "  take photo  ", 540, 1799)
+        assertEquals("lock key must normalize package/label and ignore screenTitle", k1, k2)
+        assertTrue(AgentLoopPolicy.repeatTapShouldSucceed(anyTapSucceeded = true, switchFlipped = false))
+        assertTrue(AgentLoopPolicy.repeatTapShouldSucceed(anyTapSucceeded = false, switchFlipped = true))
+        assertFalse(AgentLoopPolicy.repeatTapShouldSucceed(anyTapSucceeded = false, switchFlipped = false))
+
+        assertEquals("tapped", AgentLoopPolicy.formatTapEffect(changed = false, switchChange = null, repeatedTap = false))
+        assertEquals("screen unchanged", AgentLoopPolicy.formatTapEffect(changed = false, switchChange = null, repeatedTap = true))
+        assertEquals("screen changed", AgentLoopPolicy.formatTapEffect(changed = true, switchChange = null, repeatedTap = false))
+        assertEquals(
+            "tapped, switch off->on, state now on",
+            AgentLoopPolicy.formatTapEffect(changed = false, switchChange = "off->on", repeatedTap = false),
+        )
+
+        assertEquals(CameraAction.SHUTTER, CameraCommandParser.parse("open camera and click picture"))
+        assertEquals(CameraAction.SHUTTER, CameraCommandParser.parse("open camera take a photo"))
+        assertEquals(CameraAction.SHUTTER, CameraCommandParser.parse("camera click picture"))
+        assertEquals(CameraAction.FLIP_FRONT, CameraCommandParser.parse("open camera and flip to front"))
+        assertEquals(AccessibilityGoal.Camera(CameraAction.SHUTTER), AccessibilityGoalParser.parse("open camera and click picture"))
+        assertNull("bare 'open camera' should remain an app launch without shooting", CameraCommandParser.parse("open camera"))
+    }
+
+    @Test fun sanitizeForModelStripsLoneSurrogatesAndControlCharsAndPreservesEmoji() {
+        val validEmoji = "\uD83D\uDE80"
+        val loneHigh = "\uD83D"
+        val loneLow = "\uDE80"
+        val raw = "Hi\u0000 $validEmoji $loneHigh middle $loneLow\u0007\u001F\u007F!"
+        assertEquals("Hi $validEmoji  middle !", NpuAgentPrompt.sanitizeForModel(raw))
+        // Truncating right in the middle of a surrogate pair must drop the half-pair instead of splitting it.
+        assertEquals("ab", NpuAgentPrompt.sanitizeForModel("ab$validEmoji", maxChars = 3))
+        assertEquals("ab$validEmoji", NpuAgentPrompt.sanitizeForModel("ab$validEmoji", maxChars = 4))
+    }
+
+    @Test fun singleItemOpenGoalAndNoProgressBreakerPolicies() {
+        assertTrue(AgentLoopPolicy.isSingleItemOpenGoal("Click on the first picture"))
+        assertTrue(AgentLoopPolicy.isSingleItemOpenGoal("open the first tweet"))
+        assertTrue(AgentLoopPolicy.isSingleItemOpenGoal("tap the first one"))
+        assertTrue(AgentLoopPolicy.isSingleItemOpenGoal("play the first video"))
+        assertFalse(AgentLoopPolicy.isSingleItemOpenGoal("open Photos and click on the first picture"))
+        assertFalse(AgentLoopPolicy.isSingleItemOpenGoal("toggle dark mode"))
+
+        assertEquals(3, AgentLoopPolicy.MAX_CONSECUTIVE_NO_PROGRESS)
+        assertEquals(2, AgentLoopPolicy.MAX_FAILED_OPEN_APP)
+        assertFalse(AgentLoopPolicy.shouldStopForNoProgress(0, 0))
+        assertFalse(AgentLoopPolicy.shouldStopForNoProgress(2, 1))
+        assertTrue(AgentLoopPolicy.shouldStopForNoProgress(3, 0))
+        assertTrue(AgentLoopPolicy.shouldStopForNoProgress(1, 2))
+    }
+
+    @Test fun visibleScreenTextExcludesPasswordClickableAndEditableAndDeduplicates() {
+        val items = listOf(
+            ScreenTextItem("Battery level"),
+            ScreenTextItem("84%"),
+            ScreenTextItem("84%"),
+            ScreenTextItem("Charging · Full in 40 min"),
+            ScreenTextItem("super-secret-password", isPassword = true),
+            ScreenTextItem("123456", isSensitive = true),
+            ScreenTextItem("Search settings", isEditable = true),
+            ScreenTextItem("Open button", isClickable = true),
+            ScreenTextItem("."),
+            ScreenTextItem("5"),
+        )
+        val extracted = ScreenTextExtractor.extract(items, maxChars = 120)
+        assertTrue(extracted.contains("Battery level"))
+        assertTrue(extracted.contains("84%"))
+        assertTrue(extracted.contains("Charging"))
+        assertTrue(extracted.contains("5"))
+        assertFalse("password must never leak into Text:", extracted.contains("secret"))
+        assertFalse("sensitive field must never leak into Text:", extracted.contains("123456"))
+        assertFalse("editable text must be excluded", extracted.contains("Search settings"))
+        assertFalse("clickable labels belong in Elements:", extracted.contains("Open button"))
+        assertEquals("duplicates must be removed", 1, Regex("84%").findAll(extracted).count())
+    }
+
+    @Test fun typeSubmitNoteIncidentAndHistoryFoldingWorkCleanly() {
+        val parsed = NpuAgentPrompt.parseWithNote(
+            """{"index":2,"text":"lofi beats","submit":true,"note":"searched YT, next play first video","action":"type"}"""
+        )
+        assertEquals(RouterPick.Type(2, "lofi beats", submit = true), parsed.pick)
+        assertEquals("searched YT, next play first video", parsed.note)
+        assertEquals(RouterPick.Type(2, "hello", submit = false), NpuAgentPrompt.parse("""{"index":2,"text":"hello","action":"type"}"""))
+
+        val history = listOf(
+            "1. open_app Settings -> ok (screen changed)",
+            "2. tap [10] Battery -> ok (screen changed)",
+            "3. scroll down -> ok (screen changed)",
+            "4. tap [5] Battery usage -> ok (screen changed)",
+            "5. invalid -> failed: bad json",
+        )
+        val (earlier, recentFull) = NpuAgentPrompt.foldHistory(history, NpuAgentPrompt.FULL_VERBATIM_HISTORY)
+        assertNotNull(earlier)
+        assertTrue(earlier!!.contains("1:open_app Settings(ok)"))
+        assertTrue(earlier.contains("2:tap Battery(ok)"))
+        assertEquals(3, recentFull.size)
+        assertEquals("5. invalid -> failed: bad json", recentFull.last())
+
+        val state = PhoneState(
+            foregroundPackage = "com.android.settings",
+            screenTitle = "Battery",
+            visibleText = "84% | About 1 day, 2 hr left",
+            workingNote = "checked battery, reply with %",
+            incident = "tap [Battery saver] failed: target disappeared",
+        )
+        val full = NpuAgentPrompt.prompt("check battery percentage", "com.android.settings", emptyList(), history, phoneState = state)
+        val delta = NpuAgentPrompt.deltaPrompt("com.android.settings", emptyList(), history, phoneState = state)
+        for (p in listOf(full, delta)) {
+            assertTrue(p.contains("Text: 84% | About 1 day, 2 hr left"))
+            assertTrue(p.contains("Note: checked battery, reply with %"))
+            assertTrue(p.contains("Incident: tap [Battery saver] failed: target disappeared"))
+            assertTrue(p.contains("Earlier:"))
+        }
+        val cleared = state.copy(incident = null)
+        assertFalse(NpuAgentPrompt.deltaPrompt("com.android.settings", emptyList(), history, phoneState = cleared).contains("Incident:"))
+
+        assertEquals(NodeClickPolicy.Outcome.ACTION_CLICK, NodeClickPolicy.decide(verified = true, actionClickSucceeded = true))
+        assertEquals(NodeClickPolicy.Outcome.COORD_FALLBACK, NodeClickPolicy.decide(verified = true, actionClickSucceeded = false))
+        assertEquals(NodeClickPolicy.Outcome.ABORT_PRECHECK, NodeClickPolicy.decide(verified = false, actionClickSucceeded = false))
+        assertTrue(NodeClickPolicy.labelMatches("Display & touch", "Display"))
+        assertFalse(NodeClickPolicy.labelMatches("Wireless debugging", "Dark theme"))
+        assertTrue(AgentLoopPolicy.isSearchOnlyGoal("Open Google Maps and search for coffee near me"))
+        assertTrue(AgentLoopPolicy.isSearchOnlyGoal("search for coffee near me"))
+        assertFalse(AgentLoopPolicy.isSearchOnlyGoal("Open YouTube and search for lofi beats, then play the first video"))
+        assertFalse(AgentLoopPolicy.isSearchOnlyGoal("Open WhatsApp, search for Mom, and type hello"))
+    }
+
+    @Test fun singleActionAutoFinishScrollCapCyclesNoOpDoneAndVoiceSearchGuard() {
+        assertTrue(AgentLoopPolicy.isSingleActionUiGoal("Tap on that tweet from MoiDawg"))
+        assertTrue(AgentLoopPolicy.isSingleActionUiGoal("Open the first photo"))
+        assertTrue(AgentLoopPolicy.isSingleItemOpenGoal("Tap on that first tweet"))
+        assertTrue(AgentLoopPolicy.isSingleActionUiGoal("Come back"))
+        assertFalse(AgentLoopPolicy.isSingleActionUiGoal("Open Twitter and refresh"))
+        assertFalse(AgentLoopPolicy.isSingleActionUiGoal("Open Settings and turn on dark mode"))
+        assertFalse(AgentLoopPolicy.isSingleActionUiGoal("Open Google Maps and search for coffee near me"))
+
+        assertEquals(3, AgentLoopPolicy.MAX_CONSECUTIVE_SCROLLS)
+        assertFalse(AgentLoopPolicy.shouldStopForScrollCap(2))
+        assertTrue(AgentLoopPolicy.shouldStopForScrollCap(3))
+
+        assertFalse(AgentLoopPolicy.detectScreenCycle(listOf("A", "B", "C"), "D"))
+        assertTrue(AgentLoopPolicy.detectScreenCycle(listOf("A", "B", "A"), "B"))
+        assertTrue(AgentLoopPolicy.detectScreenCycle(listOf("A", "A", "A"), "A"))
+
+        assertFalse(AgentLoopPolicy.allowDoneWithoutChange(anySideEffect = false, alreadySatisfiedSwitch = false, informational = false))
+        assertTrue(AgentLoopPolicy.allowDoneWithoutChange(anySideEffect = true, alreadySatisfiedSwitch = false, informational = false))
+        assertTrue(AgentLoopPolicy.allowDoneWithoutChange(anySideEffect = false, alreadySatisfiedSwitch = true, informational = false))
+        assertTrue(AgentLoopPolicy.allowDoneWithoutChange(anySideEffect = false, alreadySatisfiedSwitch = false, informational = true))
+
+        assertTrue(AgentLoopPolicy.isVoiceSearchControl("Voice search", "com.google.android.youtube:id/voice_search"))
+        assertTrue(AgentLoopPolicy.isVoiceSearchControl("Microphone", null))
+        assertFalse(AgentLoopPolicy.isVoiceSearchControl("Search", "com.google.android.youtube:id/menu_item_view"))
+    }
+
+    @Test fun explicitTargetCustomActionsAndCompactJsonCompatibility() {
+        assertTrue(AgentLoopPolicy.matchesExplicitTarget("tap grok", "Grok"))
+        assertTrue(AgentLoopPolicy.matchesExplicitTarget("open notifications tab", "Notifications tab"))
+        assertFalse(AgentLoopPolicy.matchesExplicitTarget("tap on that first tweet", "Grok"))
+
+        // CustomAccessibilityActionPolicy prefers safe click/open/target actions and rejects destructive ones.
+        assertEquals(
+            101,
+            CustomAccessibilityActionPolicy.pickActionId(
+                listOf(
+                    CustomAccessibilityActionPolicy.ActionCandidate(99, "Delete post"),
+                    CustomAccessibilityActionPolicy.ActionCandidate(100, "Mute user"),
+                    CustomAccessibilityActionPolicy.ActionCandidate(101, "Open post"),
+                ),
+                targetLabel = "post",
+            ),
+        )
+        assertEquals(
+            4,
+            CustomAccessibilityActionPolicy.pickActionId(
+                listOf(
+                    CustomAccessibilityActionPolicy.ActionCandidate(99, "Report"),
+                    CustomAccessibilityActionPolicy.ActionCandidate(4, null),
+                ),
+                targetLabel = "item",
+                actionSelectId = 4,
+            ),
+        )
+        assertNull(
+            CustomAccessibilityActionPolicy.pickActionId(
+                listOf(CustomAccessibilityActionPolicy.ActionCandidate(99, "Block user")),
+                targetLabel = "post",
+            ),
+        )
+
+        // Compact zero-whitespace JSON and full JSON both parse identically.
+        assertTrue(NpuAgentPrompt.systemPrompt().contains("zero-whitespace JSON"))
+        assertEquals(RouterPick.Tap(3, "Display"), NpuAgentPrompt.parse("""{"action":"tap","index":3,"label":"Display"}"""))
+        assertEquals(RouterPick.Type(2, "lofi", submit = true), NpuAgentPrompt.parse("""{"action":"type","index":2,"text":"lofi","submit":true}"""))
+        assertEquals(RouterPick.Type(2, "hello", submit = false), NpuAgentPrompt.parse("""{"action":"type","index":2,"text":"hello"}"""))
+        assertEquals(AgentAction.Tap(400, 600), AgentActionParser.parse("""{"action":"tap","x":400,"y":600}"""))
+    }
+
+    @Test fun deltaPromptAnchorsGoalAddsSpatialZonesAndRecordsScreenTransitions() {
+        val nodes = listOf(
+            PickNode(1, "Search", "tap", bounds = NormalizedRect(800, 60, 960, 150)),
+            PickNode(2, "OK", "tap", context = "Legal Disclaimer You must be 18+", bounds = NormalizedRect(600, 500, 900, 580)),
+            PickNode(3, "POWERBALL", "tap", bounds = NormalizedRect(40, 760, 480, 960)),
+        )
+        val state = PhoneState(foregroundPackage = "com.calottery.app", screenTitle = "Legal Disclaimer")
+        val delta = NpuAgentPrompt.deltaPrompt(
+            foregroundPackage = "com.calottery.app",
+            nodes = nodes,
+            history = listOf("1. tap [2] OK -> ok (Legal Disclaimer -> Draw Games)"),
+            phoneState = state,
+            goal = "Dismiss the legal disclaimer",
+        )
+        assertTrue("deltaPrompt must start with Goal:", delta.startsWith("Goal: Dismiss the legal disclaimer\n"))
+        assertTrue("top-edge node must carry top, edge zone tags: $delta", delta.contains("[tap, top, edge]"))
+        assertTrue("modal OK button must carry mid zone tag: $delta", delta.contains("[tap, mid]"))
+        assertTrue("bottom-clipped tile must carry bot, edge zone tags: $delta", delta.contains("[tap, bot, edge]"))
+        assertTrue("systemPrompt must enforce immediate completion check", NpuAgentPrompt.systemPrompt().contains("COMPLETION CHECK FIRST"))
+
+        assertEquals(
+            "Legal Disclaimer -> Draw Games",
+            AgentLoopPolicy.formatTransitionEffect(
+                changed = true,
+                switchChange = null,
+                repeatedTap = false,
+                beforeTitle = "Legal Disclaimer",
+                afterTitle = "Draw Games",
+            ),
+        )
+        assertEquals(
+            "screen changed; now in chat",
+            AgentLoopPolicy.formatTransitionEffect(
+                changed = true,
+                switchChange = null,
+                repeatedTap = false,
+                beforeTitle = "Chats",
+                afterTitle = "Chats",
+                beforeHasEdit = false,
+                afterHasEdit = true,
+            ),
+        )
+    }
+
+    @Test fun modalDismissDictationGuardsAndScreenScrapedTypeRejection() {
+        // Unseen-app modal dismiss: "Tab okay" -> "tap ok" matches "OK" button and auto-finishes.
+        val normalized = AsrNormalizer.normalize("Tab okay", "com.calottery.app")
+        assertEquals("tap ok", normalized)
+        assertEquals(AccessibilityGoal.Tap("ok"), AccessibilityGoalParser.parse(normalized))
+        assertEquals(0, AccessibilityMatchPolicy.labelScore("OK", "okay"))
+        assertEquals(0, AccessibilityMatchPolicy.labelScore("Okay", "ok"))
+        assertTrue(AgentLoopPolicy.isSingleActionUiGoal(normalized))
+        assertTrue(AgentLoopPolicy.isSingleActionUiGoal("Tap okay"))
+        assertTrue(AgentLoopPolicy.isSingleActionUiGoal("Dismiss"))
+        assertTrue(AgentLoopPolicy.isSingleActionUiGoal("Accept"))
+        assertTrue(AgentLoopPolicy.isSingleActionUiGoal("Allow"))
+        assertTrue(AgentLoopPolicy.isSingleActionUiGoal("Continue"))
+        assertTrue(AgentLoopPolicy.isSingleActionUiGoal("Got it"))
+        assertTrue(AgentLoopPolicy.isSingleActionUiGoal("Tap on the Pixel 11 chat"))
+        assertTrue(AgentLoopPolicy.isSingleActionUiGoal("Scroll down"))
+        assertTrue(AgentLoopPolicy.isSingleScrollGoal("Scroll down"))
+        assertFalse(AgentLoopPolicy.isSingleScrollGoal("Keep scrolling down"))
+        assertTrue(AgentLoopPolicy.matchesExplicitTarget("Tap okay", "OK"))
+
+        // Empty dictation stops cleanly before NPU.
+        assertTrue(DictationPolicy.isEmptyDictation("Type on that text box saying"))
+        assertTrue(DictationPolicy.isEmptyDictation("Please write in the box saying"))
+        assertFalse(DictationPolicy.isEmptyDictation("Type on that text box saying hello world"))
+        assertEquals("What would you like me to type?", DictationPolicy.EMPTY_DICTATION_PROMPT)
+
+        // Type grounding rejects VisibleText dumps not requested by Goal.
+        val visible = "POWERBALL | MEGA Millions | Check-A-Ticket | Legal Disclaimer"
+        assertTrue(DictationPolicy.isScreenScrapedText("POWERBALL | MEGA Millions | Check-A-Ticket", "Type on that text box saying", visible))
+        assertTrue(DictationPolicy.isScreenScrapedText("Legal Disclaimer | Check-A-Ticket", "Type hello", visible))
+        assertFalse(DictationPolicy.isScreenScrapedText("hello world", "Type hello world", visible))
+        assertFalse(DictationPolicy.isScreenScrapedText("lofi beats", "Open YouTube and search for lofi beats", visible))
     }
 }

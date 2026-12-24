@@ -64,7 +64,7 @@ object AgentActionParser {
     }
 
     /** Extracts the first balanced JSON object, so trailing prose or a second object cannot merge into it. */
-    private fun extractJsonObject(text: String): String? {
+    internal fun extractJsonObject(text: String): String? {
         val start = text.indexOf('{')
         if (start < 0) return null
         var depth = 0
@@ -200,7 +200,7 @@ object AgentActionParser {
                 AgentAction.Guide(label, o.optInt("x", -1).takeIf { it in 0..1000 }, o.optInt("y", -1).takeIf { it in 0..1000 })
             }
             "wait", "sleep" -> AgentAction.Wait(o.optLong("ms", 300).coerceIn(0, 5000))
-            "ask", "confirm", "ask_user" -> AgentAction.AskUser(o.optString("text", "Confirm?").take(200))
+            "ask", "confirm", "ask_user" -> AgentAction.AskUser(o.optString("text", "").ifBlank { "Confirm?" }.take(200))
             "done", "finish", "stop" -> AgentAction.Done
             else -> null
         }

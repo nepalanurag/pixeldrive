@@ -24,3 +24,6 @@ docs/verify/
 # Large local assets (downloaded by scripts/download_models.sh)
 /models/
 /app/src/main/cpp/third_party/
+
+# Build-time binary dependencies (downloaded by scripts/download_deps.sh)
+/app/libs/sherpa-onnx-*.aar

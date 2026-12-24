@@ -347,4 +347,69 @@ class PhoneIndexTest {
         assertFalse(ListNavigation.isPrevControlLabel("Back"))
         assertEquals(ListNavigation.NextGesture.VERTICAL_FORWARD, ListNavigation.nextGesture(viewer, verticalFeed = true))
     }
+
+    @Test fun pickFirstExcludesTwitterAndPhotosChromeAndBands() {
+        val twitterNodes = listOf(
+            PickNode(1, "Show navigation drawer", "tap", bounds = NormalizedRect(10, 40, 120, 110)),
+            PickNode(2, "For you", "tap", bounds = NormalizedRect(150, 120, 480, 165)),
+            PickNode(3, "Following", "tap", bounds = NormalizedRect(500, 120, 850, 165)),
+            PickNode(4, "X", "tap", bounds = NormalizedRect(420, 190, 580, 250)),
+            PickNode(5, "New posts", "tap", bounds = NormalizedRect(360, 200, 640, 270)),
+            PickNode(6, "Post options", "tap", bounds = NormalizedRect(892, 186, 1000, 238)),
+            PickNode(7, "Wong Updates", "tap", bounds = NormalizedRect(20, 203, 137, 255)),
+            PickNode(8, "Image", "tap", bounds = NormalizedRect(155, 416, 546, 676)),
+            PickNode(9, "Post", "tap", bounds = NormalizedRect(830, 790, 960, 860)),
+            PickNode(10, "Notifications tab", "tap", bounds = NormalizedRect(600, 910, 800, 980)),
+        )
+        assertEquals(7, ListNavigation.pickFirst(twitterNodes, allowMedia = false)?.index)
+        assertEquals(8, ListNavigation.pickFirst(twitterNodes, allowMedia = true)?.index)
+
+        val photosNodes = listOf(
+            PickNode(1, "Creations, new content", "tap", bounds = NormalizedRect(520, 50, 740, 110)),
+            PickNode(2, "Creations", "tap", bounds = NormalizedRect(520, 50, 740, 110)),
+            PickNode(3, "Signed in as Test User test@example.com", "tap", bounds = NormalizedRect(860, 50, 970, 110)),
+            PickNode(4, "2,295 photos backed up", "tap", bounds = NormalizedRect(39, 179, 961, 257)),
+            PickNode(5, "RAW photo taken on Dec 20, 2026 10:31 PM", "tap", bounds = NormalizedRect(0, 605, 331, 752)),
+            PickNode(6, "Collections", "tap", bounds = NormalizedRect(400, 910, 620, 980)),
+            PickNode(7, "Photos", "tap", bounds = NormalizedRect(80, 910, 300, 980)),
+        )
+        assertEquals(5, ListNavigation.pickFirst(photosNodes)?.index)
+
+        val photosWithFeatured = listOf(
+            PickNode(1, "Featured", "tap", bounds = NormalizedRect(20, 260, 480, 560)),
+            PickNode(2, "Selfies, 2023", "tap", bounds = NormalizedRect(20, 260, 480, 560)),
+            PickNode(3, "Memories from 2 years ago", "tap", bounds = NormalizedRect(500, 260, 960, 560)),
+            PickNode(4, "Photo taken on Dec 22, 2026", "tap", bounds = NormalizedRect(0, 605, 331, 752)),
+        )
+        assertEquals(4, ListNavigation.pickFirst(photosWithFeatured)?.index)
+
+        val twitterWithAd = listOf(
+            PickNode(1, "Grok Build works where you work", "tap", context = "@grok Ad Build your AI software factory", bounds = NormalizedRect(20, 260, 980, 560)),
+            PickNode(2, "Promoted post about cloud tools", "tap", bounds = NormalizedRect(20, 580, 980, 720)),
+            PickNode(3, "Sponsored", "tap", bounds = NormalizedRect(20, 730, 980, 770)),
+            PickNode(4, "Just shipped our open-source local model benchmark!", "tap", context = "@dev_handle", bounds = NormalizedRect(20, 780, 980, 900)),
+        )
+        assertEquals(4, ListNavigation.pickFirst(twitterWithAd)?.index)
+        assertTrue(ListNavigation.isAdOrPromoted("Sponsored post"))
+        assertTrue(ListNavigation.isAdOrPromoted("Grok Build", "@grok Ad Build your AI software factory"))
+        assertFalse(ListNavigation.isAdOrPromoted("Adding a dark theme toggle", "@androiddev"))
+    }
+
+    @Test fun twitterRebrandAliasAndPackageTokenFallbackResolveInstantly() {
+        val index = PhoneIndex.build(object : PhoneIndexSource {
+            override fun launcherApps() = listOf(
+                LauncherAppEntry("com.twitter.android", "com.twitter.android.MainActivity", "X"),
+                LauncherAppEntry("com.zhiliaoapp.musically", "com.ss.android.ugc.aweme.splash.SplashActivity", "TikTok"),
+            )
+            override fun applicationLabel(packageName: String) = when (packageName) {
+                "com.twitter.android" -> "X"
+                "com.zhiliaoapp.musically" -> "TikTok"
+                else -> ""
+            }
+            override fun resolveDeepLink(queryUri: String, category: String) = emptyList<ResolvedDeepLinkActivity>()
+        })
+        assertEquals("com.twitter.android", index.resolveApp("twitter")?.app?.packageName)
+        assertEquals("com.twitter.android", index.resolveApp("x")?.app?.packageName)
+        assertEquals("com.zhiliaoapp.musically", index.resolveApp("tiktok")?.app?.packageName)
+    }
 }

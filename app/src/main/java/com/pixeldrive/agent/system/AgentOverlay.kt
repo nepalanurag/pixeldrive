@@ -39,6 +39,11 @@ class AgentOverlay(private val ax: Context, private val attachToWindow: Boolean 
         fun onCancelTap()
         fun onStopTap()
         fun onTypingChanged(typing: Boolean)
+        fun onOverlayInteract() {}
+    }
+
+    companion object {
+        const val ERROR_AUTO_CLEAR_MS = 2_000L
     }
 
     enum class State(val color: Int, val status: String) {
@@ -57,6 +62,8 @@ class AgentOverlay(private val ax: Context, private val attachToWindow: Boolean 
     private var typing = false
     private var passthrough = false
     private var confirmVisible = false
+    private var errorClearRunnable: Runnable? = null
+    private var currentState: State = State.LISTENING
 
     private val topInset = wm.currentWindowMetrics.windowInsets.getInsetsIgnoringVisibility(
         WindowInsets.Type.statusBars() or WindowInsets.Type.displayCutout()).top
@@ -72,7 +79,11 @@ class AgentOverlay(private val ax: Context, private val attachToWindow: Boolean 
         layoutParams = LinearLayout.LayoutParams(dp(10), dp(10)).apply { marginEnd = dp(8) }
         importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
     }
-    private val status = textView("Listening", 12f, 0xFFB8B8C0.toInt(), medium = true)
+    private val maxPillWidth = (ax.resources.displayMetrics.widthPixels - dp(24)).coerceAtLeast(dp(240))
+    private val status = textView("Listening", 12f, 0xFFB8B8C0.toInt(), medium = true).apply {
+        maxLines = 1
+        setSingleLine(true)
+    }
     private val transcript = textView("", 14f, Color.WHITE, medium = false).apply {
         maxLines = 2
         ellipsize = TextUtils.TruncateAt.END
@@ -82,26 +93,41 @@ class AgentOverlay(private val ax: Context, private val attachToWindow: Boolean 
     private val badge = textView("", 11f, 0xFF8FE3FF.toInt(), medium = true).apply {
         setPadding(dp(8), 0, 0, 0)
         maxLines = 1
+        setSingleLine(true)
     }
     private val stopButton = textView("Stop", 12f, Color.WHITE, medium = true).apply {
         background = pillBackground(0xFF3A3A3E.toInt(), dp(12))
-        setPadding(dp(10), dp(4), dp(10), dp(4))
+        setPadding(dp(12), dp(4), dp(12), dp(4))
+        minWidth = dp(56)
+        maxLines = 1
+        setSingleLine(true)
+        ellipsize = null
+        gravity = Gravity.CENTER
         setOnClickListener { listener?.onStopTap() }
         contentDescription = "Stop PixelDrive"
         isClickable = true
         isFocusable = true
         layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(28)).apply { marginStart = dp(8) }
     }
-    private val pill = LinearLayout(ax).apply {
+    private val pill = object : LinearLayout(ax) {
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val mode = View.MeasureSpec.getMode(widthMeasureSpec)
+            val size = View.MeasureSpec.getSize(widthMeasureSpec)
+            val bounded = if (mode == View.MeasureSpec.UNSPECIFIED || size > maxPillWidth) {
+                View.MeasureSpec.makeMeasureSpec(maxPillWidth, View.MeasureSpec.AT_MOST)
+            } else widthMeasureSpec
+            super.onMeasure(bounded, heightMeasureSpec)
+        }
+    }.apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
         background = pillBackground(0xF2111116.toInt(), dp(26))
         setPadding(dp(14), dp(7), dp(8), dp(7))
         elevation = dp(8).toFloat()
-        addView(dot)
-        addView(status)
-        addView(transcript)
-        addView(badge)
+        addView(dot, LinearLayout.LayoutParams(dp(10), dp(10)).apply { marginEnd = dp(8) })
+        addView(status, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        addView(transcript, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        addView(badge, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         addView(stopButton)
     }
 
@@ -125,14 +151,35 @@ class AgentOverlay(private val ax: Context, private val attachToWindow: Boolean 
             } else false
         }
     }
-    private val sendButton = actionButton("Send") { submitInput() }
-    private val micButton = actionButton("Mic") { listener?.onMicTap() }
+    private val sendButton = actionButton("Send") { submitInput() }.apply {
+        setOnTouchListener { _, event ->
+            if (event.actionMasked == android.view.MotionEvent.ACTION_DOWN) {
+                listener?.onOverlayInteract()
+            }
+            false
+        }
+    }
+    private val micButton = actionButton("Mic") {
+        listener?.onOverlayInteract()
+        collapseTypingForMic()
+        listener?.onMicTap()
+    }.apply {
+        isClickable = true
+        setOnTouchListener { _, event ->
+            if (event.actionMasked == android.view.MotionEvent.ACTION_DOWN) {
+                listener?.onOverlayInteract()
+            }
+            false
+        }
+    }
     private val inputRow = LinearLayout(ax).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
         visibility = View.GONE
+        isClickable = true
+        isFocusable = true
         setPadding(0, dp(6), 0, 0)
-        addView(input, LinearLayout.LayoutParams(dp(190), ViewGroup.LayoutParams.WRAP_CONTENT))
+        addView(input, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         addView(sendButton, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)).apply { marginStart = dp(6) })
         addView(micButton, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36)).apply { marginStart = dp(6) })
     }
@@ -192,7 +239,7 @@ class AgentOverlay(private val ax: Context, private val attachToWindow: Boolean 
         addView(pill, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             gravity = Gravity.CENTER_HORIZONTAL
         })
-        addView(inputRow, LinearLayout.LayoutParams(dp(300), ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+        addView(inputRow, LinearLayout.LayoutParams(minOf(dp(340), maxPillWidth), ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             gravity = Gravity.CENTER_HORIZONTAL
         })
         addView(confirmRow, LinearLayout.LayoutParams(dp(340), ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -281,7 +328,12 @@ class AgentOverlay(private val ax: Context, private val attachToWindow: Boolean 
         gravity = Gravity.CENTER
         minimumWidth = 0
         minimumHeight = 0
-        setPadding(dp(12), 0, dp(12), 0)
+        minWidth = 0
+        minHeight = 0
+        maxLines = 1
+        setSingleLine(true)
+        ellipsize = null
+        setPadding(dp(14), 0, dp(14), 0)
         stateListAnimator = null
         setTextColor(Color.WHITE)
         background = pillBackground(0xFF3A3A3E.toInt(), dp(14))
@@ -289,22 +341,59 @@ class AgentOverlay(private val ax: Context, private val attachToWindow: Boolean 
         setOnClickListener { tap() }
     }
 
-    fun setState(state: State, transcriptText: String? = null, badgeText: String? = null) {
+    fun setState(state: State, transcriptText: String? = null, badgeText: String? = null, clearAnswer: Boolean = true) {
         main.post {
+            errorClearRunnable?.let { main.removeCallbacks(it) }
+            errorClearRunnable = null
+            currentState = state
             (dot.background?.mutate() as? GradientDrawable)?.setColor(state.color)
             status.text = state.status
             if (transcriptText != null) {
                 transcript.text = transcriptText
                 transcript.visibility = if (transcriptText.isBlank()) View.GONE else View.VISIBLE
             }
-            val nextBadge = badgeText ?: ""
+            val nextBadge = if (state == State.LISTENING) "" else (badgeText ?: "")
             badge.text = nextBadge
             badge.visibility = if (nextBadge.isBlank()) View.GONE else View.VISIBLE
+            if (state == State.LISTENING && clearAnswer) clearAnswerInternal()
             val orange = state == State.CONFIRM
             pill.background = pillBackground(if (orange) 0xFFFF8A00.toInt() else 0xF2111116.toInt(), dp(26))
             status.setTextColor(if (orange) Color.BLACK else 0xFFB8B8C0.toInt())
             if (orange) transcript.setTextColor(Color.BLACK) else transcript.setTextColor(Color.WHITE)
             if (state != State.CONFIRM && confirmVisible) hideConfirmInternal()
+            if (state == State.ERROR) {
+                val clear = Runnable {
+                    errorClearRunnable = null
+                    if (currentState == State.ERROR) {
+                        currentState = State.DONE
+                        (dot.background?.mutate() as? GradientDrawable)?.setColor(State.DONE.color)
+                        status.text = State.DONE.status
+                        status.setTextColor(0xFFB8B8C0.toInt())
+                    }
+                }
+                errorClearRunnable = clear
+                main.postDelayed(clear, ERROR_AUTO_CLEAR_MS)
+            }
+        }
+    }
+
+    /** Clears stale error/badge/answer UI immediately when live speech or a new listen starts. */
+    fun onNewSpeechStarted(partialText: String? = null) {
+        main.post {
+            errorClearRunnable?.let { main.removeCallbacks(it) }
+            errorClearRunnable = null
+            currentState = State.LISTENING
+            (dot.background?.mutate() as? GradientDrawable)?.setColor(State.LISTENING.color)
+            status.text = State.LISTENING.status
+            status.setTextColor(0xFFB8B8C0.toInt())
+            transcript.setTextColor(Color.WHITE)
+            badge.text = ""
+            badge.visibility = View.GONE
+            clearAnswerInternal()
+            if (partialText != null) {
+                transcript.text = partialText
+                transcript.visibility = if (partialText.isBlank()) View.GONE else View.VISIBLE
+            }
         }
     }
 
@@ -341,14 +430,16 @@ class AgentOverlay(private val ax: Context, private val attachToWindow: Boolean 
     }
 
     fun clearAnswer() {
-        main.post {
-            answerText.text = ""
-            answerScroll.visibility = View.GONE
-            val lp = answerScroll.layoutParams
-            if (lp.height != ViewGroup.LayoutParams.WRAP_CONTENT) {
-                lp.height = ViewGroup.LayoutParams.WRAP_CONTENT
-                answerScroll.layoutParams = lp
-            }
+        main.post { clearAnswerInternal() }
+    }
+
+    private fun clearAnswerInternal() {
+        answerText.text = ""
+        answerScroll.visibility = View.GONE
+        val lp = answerScroll.layoutParams
+        if (lp.height != ViewGroup.LayoutParams.WRAP_CONTENT) {
+            lp.height = ViewGroup.LayoutParams.WRAP_CONTENT
+            answerScroll.layoutParams = lp
         }
     }
 
@@ -378,11 +469,27 @@ class AgentOverlay(private val ax: Context, private val attachToWindow: Boolean 
         confirmRow.visibility = View.GONE
     }
 
+    private fun collapseTypingForMic() {
+        typing = false
+        val hide = {
+            inputRow.visibility = View.GONE
+            applyPillFlags()
+            runCatching {
+                val imm = ax.getSystemService(InputMethodManager::class.java)
+                imm?.hideSoftInputFromWindow(column.windowToken, 0)
+            }
+            input.clearFocus()
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) hide() else main.post(hide)
+    }
+
     private fun submitInput() {
         val text = input.text?.toString()?.trim().orEmpty()
         input.setText("")
-        setTyping(false)
-        if (text.isNotEmpty()) listener?.onOverlayText(text)
+        listener?.onOverlayInteract()
+        val hasText = text.isNotEmpty()
+        setTyping(false, notifyListener = !hasText)
+        if (hasText) listener?.onOverlayText(text)
     }
 
     fun toggleTyping() = setTyping(!typing)
@@ -411,7 +518,7 @@ class AgentOverlay(private val ax: Context, private val attachToWindow: Boolean 
         runCatching { wm.updateViewLayout(column, pillParams) }
     }
 
-    fun setTyping(value: Boolean) {
+    fun setTyping(value: Boolean, notifyListener: Boolean = true) {
         main.post {
             if (value == typing) return@post
             if (value && !confirmVisible) {
@@ -420,7 +527,7 @@ class AgentOverlay(private val ax: Context, private val attachToWindow: Boolean 
             typing = value
             inputRow.visibility = if (value) View.VISIBLE else View.GONE
             applyPillFlags()
-            listener?.onTypingChanged(value)
+            if (notifyListener) listener?.onTypingChanged(value)
             if (value) {
                 input.requestFocus()
                 input.postDelayed({
@@ -451,6 +558,8 @@ class AgentOverlay(private val ax: Context, private val attachToWindow: Boolean 
 
     override fun close() {
         listener = null
+        errorClearRunnable?.let { main.removeCallbacks(it) }
+        errorClearRunnable = null
         main.removeCallbacksAndMessages(null)
         clearFeedback()
         if (attachToWindow) {

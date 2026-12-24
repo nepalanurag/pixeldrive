@@ -109,6 +109,7 @@ through accessibility nodes, gestures, intents, and Tensor G6 NPU models.
 export JAVA_HOME=/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home
 export ANDROID_HOME=/opt/homebrew/share/android-commandlinetools
 
+scripts/download_deps.sh                   # once on a fresh checkout (fetches sherpa-onnx-2.0.4.aar, SHA-256 verified)
 ./gradlew testDebugUnitTest assembleDebug
 scripts/download_models.sh                 # only if ./models is missing files
 scripts/push_models.sh                     # pushes the 2 active models to com.pixeldrive.agent.debug

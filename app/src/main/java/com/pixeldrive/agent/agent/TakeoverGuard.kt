@@ -63,6 +63,7 @@ class TakeoverController(private val maxCancelMs: Long = 150L) {
     private var token = 0L
     private var startedAt = 0L
     private var active = false
+    private var suppressTouchUntilMs = Long.MIN_VALUE
 
     fun beginAction(now: Long): Long {
         token++
@@ -71,10 +72,22 @@ class TakeoverController(private val maxCancelMs: Long = 150L) {
         return token
     }
 
+    /** Suppresses PixelDrive's own overlay Send tap / IME-dismiss touches briefly. */
+    fun suppressTouchFor(now: Long, durationMs: Long = OVERLAY_SEND_GRACE_MS) {
+        val until = now + durationMs.coerceAtLeast(0L)
+        if (until > suppressTouchUntilMs) suppressTouchUntilMs = until
+    }
+
+    fun isTouchSuppressed(now: Long): Boolean =
+        suppressTouchUntilMs != Long.MIN_VALUE && now < suppressTouchUntilMs
+
     fun isCurrent(actionToken: Long): Boolean = actionToken == token
 
     /** Call from onAccessibilityEvent(TYPE_TOUCH_INTERACTION_START). */
-    fun onUserTouch(now: Long): CancelSignal {
+    fun onUserTouch(now: Long, force: Boolean = false): CancelSignal {
+        if (!force && isTouchSuppressed(now)) {
+            return CancelSignal(false, 0L, token)
+        }
         val wasActive = active
         val latency = if (wasActive) (now - startedAt).coerceAtLeast(0) else 0L
         token++ // invalidate all older work at once
@@ -91,6 +104,10 @@ class TakeoverController(private val maxCancelMs: Long = 150L) {
 
     fun isActive(): Boolean = active
     fun cancellationBudgetMs(): Long = maxCancelMs
+
+    companion object {
+        const val OVERLAY_SEND_GRACE_MS = 600L
+    }
 }
 
 private const val KEYCODE_VOLUME_DOWN = 25

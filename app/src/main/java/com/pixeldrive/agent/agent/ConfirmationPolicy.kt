@@ -16,13 +16,25 @@ object ConfirmationPolicy {
     private val rules: List<Pair<Regex, ActionKind>> = listOf(
         Regex("""\b(post|tweet|publish)\b""") to ActionKind.POST,
         Regex("""\b(send|message|text|sms|email|reply|submit)\b""") to ActionKind.SEND_MESSAGE,
-        Regex("""\b(pay|payment|transfer|checkout)\b""") to ActionKind.PAY,
+        Regex("""\b(transfer)\b""") to ActionKind.TRANSFER,
+        Regex("""\b(pay|payment|checkout)\b""") to ActionKind.PAY,
         Regex("""\b(buy|purchase|order)\b""") to ActionKind.BUY,
-        Regex("""\b(delete|remove|erase|uninstall|factory reset)\b""") to ActionKind.DELETE,
+        Regex("""\b(uninstall)\b""") to ActionKind.UNINSTALL,
+        Regex("""\b(delete|remove|erase|factory reset)\b""") to ActionKind.DELETE,
         Regex("""\b(install|download and install)\b""") to ActionKind.INSTALL,
         Regex("""\b(call|dial|phone)\b""") to ActionKind.CALL,
     )
 
+    private val multiStepConnector = Regex("""(?:\s+(?:and|then|after\s+that)\s+|[,;])""")
+    private val politeRequestPrefix = Regex("""^(?:can|could|would|will)\s+you\s+(?:please\s+)?""")
+    private val questionPrefix = Regex("""^(what|which|who|where|when|why|how|is|are|do|does|show)\b""")
+    private val explicitQuestionAction = Regex(
+        """\b(delete|remove|erase|send|reply|post|tweet|publish|pay|transfer|buy|purchase|order|call|dial|install|uninstall)\s+(this|that|my|the|all|it|him|her|them)\b"""
+    )
+
+    private val readExistingPost = Regex(
+        """^(?:please\s+)?(?:open|tap|click|select|choose|pick|read|view|see|show(?:\s+me)?)\s+(?:on\s+)?(?:the|that|this)\s+(?:(?:first|1st|second|2nd|third|3rd|next|previous|last|top|latest)\s+)?(?:post|tweet|thread)(?:\s+(?:by|from)\s+[\w@. -]+)?$"""
+    )
     private val confirmWords = setOf(
         "yes", "confirm", "ok", "okay", "do it", "yes post", "yes send", "go ahead", "approve", "proceed", "yes please"
     )
@@ -34,18 +46,31 @@ object ConfirmationPolicy {
     fun detect(text: String): ConfirmationRequest? {
         val t = CommandParser.normalize(text)
         if (t.isEmpty()) return null
-        if (t.startsWith("open ") || t.startsWith("launch ") || t == "go back" || t == "go home") return null
-        if (ScreenQuestionClassifier.isGuideRequest(t)) return null
-        if (Regex("""^(what|which|who|where|when|why|how|is|are|do|does|can|could|show)\b""").containsMatchIn(t) &&
-            !Regex("""\b(delete|send|post|tweet|pay|buy|call|install|uninstall)\s+(this|that|my|the)\b""").containsMatchIn(t)) {
+        if (t == "go back" || t == "go home") return null
+        val hasMultiStep = multiStepConnector.containsMatchIn(t)
+        if (!hasMultiStep && readExistingPost.matches(t)) return null
+        val isOpenLaunch = t.startsWith("open ") || t.startsWith("launch ")
+        if (isOpenLaunch && !hasMultiStep) return null
+        if (!hasMultiStep && ScreenQuestionClassifier.isGuideRequest(t)) return null
+        val withoutPolite = politeRequestPrefix.replaceFirst(t, "").trim()
+        val isPoliteRequest = withoutPolite != t
+        if (!isPoliteRequest && questionPrefix.containsMatchIn(t) && !explicitQuestionAction.containsMatchIn(t)) {
             return null
         }
-        val matched = rules.firstOrNull { it.first.containsMatchIn(t) }?.second ?: return null
+        val scanText = if (isOpenLaunch) {
+            // Skip the "open <app>" prefix so app names like "open Mail" or "open PayPal"
+            // do not false-trigger while compound clauses like "open WhatsApp and send hi" do.
+            multiStepConnector.split(withoutPolite).drop(1).joinToString(" ").trim()
+        } else {
+            withoutPolite
+        }
+        if (scanText.isEmpty()) return null
+        val matched = rules.firstOrNull { it.first.containsMatchIn(scanText) }?.second ?: return null
         val whatsapp = t.contains("whatsapp")
         val kind = when {
             matched == ActionKind.CALL && whatsapp -> ActionKind.WHATSAPP_CALL
             matched == ActionKind.SEND_MESSAGE && whatsapp -> ActionKind.WHATSAPP_SEND
-            matched == ActionKind.POST && t.contains("tweet") -> ActionKind.TWEET
+            matched == ActionKind.POST && scanText.contains("tweet") -> ActionKind.TWEET
             else -> matched
         }
         return ConfirmationRequest(kind, kind.label, text.trim())
@@ -57,9 +82,11 @@ object ConfirmationPolicy {
         val kind = when (keyword) {
             "post", "tweet", "publish" -> ActionKind.POST
             "send", "submit", "reply" -> if (packageName == "com.whatsapp") ActionKind.WHATSAPP_SEND else ActionKind.SEND_MESSAGE
-            "pay", "transfer" -> ActionKind.PAY
+            "transfer" -> ActionKind.TRANSFER
+            "pay" -> ActionKind.PAY
             "buy", "purchase", "checkout", "order", "order now" -> ActionKind.BUY
-            "delete", "remove", "uninstall", "trash" -> ActionKind.DELETE
+            "uninstall" -> ActionKind.UNINSTALL
+            "delete", "remove", "trash" -> ActionKind.DELETE
             "install" -> ActionKind.INSTALL
             "call", "dial" -> ActionKind.CALL
             else -> ActionKind.OTHER_EXTERNAL

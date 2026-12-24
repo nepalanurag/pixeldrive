@@ -192,4 +192,116 @@ class VoiceEngineSessionTest {
         assertEquals(AudioManager.MODE_NORMAL, audio.mode)
         assertEquals(3, audio.clearCalls)
     }
+
+    @Test fun errorRecoveryHandlesPermissionDisconnectClientAndBusyCleanly() {
+        val audio = FakeCommAudio()
+        val recognizers = mutableListOf<FakeRecognizer>()
+        val statuses = mutableListOf<String>()
+        val main = QueuedMainPoster()
+        val engine = VoiceEngine(
+            context = null,
+            callback = object : VoiceEngine.Callback {
+                override fun onKeyword(keyword: String) = Unit
+                override fun onSpeechActivity() = Unit
+                override fun onStatus(status: String) { statuses += status }
+            },
+            phoneIndexProvider = { PhoneIndex(emptyList(), emptyList()) },
+            audioManager = null,
+            commAudio = audio.guard,
+            micPermission = { true },
+            sttAvailable = { true },
+            localeProvider = { "en-IN" },
+            contactRefresh = {},
+            contactsProvider = { emptyList() },
+            recognizerFactory = { FakeRecognizer().also(recognizers::add) },
+            commandIntentFactory = { _, _ -> Any() },
+            pipeFactory = { null },
+            sdkInt = 31,
+            main = main,
+        )
+
+        assertTrue(engine.startCommandCapture())
+        main.drain()
+        assertEquals(1, recognizers.size)
+        assertEquals(1, recognizers[0].starts)
+
+        // ERROR_RECOGNIZER_BUSY cancels and reuses the same recognizer.
+        recognizers[0].listener!!.onError(SpeechRecognizer.ERROR_RECOGNIZER_BUSY)
+        main.drain()
+        assertEquals(1, recognizers.size)
+        assertEquals(1, recognizers[0].cancels)
+        assertEquals(2, recognizers[0].starts)
+
+        // ERROR_SERVER_DISCONNECTED recreates the dead recognizer binding.
+        recognizers[0].listener!!.onError(SpeechRecognizer.ERROR_SERVER_DISCONNECTED)
+        main.drain()
+        assertEquals(2, recognizers.size)
+        assertEquals(1, recognizers[0].destroys)
+        assertEquals(1, recognizers[1].starts)
+
+        // ERROR_CLIENT on standard mic also recreates the recognizer.
+        recognizers[1].listener!!.onError(SpeechRecognizer.ERROR_CLIENT)
+        main.drain()
+        assertEquals(3, recognizers.size)
+        assertEquals(1, recognizers[1].destroys)
+        assertEquals(1, recognizers[2].starts)
+
+        // ERROR_INSUFFICIENT_PERMISSIONS releases audio, stops recognizer, and clears COMMAND mode.
+        recognizers[2].listener!!.onError(SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS)
+        main.drain()
+        assertEquals(VoiceEngine.Mode.NONE, engine.currentMode())
+        assertEquals(AudioManager.MODE_NORMAL, audio.mode)
+        assertEquals(1, recognizers[2].destroys)
+        assertTrue(statuses.contains("Microphone permission is required."))
+
+        engine.close()
+        main.drain()
+    }
+
+    @Test fun transcriptRerankerIgnoresEmptyNormalizedCandidates() {
+        assertEquals(
+            "WhatsApp",
+            TranscriptReranker.rerank(listOf("!!!", "WhatsApp"), listOf("WhatsApp")),
+        )
+    }
+
+    @Test fun cachedSttLocaleSkipsFailedProbeOnSubsequentSessions() {
+        val audio = FakeCommAudio()
+        val recognizer = FakeRecognizer()
+        val main = QueuedMainPoster()
+        var savedLocale: String? = null
+        val engine = VoiceEngine(
+            context = null,
+            callback = NoopCallback(),
+            phoneIndexProvider = { PhoneIndex(emptyList(), emptyList()) },
+            audioManager = null,
+            commAudio = audio.guard,
+            micPermission = { true },
+            sttAvailable = { true },
+            localeProvider = { "en-IN" },
+            cachedLocaleProvider = { savedLocale },
+            cachedLocaleSaver = { savedLocale = it },
+            contactRefresh = {},
+            contactsProvider = { emptyList() },
+            recognizerFactory = { recognizer },
+            commandIntentFactory = { _, _ -> Any() },
+            pipeFactory = { null },
+            sdkInt = 31,
+            main = main,
+        )
+        assertTrue(engine.startCommandCapture())
+        main.drain()
+        assertEquals("en-IN", engine.currentEffectiveLocaleForTest())
+        recognizer.listener!!.onError(SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE)
+        main.drain()
+        assertTrue("fallback locale must be cached", !savedLocale.isNullOrBlank() && savedLocale != "en-IN")
+        val cached = savedLocale!!
+        engine.stop()
+        main.drain()
+        assertTrue(engine.startCommandCapture())
+        main.drain()
+        assertEquals(cached, engine.currentEffectiveLocaleForTest())
+        engine.close()
+        main.drain()
+    }
 }

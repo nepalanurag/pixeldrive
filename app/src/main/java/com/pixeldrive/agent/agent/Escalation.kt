@@ -28,13 +28,11 @@ data class RouteDecision(
  */
 object EscalationLadder {
     /**
-     * True only when a compiled-skill lookup can change the chosen tier.
-     * Instant commands, blinds, guides and screenshot questions must not pay embedding cost.
+     * Compiled skill replay is disabled on the live path so PixelDrive always
+     * reasons directly over live screen state without running stale scripts.
      */
-    fun requiresSkillLookup(preliminary: RouteDecision): Boolean {
-        if (preliminary.guide || preliminary.screenQuestion || preliminary.informational) return false
-        return preliminary.tier == Tier.TIER1B_ROUTER || preliminary.tier == Tier.TIER2_VLM
-    }
+    @Suppress("UNUSED_PARAMETER")
+    fun requiresSkillLookup(preliminary: RouteDecision): Boolean = false
 
     /** Tier after the NPU screen agent fails to produce an action. */
     fun routerMissTier(hasVlm: Boolean): Tier = if (hasVlm) Tier.TIER2_VLM else Tier.TIER1B_ROUTER
@@ -111,16 +109,8 @@ object EscalationLadder {
             )
         }
 
-        // Tier 1B: compiled skills replay without screenshots. Destructive/external
-        // steps gate once at the risky tap inside the executor, not before the goal.
-        if (hasCompiledSkill) {
-            return RouteDecision(
-                tier = Tier.TIER1B_COMPILED,
-                needsScreenshot = false,
-                informational = informational,
-            )
-        }
-
+        // Compiled skill replay is intentionally bypassed on the live path so PixelDrive
+        // never replays stale saved multi-step scripts from skills.db.
         // Tier 1B: Gemma 4 E2B NPU screen-control agent on Tensor G6.
         if (hasTpuRouter) {
             return RouteDecision(

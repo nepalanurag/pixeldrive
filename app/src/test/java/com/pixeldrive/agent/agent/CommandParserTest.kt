@@ -292,4 +292,179 @@ class CommandParserTest {
         assertEquals("Airplane mode", ScreenQuestionClassifier.guideTarget("guide me to Airplane mode"))
         assertEquals("NFC", ScreenQuestionClassifier.guideTarget("Where is NFC on this screen?"))
     }
+
+    @Test fun videoAndListReferencesNeverMisrouteToOpenAppOrGenericTap() {
+        // Explicit first-item requests resolve to AccessibilityGoal.FirstItem, never OpenApp.
+        for (phrase in listOf(
+            "Play the first video", "open the first video", "open the first one", "tap the first clip",
+            "click on the first picture", "tap on the first one", "open the first tweet", "open the first post",
+            "tap on that first tweet", "tap that first post",
+        )) {
+            assertNull("Must not route to OpenApp: $phrase", CommandParser.parse(phrase))
+            assertEquals("Expected FirstItem for: $phrase", AccessibilityGoal.FirstItem, AccessibilityGoalParser.parse(phrase))
+        }
+        // Demonstratives escalate cleanly instead of becoming OpenApp("that video") or Tap("video").
+        for (phrase in listOf("Open that video", "open this photo", "open that one", "open it", "open that")) {
+            assertNull("Must not route to OpenApp: $phrase", CommandParser.parse(phrase))
+            assertNull("Must not route to blind generic Tap: $phrase", AccessibilityGoalParser.parse(phrase))
+        }
+        // Next/previous never route to OpenApp.
+        for (phrase in listOf("next", "previous", "open next", "open previous", "open the next video")) {
+            assertNull("Must not route to OpenApp: $phrase", CommandParser.parse(phrase))
+        }
+        assertEquals(AccessibilityGoal.Next, AccessibilityGoalParser.parse("next"))
+        assertEquals(AccessibilityGoal.Previous, AccessibilityGoalParser.parse("previous"))
+        // Camera shutter without article still matches deterministically.
+        assertEquals(CameraAction.SHUTTER, CameraCommandParser.parse("take photo"))
+        assertEquals(AccessibilityGoal.Camera(CameraAction.SHUTTER), AccessibilityGoalParser.parse("take photo"))
+        // Real app names and Settings rows remain intact.
+        assertEquals(InstantCommand.OpenApp("modes"), CommandParser.parse("open Modes"))
+        assertEquals(AccessibilityGoal.Tap("modes"), AccessibilityGoalParser.parse("open Modes"))
+        assertEquals(InstantCommand.OpenApp("camera"), CommandParser.parse("open camera"))
+        assertEquals(InstantCommand.OpenSettings(SettingsPage.WIFI), CommandParser.parse("go to wifi settings"))
+    }
+
+    @Test fun confirmationPolicyGatesCompoundsPoliteRequestsAndSeparatesKinds() {
+        assertEquals(ActionKind.WHATSAPP_SEND, ConfirmationPolicy.detect("open WhatsApp and send hello to Alice")?.kind)
+        assertEquals(ActionKind.WHATSAPP_CALL, ConfirmationPolicy.detect("open WhatsApp and call Mom")?.kind)
+        assertEquals(ActionKind.DELETE, ConfirmationPolicy.detect("open Photos and delete the last photo")?.kind)
+        assertEquals(ActionKind.INSTALL, ConfirmationPolicy.detect("open Play Store and install Signal")?.kind)
+        assertEquals(ActionKind.UNINSTALL, ConfirmationPolicy.detect("open Settings and uninstall Chrome")?.kind)
+        assertEquals(ActionKind.TRANSFER, ConfirmationPolicy.detect("open PayPal and transfer 50 dollars")?.kind)
+        assertEquals(ActionKind.BUY, ConfirmationPolicy.detect("open Amazon and buy airpods")?.kind)
+        assertEquals(ActionKind.POST, ConfirmationPolicy.detect("open X and post hello world")?.kind)
+        assertEquals(ActionKind.PAY, ConfirmationPolicy.detect("open GPay, pay Bob 20 dollars")?.kind)
+
+        // Single launches and safe compound opens stay ungated.
+        for (safe in listOf(
+            "open Mail", "open Messages", "open PayPal", "open Call of Duty",
+            "open Settings and turn on dark mode", "what is a payment gateway?", "how do I send a message?",
+            "where is the delete button?",
+            "tap on that first tweet", "open the first post", "tap on that tweet from Alice",
+        )) {
+            assertNull("Expected no gate for: $safe", ConfirmationPolicy.detect(safe))
+        }
+        assertEquals(ActionKind.SEND_MESSAGE, ConfirmationPolicy.detect("open the first tweet and reply hello")?.kind)
+        assertEquals(ActionKind.TWEET, ConfirmationPolicy.detect("tweet hello world")?.kind)
+
+        // Polite requests cannot bypass confirmation.
+        assertEquals(ActionKind.SEND_MESSAGE, ConfirmationPolicy.detect("can you send hello to Alice")?.kind)
+        assertEquals(ActionKind.CALL, ConfirmationPolicy.detect("could you call Mom")?.kind)
+        assertEquals(ActionKind.TRANSFER, ConfirmationPolicy.detect("would you please transfer 20 dollars")?.kind)
+        assertEquals(ActionKind.DELETE, ConfirmationPolicy.detect("can you delete all photos")?.kind)
+        assertEquals(ActionKind.DELETE, ConfirmationPolicy.detect("show me where Delete is and delete it")?.kind)
+
+        // Distinct UI action kinds prevent ConfirmationTracker cross-approval.
+        assertEquals(ActionKind.UNINSTALL, ConfirmationPolicy.detectUi("Uninstall", null, "com.android.settings")?.kind)
+        assertEquals(ActionKind.TRANSFER, ConfirmationPolicy.detectUi("Transfer", null, "com.example.bank")?.kind)
+        val tracker = ConfirmationTracker()
+        val deleteReq = ConfirmationPolicy.detectUi("Delete", null, "com.example.app")!!
+        tracker.markConfirmed(deleteReq)
+        assertTrue(tracker.needsGate(ConfirmationPolicy.detectUi("Uninstall", null, "com.example.app")))
+        val payReq = ConfirmationPolicy.detectUi("Pay", null, "com.example.app")!!
+        tracker.markConfirmed(payReq)
+        assertTrue(tracker.needsGate(ConfirmationPolicy.detectUi("Transfer", null, "com.example.app")))
+
+        // Harmless overflow/menu labels containing risky nouns must not trigger a gate,
+        // while real action buttons remain gated.
+        assertNull(ConfirmationPolicy.detectUi("Post options", null, "com.twitter.android"))
+        assertNull(ConfirmationPolicy.detectUi("Call history", null, "com.google.android.dialer"))
+        assertEquals(ActionKind.POST, ConfirmationPolicy.detectUi("Post", null, "com.twitter.android")?.kind)
+        assertEquals(ActionKind.POST, ConfirmationPolicy.detectUi("Post reply", null, "com.twitter.android")?.kind)
+    }
+
+    @Test fun compoundSearchDoesNotSwallowFollowUpClause() {
+        assertEquals(AccessibilityGoal.Search("coffee near me"), AccessibilityGoalParser.parse("search for coffee near me"))
+        assertNull(
+            "compound search + play must flow to the multi-step NPU loop",
+            AccessibilityGoalParser.parse("search for lofi beats, then play the first video"),
+        )
+        assertNull(
+            "compound search + tap must flow to the multi-step NPU loop",
+            AccessibilityGoalParser.parse("search for lofi beats and play the first video"),
+        )
+    }
+
+    @Test fun scrollRefreshBackCameraPreviewAndAsrNormalization() {
+        assertEquals(AccessibilityGoal.Scroll("down"), AccessibilityGoalParser.parse("scroll"))
+        assertEquals(AccessibilityGoal.Scroll("down"), AccessibilityGoalParser.parse("keep scrolling"))
+        assertEquals(AccessibilityGoal.Scroll("down"), AccessibilityGoalParser.parse("scroll more"))
+        assertEquals(AccessibilityGoal.Refresh, AccessibilityGoalParser.parse("refresh"))
+        assertEquals(AccessibilityGoal.Refresh, AccessibilityGoalParser.parse("reload"))
+        assertEquals(AccessibilityGoal.Refresh, AccessibilityGoalParser.parse("refresh feed"))
+        assertEquals(AccessibilityGoal.Refresh, AccessibilityGoalParser.parse("pull to refresh"))
+
+        assertEquals(InstantCommand.GoBack, CommandParser.parse("come back"))
+        assertEquals(InstantCommand.GoBack, CommandParser.parse("back up"))
+        assertEquals(InstantCommand.GoBack, CommandParser.parse("previous screen"))
+        assertEquals(InstantCommand.GoBack, CommandParser.parse("go back"))
+        assertNull("backup phrase must not trigger GoBack", CommandParser.parse("back up my photos"))
+
+        assertEquals(CameraAction.SHUTTER, CameraCommandParser.parse("open the camera and then take a picture"))
+        assertEquals(CameraAction.SHUTTER, CameraCommandParser.parse("open camera and take a photo"))
+        assertEquals(
+            listOf(CameraAction.FLIP_FRONT, CameraAction.SHUTTER),
+            CameraCommandParser.parseSequence("open the camera and take a selfie"),
+        )
+        assertEquals(AccessibilityGoal.ShowLastPhoto, AccessibilityGoalParser.parse("show me the picture that we just took"))
+        assertEquals(AccessibilityGoal.ShowLastPhoto, AccessibilityGoalParser.parse("show me that picture"))
+        assertEquals(AccessibilityGoal.ShowLastPhoto, AccessibilityGoalParser.parse("show photo"))
+
+        assertEquals("Tap on that first tweet", AsrNormalizer.normalize("Tap on that first to it", "com.twitter.android"))
+        assertEquals("Tap on that first tweet", AsrNormalizer.normalize("Tap on that first to eat", "com.twitter.android"))
+        assertEquals("Tap on that first to it", AsrNormalizer.normalize("Tap on that first to it", "com.android.settings"))
+        assertEquals("show photo", AsrNormalizer.normalize("so photo", "com.google.android.GoogleCamera"))
+        assertEquals("show picture", AsrNormalizer.normalize("so picture", "com.google.android.apps.photos"))
+    }
+
+    @Test fun verbCarryOverBatteryChargingAndConfirmationPreservation() {
+        assertEquals("delete", VerbCarryOver.extractVerb("Delete this picture"))
+        assertEquals("remove", VerbCarryOver.extractVerb("Please remove the photo"))
+        assertEquals(
+            "delete this one",
+            VerbCarryOver.resolve("this one as well", "delete", "com.google.android.apps.photos", "com.google.android.apps.photos", 5_000L),
+        )
+        assertEquals(
+            "delete this one",
+            VerbCarryOver.resolve("do it again", "delete", "com.google.android.apps.photos", "com.google.android.apps.photos", 19_999L),
+        )
+        assertNull(
+            "expired carry-over must not fire",
+            VerbCarryOver.resolve("this one too", "delete", "com.google.android.apps.photos", "com.google.android.apps.photos", 20_001L),
+        )
+        assertNull(
+            "cross-app carry-over must not fire",
+            VerbCarryOver.resolve("this one as well", "delete", "com.google.android.apps.photos", "com.twitter.android", 2_000L),
+        )
+        // Carried-over destructive action must still trigger ConfirmationPolicy.
+        val carried = VerbCarryOver.resolve("this one as well", "delete", "com.google.android.apps.photos", "com.google.android.apps.photos", 1_000L)!!
+        assertEquals(ActionKind.DELETE, ConfirmationPolicy.detect(carried)?.kind)
+
+        // Direct 0-step battery & charging queries.
+        for (q in listOf(
+            "what's my battery",
+            "what's my battery percentage?",
+            "check my battery percentage",
+            "how much battery do I have",
+            "is my phone charging",
+            "is my phone charging?",
+            "am I charging?",
+        )) {
+            assertEquals("Expected BatteryLevel for: $q", InstantCommand.BatteryLevel, CommandParser.parse(q))
+        }
+        assertEquals(InstantCommand.OpenSettings(SettingsPage.GENERAL), CommandParser.parse("open settings"))
+        assertEquals(
+            "Battery is at 84% (charging)",
+            BatteryStatusFormatter.format(84, android.os.BatteryManager.BATTERY_STATUS_CHARGING, 1),
+        )
+        assertEquals(
+            "Battery is at 100% (full)",
+            BatteryStatusFormatter.format(100, android.os.BatteryManager.BATTERY_STATUS_FULL, 1),
+        )
+        assertEquals(
+            "Battery is at 62% (not charging)",
+            BatteryStatusFormatter.format(62, android.os.BatteryManager.BATTERY_STATUS_DISCHARGING, 0),
+        )
+        assertNull(BatteryStatusFormatter.format(-1, android.os.BatteryManager.BATTERY_STATUS_UNKNOWN, 0))
+    }
 }

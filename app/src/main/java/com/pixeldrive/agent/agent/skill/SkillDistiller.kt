@@ -103,20 +103,21 @@ class SkillDistiller(
         for (slot in skill.paramSchema) {
             val value = when (slot.type) {
                 ParamType.DURATION_SECONDS -> {
-                    val m = Regex("""(?i)(\d+(?:\.\d+)?)\s*(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h)\b""")
+                    val m = Regex("""(?i)(\d+(?:\.\d+)?)\s*(seconds?|secs?|s|minutes?|mins?|m|hours?|hrs?|h)\b(?:\s+(\d+)\s*(seconds?|secs?|s)\b)?""")
                         .find(text)
                     if (m != null) {
                         val n = m.groupValues[1].toDouble()
                         val unit = m.groupValues[2].lowercase()
                         val factor = if (unit.startsWith("h")) 3600 else if (unit.startsWith("m")) 60 else 1
-                        Math.round(n * factor).toInt().toString()
+                        val extraSeconds = if (m.groupValues[3].isNotBlank() && factor > 1) m.groupValues[3].toLong() else 0L
+                        (Math.round(n * factor) + extraSeconds).coerceAtMost(Int.MAX_VALUE.toLong()).toInt().toString()
                     } else slot.defaultValue
                 }
                 ParamType.INT -> Regex("""-?\d+""").find(text)?.value ?: slot.defaultValue
                 ParamType.CONTACT -> {
                     val m = Regex("""(?i)(?:call|message|text|chat with|send (?:a )?(?:message|text) to|to|with)\s+([\p{L}\p{N} .'-]+?)(?:\s+(?:on|via|through|about|saying)\b|$)""")
                         .find(text)
-                    m?.groupValues?.get(1)?.trim()?.takeIf { it.isNotEmpty() } ?: slot.defaultValue
+                    m?.groupValues?.get(1)?.trim()?.trimEnd('.', ',', '!', '?', ';', ':')?.takeIf { it.isNotEmpty() } ?: slot.defaultValue
                 }
                 ParamType.QUERY, ParamType.STRING -> extractGenericSlot(slot, text) ?: slot.defaultValue
             }
@@ -150,7 +151,7 @@ class SkillDistiller(
             )
         }
         val contact = Regex("""(?i)(?:call|message|text|chat with|send (?:a )?(?:message|text) to)\s+([\p{L}\p{N} .'-]+?)(?:\s+(?:on|via|through|about|saying)\b|$)""")
-            .find(goal)?.groupValues?.get(1)?.trim()
+            .find(goal)?.groupValues?.get(1)?.trim()?.trimEnd('.', ',', '!', '?', ';', ':')
         if (!contact.isNullOrBlank()) {
             out += InferredParam(
                 ParamSlot("contact", ParamType.CONTACT, description = "Recipient name"),
@@ -169,7 +170,7 @@ class SkillDistiller(
                 val token = if (literal.all { it.isDigit() }) {
                     Regex("(?<!\\{)\\b${Regex.escape(literal)}\\b(?!\\})")
                 } else {
-                    Regex(Regex.escape(literal))
+                    Regex("(?<!\\{)\\b${Regex.escape(literal)}\\b(?!\\})", RegexOption.IGNORE_CASE)
                 }
                 out = out.replace(token, "{${param.slot.name}}")
             }
