@@ -85,7 +85,7 @@ class Tier1AExecutor(
             InstantCommand.TakeScreenshot -> takeScreenshot()
             is InstantCommand.OpenSettings -> openSettings(command.page)
             is InstantCommand.OpenApp -> openApp(command.query)
-            is InstantCommand.NavigateMaps -> openMaps(command.query)
+            is InstantCommand.NavigateMaps -> openMaps(command.query, command.directions)
             is InstantCommand.WhatsAppChat -> whatsApp(command.contact, call = false)
             is InstantCommand.WhatsAppCall -> whatsApp(command.contact, call = true)
             is InstantCommand.SetTimer -> startSpecResult(
@@ -372,14 +372,15 @@ class Tier1AExecutor(
         return if (start(intent)) app.label to app.packageName else null
     }
 
-    private fun openMaps(query: String): Result {
+    private fun openMaps(query: String, directions: Boolean = true): Result {
         val trimmed = query.trim()
         if (trimmed.isEmpty()) return Result(false, "Where should I navigate?")
-        val maps = FastIntentRegistry.mapsSpec(trimmed).toIntent()
+        val maps = FastIntentRegistry.mapsSpec(trimmed, directions).toIntent()
         val mapsPackage = index.resolveApp("maps", embedder)?.app?.packageName
         val pkgIntent = mapsPackage?.let { Intent(maps).setPackage(it) }
         val opened = (pkgIntent != null && start(pkgIntent)) || start(maps)
-        return if (opened) Result(true, "Directions to $trimmed", mapsPackage)
+        val label = if (directions) "Directions to $trimmed" else "Searching $trimmed on Maps"
+        return if (opened) Result(true, label, mapsPackage)
         else Result(false, "No maps app is available.")
     }
 

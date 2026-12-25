@@ -100,7 +100,7 @@ object AgentModels {
                 idleUnloadMs = 180_000L,
             ),
             com.pixeldrive.agent.agent.ModelSpec(
-                com.pixeldrive.agent.agent.ModelSlot.UI_POLICY, ModelPaths.UI_POLICY, 340L * 1024 * 1024,
+                com.pixeldrive.agent.agent.ModelSlot.UI_POLICY, ModelPaths.UI_POLICY, 680L * 1024 * 1024,
                 idleUnloadMs = 180_000L,
             ),
             com.pixeldrive.agent.agent.ModelSpec(

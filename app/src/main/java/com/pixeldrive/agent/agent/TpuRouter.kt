@@ -112,6 +112,29 @@ object NodeClickPolicy {
         actionClickSucceeded -> Outcome.ACTION_CLICK
         else -> Outcome.COORD_FALLBACK
     }
+
+    fun withinBoundsTolerance(candidate: NormalizedRect, target: NormalizedRect): Boolean =
+        kotlin.math.abs(candidate.centerX - target.centerX) <= 90 &&
+            kotlin.math.abs(candidate.centerY - target.centerY) <= 110
+
+    /**
+     * Verifies a switch target when `interactiveNodes()` pairs a row container's label
+     * with its right-aligned Switch descendant's bounds. Accepts either the row label
+     * alongside the descendant rect or a row-sized ancestor label for a Switch node.
+     */
+    fun matchesSwitchRow(
+        target: PickNode,
+        candidateBounds: NormalizedRect,
+        ownLabel: String?,
+        ancestorLabels: List<String> = emptyList(),
+    ): Boolean {
+        if (!withinBoundsTolerance(candidateBounds, target.bounds)) return false
+        if (labelMatches(ownLabel, target.label)) return true
+        if (target.kind == "switch") {
+            return ancestorLabels.any { labelMatches(it, target.label) }
+        }
+        return false
+    }
 }
 
 /** Detects active live voice/video call UIs so confirmed calls auto-finish cleanly. */
@@ -420,6 +443,84 @@ object AgentLoopPolicy {
     )
 
     /** True for simple one-step scroll commands with no repeat cue ("keep", "until", "more"). */
+    private val feedContentGoalRegex = Regex(
+        """(?i)\b(?:post|tweet|feed|timeline|thread|story|reel|video|comment|reply|like|repost|bookmark|first\s+one)\b"""
+    )
+    private val accountAuthControlRegex = Regex(
+        """(?i)\b(?:add\s+an?\s+account|create\s+(?:a\s+)?new\s+account|log\s*in|sign\s*in|switch\s+account|sign\s*up|register)\b"""
+    )
+    private val actionableSearchChatVerbRegex = Regex(
+        """(?i)\b(?:send|message|text|dm|search|find|chat|write|tell|look\s+up)\b"""
+    )
+    private val genericClarificationRegex = Regex(
+        """(?i)^(?:what\s+do\s+you\s+mean|which\s+one(?:\s+do\s+you\s+mean)?|can\s+you\s+clarify|please\s+clarify)\??$"""
+    )
+
+    private val singleMessageDeleteRegex = Regex(
+        """(?i)\b(?:delete|remove|erase)\s+(?:the\s+|that\s+|this\s+|my\s+)?(?:last\s+|latest\s+)?message\b"""
+    )
+    private val bulkChatWipeRegex = Regex(
+        """(?i)\b(?:clear\s+chat|clear\s+all\s+messages|clear\s+all|export\s+chat|clear\s+history)\b"""
+    )
+    private val pureTypeGoalRegex = Regex(
+        """(?i)^(?:please\s+)?(?:type|write|enter)\s+.+$"""
+    )
+    private val sendFollowUpRegex = Regex(
+        """(?i)\b(?:and\s+then|then|and)\s+(?:send|submit|post|tweet|search|press\s+enter)\b"""
+    )
+    private val deleteConfirmControlRegex = Regex(
+        """(?i)^(?:move\s+to\s+(?:trash|bin)|delete(?:\s+photo|\s+forever)?|current\s+photo\s+only|both\s+photos)$"""
+    )
+    private val noSearchResultsRegex = Regex(
+        """(?i)\b(?:no\s+results?\s+found|no\s+matches?\s+found|couldn't\s+find\s+any|no\s+chats,?\s+contacts\s+or\s+messages)\b"""
+    )
+
+    fun isSingleMessageDeleteGoal(goal: String): Boolean = singleMessageDeleteRegex.containsMatchIn(goal)
+
+    fun isBulkChatWipeControl(label: String): Boolean = bulkChatWipeRegex.containsMatchIn(label)
+
+    fun isPureTypeGoal(goal: String): Boolean {
+        val g = goal.trim().trim('.', '!', '?')
+        return pureTypeGoalRegex.matches(g) && !sendFollowUpRegex.containsMatchIn(g)
+    }
+
+    fun isDeleteConfirmControl(label: String): Boolean = deleteConfirmControlRegex.matches(label.trim())
+
+    fun isPostDeleteConfirmationText(visibleText: String?): Boolean {
+        val t = visibleText?.lowercase().orEmpty()
+        return t.contains("moved to trash") || t.contains("moved to bin") || t.contains("photo deleted")
+    }
+
+    fun isNoSearchResultsText(visibleText: String?): Boolean =
+        !visibleText.isNullOrBlank() && noSearchResultsRegex.containsMatchIn(visibleText)
+
+    fun isFeedOrContentGoal(goal: String): Boolean = feedContentGoalRegex.containsMatchIn(goal)
+
+    fun isAccountOrAuthControl(label: String): Boolean = accountAuthControlRegex.containsMatchIn(label)
+
+    /** True when the model punted a clear actionable request while a Search / New chat button is visible. */
+    fun shouldRejectActionableAsk(goal: String, askText: String, nodes: List<PickNode>): Boolean {
+        val g = goal.trim()
+        if (g.split(Regex("\\s+")).size < 3 || !actionableSearchChatVerbRegex.containsMatchIn(g)) return false
+        if (!genericClarificationRegex.matches(askText.trim())) return false
+        return nodes.any { n ->
+            val l = n.label.lowercase()
+            n.kind == "edit" || l.contains("search") || l.contains("new chat") || l.contains("new message") || l.contains("compose")
+        }
+    }
+
+    /** Humanizes noisy accessibility/view-id guide labels (e.g. "search action bar" -> "Search"). */
+    fun humanizeGuideLabel(rawLabel: String?): String {
+        val raw = rawLabel?.replace(Regex("\\s+"), " ")?.trim().orEmpty()
+        if (raw.isEmpty()) return ""
+        val cleaned = raw
+            .replace(Regex("(?i)\\b(?:action\\s*bar|toolbar|widget|container|layout|view|button|icon)\\b"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+        val chosen = cleaned.ifEmpty { raw }
+        return chosen.replaceFirstChar { if (it.isLowerCase()) it.titlecase(java.util.Locale.ROOT) else it.toString() }.take(28)
+    }
+
     fun isSingleScrollGoal(goal: String): Boolean {
         val g = CommandParser.stripPolitePrefix(goal.trim().trim('.', '!', '?'))
         if (g.isEmpty() || compoundConnector.containsMatchIn(g)) return false
@@ -603,8 +704,14 @@ object AgentLoopPolicy {
     }
 
     /** True when the repeat-tap guard should finish ok=true instead of failing. */
-    fun repeatTapShouldSucceed(anyTapSucceeded: Boolean, switchFlipped: Boolean): Boolean =
-        anyTapSucceeded || switchFlipped
+    fun repeatTapShouldSucceed(
+        goal: String,
+        lastTappedLabel: String?,
+        anyTapSucceeded: Boolean,
+        switchFlipped: Boolean,
+    ): Boolean = switchFlipped || (
+        anyTapSucceeded && !lastTappedLabel.isNullOrBlank() && matchesExplicitTarget(goal, lastTappedLabel)
+    )
 
     fun desiredSwitchState(goal: String): Boolean? {
         val g = goal.trim()
@@ -622,14 +729,30 @@ object AgentLoopPolicy {
             singleToggleFlip.matches(g) || singleSwitchExplicit.matches(g)
     }
 
-    /** True once a verified switch flip satisfies a single toggle goal. */
-    fun isToggleSatisfied(goal: String, switchChange: String?): Boolean {
-        if (switchChange.isNullOrBlank() || !isSingleToggleGoal(goal)) return false
-        return when (desiredSwitchState(goal)) {
-            true -> switchChange.endsWith("->on")
-            false -> switchChange.endsWith("->off")
-            null -> switchChange == "off->on" || switchChange == "on->off"
+    /** True once a verified switch flip satisfies a single toggle goal or final clause of a compound toggle goal. */
+    fun isToggleSatisfied(goal: String, switchChange: String?, switchLabel: String? = null): Boolean {
+        if (switchChange.isNullOrBlank()) return false
+        if (isSingleToggleGoal(goal)) {
+            return when (desiredSwitchState(goal)) {
+                true -> switchChange.endsWith("->on")
+                false -> switchChange.endsWith("->off")
+                null -> switchChange == "off->on" || switchChange == "on->off"
+            }
         }
+        val flipped = switchChange == "off->on" || switchChange == "on->off"
+        if (!flipped || switchLabel.isNullOrBlank()) return false
+        val finalClause = goal.trim().trim('.', '!', '?')
+            .split(Regex("(?i)\\b(?:and\\s+then|then|and)\\b"))
+            .lastOrNull()?.trim().orEmpty()
+        if (finalClause.isEmpty()) return false
+        val desiredOn = Regex("(?i)\\b(?:turn\\s+on|switch\\s+on|enable)\\b").containsMatchIn(finalClause)
+        val desiredOff = Regex("(?i)\\b(?:turn\\s+off|switch\\s+off|disable)\\b").containsMatchIn(finalClause)
+        val stateOk = when {
+            desiredOn -> switchChange.endsWith("->on")
+            desiredOff -> switchChange.endsWith("->off")
+            else -> true
+        }
+        return stateOk && NodeClickPolicy.labelMatches(switchLabel, finalClause.replace(Regex("(?i)^(?:open|find|toggle|flip|turn\\s+on|turn\\s+off|switch\\s+on|switch\\s+off|enable|disable|tap|click)\\s+"), ""))
     }
 
     fun canLook(lookCount: Int): Boolean = lookCount < MAX_LOOKS_PER_GOAL
@@ -984,7 +1107,37 @@ object NpuAgentPrompt {
         append("Given Goal, App, Screen, Text, Note, Incident, Keyboard/Focused, Elements, and History, pick ONE action (optional \"note\"<=60 chars remembers progress):\n")
         append("{\"action\":\"tap\",\"index\":3,\"label\":\"<exact label>\"} {\"action\":\"type\",\"index\":2,\"text\":\"<words>\",\"submit\":true} {\"action\":\"scroll\",\"direction\":\"down\"} {\"action\":\"open_app\",\"app\":\"<app>\"} {\"action\":\"back\"} {\"action\":\"home\"} {\"action\":\"look\"} {\"action\":\"done\",\"text\":\"Done\"} {\"action\":\"ask\",\"text\":\"What do you mean?\"} {\"action\":\"answer\",\"text\":\"Paris\"}\n")
         append("Output minimal zero-whitespace JSON with \"action\" first; omit default/empty fields (no submit:false, no empty note).\n")
-        append("Decide in this order: (1) COMPLETION CHECK FIRST: once the last History step achieved Goal (modal dismissed, item/chat opened, toggle flipped, or scroll completed), or the current screen/Text already satisfies Goal (toggle in requested state; chat open with compose box ready; question answered by Text), immediately emit {\"action\":\"done\",\"text\":\"Done\"} (or {\"action\":\"answer\",\"text\":\"<answer>\"} for questions) and NEVER explore other tabs or cards; if History shows a successful tap on the exact target control for a single-action goal (shutter/capture, play/pause, like, save, opening a content item into its viewer, or a switch that already flipped (switch off->on or switch on->off)), the goal is satisfied even if the screen stayed the same: reply {\"action\":\"done\",\"text\":\"Done\"} immediately and never tap that switch again or repeat that tap. (2) only use {\"action\":\"ask\",\"text\":\"What do you mean?\"} when Goal is genuinely ambiguous, incomplete, or gibberish (like \"blorp\", \"Slip\", or \"open that\" on Home). Never punt a clear actionable Goal just because the target is not visible. (3) if Goal refers to an unnamed visual item like \"that video\" or \"this photo\" and Elements/Text do not show it, choose {\"action\":\"look\"} to see the screenshot. (4) otherwise act immediately with tap, type (use \"submit\":true for search boxes; NEVER type text copied from Text unless Goal asked for it), scroll, open_app, back, or home: if missing on this screen, use open_app (such as Settings), back, or scroll. open_app takes an app name (like Maps or Settings), never a package name. tap ALWAYS needs an Elements integer index and exact label (never put label in text). Element tags include kind and zone (top/mid/bot, edge=clipped). Only tap an Element matching Goal or leading toward it. Never tap an unrelated switch on the wrong Screen. Read Text first before using look. look sees the screenshot when Elements are empty, unlabeled (element/View/ImageView), or visual (videos, photos, icons, feed cards, menus). Never guess random buttons. Use answer for direct questions. If Incident is shown, fix the cause instead of repeating it. History: never repeat an action marked screen unchanged or already tapped. Never invent an index. Example tap: {\"action\":\"tap\",\"index\":10,\"label\":\"Display & touch\"}. Unclear Goal \"blorp\" -> {\"action\":\"ask\",\"text\":\"What do you mean?\"}.")
+        append("Decide in this order: (1) COMPLETION CHECK FIRST: if History achieved Goal (dismissed, opened, flipped, scrolled) or screen/Text satisfies Goal (compose box ready; answered by Text), emit {\"action\":\"done\",\"text\":\"Done\"} (or answer) immediately; never explore tabs or repeat a succeeded tap (shutter/capture, like, save, or a switch that already flipped (switch off->on or switch on->off)), even if the screen stayed the same: emit done and never tap that switch again. (2) use ask only for ambiguous/gibberish goals. Unclear Goal \"blorp\" -> {\"action\":\"ask\",\"text\":\"What do you mean?\"}. (3) for unnamed visual items (\"that video\", \"this photo\") missing from Elements/Text, choose {\"action\":\"look\"} to see the screenshot. (4) otherwise act immediately with tap, type (\"submit\":true for search; NEVER copy Text unless asked), scroll, open_app, back, or home: on Home, if an app/setting is missing, emit open_app (app name, never package name) instead of look. tap needs Elements index+label. Tags show kind/zone (top/mid/bot, edge=clipped). Never tap an unrelated switch on the wrong Screen. Never tap Clear chat, Clear all, or Export chat for a single-message delete. Read Text before look; use look when Elements are empty/unlabeled (element/View/ImageView) or visual (videos, photos, icons, feed cards, menus). Never guess random buttons. Use answer for direct questions. Fix Incident instead of repeating screen unchanged or already tapped. Never invent an index. Example: {\"action\":\"tap\",\"index\":10,\"label\":\"Display & touch\"}.")
+    }
+
+    private val knownAppNames = mapOf(
+        "com.android.settings" to "Settings",
+        "com.whatsapp" to "WhatsApp",
+        "com.google.android.apps.maps" to "Google Maps",
+        "com.android.chrome" to "Chrome",
+        "com.twitter.android" to "X",
+        "com.reddit.frontpage" to "Reddit",
+        "com.google.android.gm" to "Gmail",
+        "com.google.android.youtube" to "YouTube",
+        "app.revanced.android.youtube" to "YouTube",
+        "com.google.android.GoogleCamera" to "Camera",
+        "com.google.android.deskclock" to "Clock",
+        "com.google.android.calendar" to "Calendar",
+        "com.google.android.apps.messaging" to "Messages",
+        "com.google.android.dialer" to "Phone",
+    )
+
+    /** Converts a package name (like `com.whatsapp` or `com.google.android.apps.nexuslauncher`) into a human-readable label. */
+    fun humanAppName(pkgOrName: String?, resolvedLabel: String? = null): String {
+        val raw = pkgOrName?.trim().orEmpty()
+        if (ListNavigation.isLauncherPackage(raw)) return "Home"
+        val resolved = resolvedLabel?.trim().orEmpty()
+        if (resolved.isNotEmpty() && !resolved.contains('.')) return resolved
+        knownAppNames[raw.lowercase(java.util.Locale.ROOT)]?.let { return it }
+        if (raw.isEmpty()) return "none"
+        if (!raw.contains('.')) return raw
+        val tail = raw.substringAfterLast('.').replace(Regex("[_-]+"), " ").trim()
+        return tail.ifEmpty { raw }.replaceFirstChar { if (it.isLowerCase()) it.titlecase(java.util.Locale.ROOT) else it.toString() }
     }
 
     private fun appendPhoneState(
@@ -994,7 +1147,8 @@ object NpuAgentPrompt {
         textMaxChars: Int = ScreenTextExtractor.DEFAULT_MAX_CHARS,
     ) {
         sb.append("App: ")
-        if (effectiveForeground.isNullOrBlank()) sb.append("none\n") else sb.append(sanitizeForModel(effectiveForeground, 80)).append('\n')
+        if (effectiveForeground.isNullOrBlank()) sb.append("none\n")
+        else sb.append(sanitizeForModel(humanAppName(effectiveForeground), 80)).append('\n')
         val screen = state.screenTitle?.replace(Regex("\\s+"), " ")?.trim()?.let { sanitizeForModel(it, 60) }
         if (!screen.isNullOrEmpty()) sb.append("Screen: ").append(screen).append('\n')
         val visibleText = state.visibleText?.replace(Regex("\\s+"), " ")?.trim()?.let { sanitizeForModel(it, textMaxChars) }
@@ -1689,6 +1843,7 @@ class TpuRouter internal constructor(
         recentTurns: List<RecentTurn> = emptyList(),
         phoneState: PhoneState? = null,
         canLook: Boolean = true,
+        foregroundAppLabel: String? = null,
     ): RouterPick? {
         val file = resolveModel(ModelPaths.ROUTER) ?: return null
         return withContext(Dispatchers.IO) {
@@ -1701,8 +1856,9 @@ class TpuRouter internal constructor(
                     val shortlistMs = SystemClock.elapsedRealtime() - shortlistStarted
                     val rankerUs = NativeCore.lastRankerUs
                     val hasEditable = nodes.any { it.kind == "edit" }
+                    val displayForeground = NpuAgentPrompt.humanAppName(foregroundPackage, foregroundAppLabel)
                     val state = PhoneState(
-                        foregroundPackage = foregroundPackage,
+                        foregroundPackage = displayForeground,
                         keyboardVisible = phoneState?.keyboardVisible == true,
                         focusedElement = phoneState?.focusedElement,
                         screenTitle = phoneState?.screenTitle,
@@ -1711,9 +1867,9 @@ class TpuRouter internal constructor(
                         incident = phoneState?.incident,
                     )
                     val prompt = NpuAgentPrompt.prompt(
-                        goal, foregroundPackage, shortlist, history, installedApps, recentTurns, state,
+                        goal, displayForeground, shortlist, history, installedApps, recentTurns, state,
                     )
-                    val deltaPrompt = NpuAgentPrompt.deltaPrompt(foregroundPackage, shortlist, history, state, goal)
+                    val deltaPrompt = NpuAgentPrompt.deltaPrompt(displayForeground, shortlist, history, state, goal)
                     val stepNumber = history.size + 1
                     val dynamicFormat = NpuAgentPrompt.responseFormat(shortlist, hasEditable = hasEditable, canLook = canLook)
                     val staticFormat = NpuAgentPrompt.responseFormat()

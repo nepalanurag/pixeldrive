@@ -156,13 +156,19 @@ class FeedbackView(context: Context) : View(context) {
                 )
             }
 
-            // Red "Here" badge above the oval, clamped to the screen.
+            // Badge above the oval; flip cleanly below the oval when near the top status bar.
             val text = g.label
             val textWidth = badgeText.measureText(text)
             val bw = textWidth + 20 * d
             val bh = 26 * d
+            val statusSafeTop = 48 * d
             val left = (oval.left).coerceIn(8 * d, (width - bw - 8 * d).coerceAtLeast(8 * d))
-            val top = (oval.top - bh - 8 * d).coerceAtLeast(8 * d)
+            val aboveTop = oval.top - bh - 8 * d
+            val top = if (aboveTop < statusSafeTop) {
+                (oval.bottom + 10 * d).coerceAtMost((height - bh - 8 * d).coerceAtLeast(statusSafeTop))
+            } else {
+                aboveTop.coerceIn(statusSafeTop, (height - bh - 8 * d).coerceAtLeast(statusSafeTop))
+            }
             canvas.drawRoundRect(left, top, left + bw, top + bh, bh / 2f, bh / 2f, badgePaint)
             val baseline = top + bh / 2f - (badgeText.descent() + badgeText.ascent()) / 2f
             canvas.drawText(text, left + bw / 2f, baseline, badgeText)

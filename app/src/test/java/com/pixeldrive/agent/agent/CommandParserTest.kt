@@ -70,7 +70,10 @@ class CommandParserTest {
         // "go to <target>" must never be hijacked by Google Maps.
         assertEquals(InstantCommand.OpenSettings(SettingsPage.WIFI), CommandParser.parse("go to wifi settings"))
         assertNull(CommandParser.parse("go to central station"))
-        assertNull(CommandParser.parse("take me to central station"))
+        assertEquals(
+            InstantCommand.NavigateMaps("central station", directions = true),
+            CommandParser.parse("take me to central station"),
+        )
     }
 
     @Test fun accessibilityGoalParsingStripsSuffixesAndHandlesSwitchRows() {
@@ -198,12 +201,16 @@ class CommandParserTest {
     }
 
     @Test fun mapsAndWhatsApp() {
-        assertEquals(InstantCommand.NavigateMaps("central station"), CommandParser.parse("Navigate to Central Station"))
-        assertEquals(InstantCommand.NavigateMaps("central station"), CommandParser.parse("go to central station on Google Maps"))
-        assertEquals(InstantCommand.NavigateMaps("airport"), CommandParser.parse("directions to airport"))
-        assertEquals(InstantCommand.NavigateMaps("airport"), CommandParser.parse("drive to airport"))
-        assertEquals(InstantCommand.NavigateMaps("airport"), CommandParser.parse("maps to airport"))
-        assertEquals(InstantCommand.NavigateMaps("coffee"), CommandParser.parse("open maps for coffee"))
+        assertEquals(InstantCommand.NavigateMaps("central station", directions = true), CommandParser.parse("Navigate to Central Station"))
+        assertEquals(InstantCommand.NavigateMaps("central station", directions = false), CommandParser.parse("go to central station on Google Maps"))
+        assertEquals(InstantCommand.NavigateMaps("airport", directions = true), CommandParser.parse("directions to airport"))
+        assertEquals(InstantCommand.NavigateMaps("airport", directions = true), CommandParser.parse("drive to airport"))
+        assertEquals(InstantCommand.NavigateMaps("airport", directions = false), CommandParser.parse("maps to airport"))
+        assertEquals(InstantCommand.NavigateMaps("coffee", directions = false), CommandParser.parse("open maps for coffee"))
+        assertEquals(InstantCommand.NavigateMaps("ferry building", directions = true), CommandParser.parse("get directions to Ferry Building"))
+        assertEquals(InstantCommand.NavigateMaps("sfo", directions = true), CommandParser.parse("how do I get to SFO"))
+        assertEquals(InstantCommand.NavigateMaps("golden gate park", directions = true), CommandParser.parse("route to Golden Gate Park"))
+        assertEquals(InstantCommand.NavigateMaps("starbucks", directions = false), CommandParser.parse("find Starbucks on Google Maps"))
         assertEquals(InstantCommand.WhatsAppCall("mom"), CommandParser.parse("call Mom on WhatsApp"))
         assertEquals(InstantCommand.WhatsAppCall("dad"), CommandParser.parse("whatsapp call Dad"))
         assertEquals(InstantCommand.WhatsAppChat("alice"), CommandParser.parse("message Alice on WhatsApp"))

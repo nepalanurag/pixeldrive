@@ -44,7 +44,7 @@ class DayToDayUsageTest {
         val wakeLines = java.io.File(kwsDir, "wake_keywords.txt").readLines().filter { it.isNotBlank() }
         assertTrue("blind keywords must include the 7 commands", blindLines.size == 7)
         assertFalse("blind keywords must not contain @hey_pixel", blindLines.any { it.contains("@hey_pixel") || it.contains("@pixel") })
-        assertEquals(2, wakeLines.size)
+        assertEquals(13, wakeLines.size)
         assertTrue(wakeLines.any { it.endsWith("@hey_pixel") })
         assertTrue(wakeLines.any { it.endsWith("@pixel") })
         for (forbidden in listOf("@next", "@previous", "@like", "@pause", "@back", "@stop")) {

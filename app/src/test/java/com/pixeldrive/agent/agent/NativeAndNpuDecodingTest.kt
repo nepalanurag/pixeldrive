@@ -303,4 +303,58 @@ class NativeAndNpuDecodingTest {
         assertNull(missingEngine.decide("tap ok", "com.example.app", nodes, emptyList()))
         missingEngine.close()
     }
+
+    @Test fun switchRowPrecheckMatchesRowLabelAndRightAlignedSwitchBounds() {
+        val rowTarget = node(
+            index = 8,
+            label = "Dark theme",
+            kind = "switch",
+            checked = false,
+            left = 780,
+            top = 520,
+            right = 936,
+            bottom = 600,
+        )
+        val rowContainerBounds = NormalizedRect(0, 480, 1000, 640) // centerX = 500 (dx = 358 > 90)
+        val switchDescBounds = NormalizedRect(780, 520, 936, 600) // centerX = 858 (dx = 0)
+
+        // Old check against row bounds alone would fail because dx = 358 > 90.
+        assertFalse(NodeClickPolicy.withinBoundsTolerance(rowContainerBounds, rowTarget.bounds))
+        assertFalse(NodeClickPolicy.matchesSwitchRow(rowTarget, rowContainerBounds, "Dark theme"))
+
+        // Row label paired with right-aligned Switch descendant bounds passes.
+        assertTrue(NodeClickPolicy.matchesSwitchRow(rowTarget, switchDescBounds, "Dark theme"))
+
+        // Switch widget with generic/empty own label passes via row-sized ancestor label.
+        assertTrue(
+            NodeClickPolicy.matchesSwitchRow(
+                target = rowTarget,
+                candidateBounds = switchDescBounds,
+                ownLabel = "Switch",
+                ancestorLabels = listOf("Dark theme"),
+            ),
+        )
+
+        // Shifted bounds or mismatched label still fails safely.
+        val shiftedSwitchBounds = NormalizedRect(780, 740, 936, 820) // dy = 220 > 110
+        assertFalse(NodeClickPolicy.matchesSwitchRow(rowTarget, shiftedSwitchBounds, "Dark theme"))
+        assertFalse(
+            NodeClickPolicy.matchesSwitchRow(
+                target = rowTarget,
+                candidateBounds = switchDescBounds,
+                ownLabel = "Switch",
+                ancestorLabels = listOf("Wireless debugging"),
+            ),
+        )
+        // Non-switch tap target does not fall back to ancestor labels.
+        val tapTarget = rowTarget.copy(kind = "tap")
+        assertFalse(
+            NodeClickPolicy.matchesSwitchRow(
+                target = tapTarget,
+                candidateBounds = switchDescBounds,
+                ownLabel = "Switch",
+                ancestorLabels = listOf("Dark theme"),
+            ),
+        )
+    }
 }

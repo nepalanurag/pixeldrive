@@ -154,8 +154,12 @@ class FastIntentRegistryTest {
         assertEquals(InstantCommand.VideoCamera, CommandParser.parse("start video camera"))
         assertEquals(InstantCommand.SelfieCamera, CommandParser.parse("take a selfie"))
         assertEquals(InstantCommand.SelfieCamera, CommandParser.parse("selfie"))
-        assertEquals(InstantCommand.NavigateMaps("central station"), CommandParser.parse("directions to central station"))
-        assertEquals(InstantCommand.NavigateMaps("airport"), CommandParser.parse("navigate to airport"))
+        assertEquals(InstantCommand.NavigateMaps("central station", directions = true), CommandParser.parse("directions to central station"))
+        assertEquals(InstantCommand.NavigateMaps("ferry building", directions = true), CommandParser.parse("get directions to Ferry Building"))
+        assertEquals(InstantCommand.NavigateMaps("san francisco airport", directions = true), CommandParser.parse("take me to San Francisco Airport"))
+        assertEquals(InstantCommand.NavigateMaps("airport", directions = true), CommandParser.parse("navigate to airport"))
+        assertEquals(InstantCommand.NavigateMaps("starbucks", directions = false), CommandParser.parse("find Starbucks on Google Maps"))
+        assertEquals(InstantCommand.NavigateMaps("coffee", directions = false), CommandParser.parse("search for coffee in Google Maps"))
         assertEquals(InstantCommand.InternetPanel, CommandParser.parse("open internet panel"))
         assertEquals(InstantCommand.InternetPanel, CommandParser.parse("turn on wifi"))
         assertEquals(InstantCommand.InternetPanel, CommandParser.parse("turn off wifi"))
@@ -216,9 +220,23 @@ class FastIntentRegistryTest {
         assertEquals(1, selfie.extras["android.intent.extras.CAMERA_FACING"])
         assertEquals(true, selfie.extras["android.intent.extra.USE_FRONT_CAMERA"])
 
-        val maps = FastIntentRegistry.buildIntentSpec(InstantCommand.NavigateMaps("central station"))!!
+        val maps = FastIntentRegistry.buildIntentSpec(InstantCommand.NavigateMaps("central station", directions = true))!!
         assertEquals(Intent.ACTION_VIEW, maps.action)
-        assertEquals("geo:0,0?q=central%20station", maps.dataUri)
+        assertEquals("https://www.google.com/maps/dir/?api=1&destination=central%20station", maps.dataUri)
+
+        val mapsSearch = FastIntentRegistry.buildIntentSpec(InstantCommand.NavigateMaps("starbucks", directions = false))!!
+        assertEquals(Intent.ACTION_VIEW, mapsSearch.action)
+        assertEquals("geo:0,0?q=starbucks", mapsSearch.dataUri)
+
+        // Unresolved single-word SMS and "email X about Y" still route to Tier 1A so they fail fast instead of hitting NPU.
+        assertEquals(
+            InstantCommand.SmsDraft("testcontactqa", "running late"),
+            FastIntentRegistry.parse("text TestContactQA running late", contacts = contacts),
+        )
+        assertEquals(
+            InstantCommand.EmailDraft("testcontactqa", "test", ""),
+            FastIntentRegistry.parse("email TestContactQA about test", contacts = contacts),
+        )
 
         val internet = FastIntentRegistry.buildIntentSpec(InstantCommand.InternetPanel)!!
         assertEquals(Settings.Panel.ACTION_INTERNET_CONNECTIVITY, internet.action)

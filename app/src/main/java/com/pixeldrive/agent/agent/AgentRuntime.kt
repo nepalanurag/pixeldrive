@@ -214,10 +214,13 @@ class AgentRuntime(
     @Volatile private var explicitVoiceActive = false
     @Volatile private var followUpUntilMs = 0L
     @Volatile private var initiatedSystemUiUntilMs = 0L
+    @Volatile private var guideForegroundPackage: String? = null
+    @Volatile private var answerForegroundPackage: String? = null
     @Volatile private var pendingConfirm: PendingConfirm? = null
     private var lastActionVerb: String? = null
     private var lastActionPackage: String? = null
     private var lastActionAtMs: Long = 0L
+    private var lastLikedAuthor: String? = null
     private var vlmSummaries = mutableListOf<String>()
     private val recentTurns = ArrayDeque<RecentTurn>()
     private var currentGoal: String = ""
@@ -268,6 +271,10 @@ class AgentRuntime(
             val embedOk = runCatching { router.warmEmbeddingEngine() }.getOrDefault(false)
             if (embedOk) Log.i(TAG, "EmbeddingGemma pre-warm ready in ${SystemClock.elapsedRealtime() - embedStarted} ms (background)")
             else Log.i(TAG, "EmbeddingGemma pre-warm skipped in ${SystemClock.elapsedRealtime() - embedStarted} ms")
+            if (!running || !visionAvailable()) return@launch
+            val vStarted = SystemClock.elapsedRealtime()
+            val vOk = runCatching { npuVision.warmStandbyVisionConversation() }.getOrDefault(false)
+            Log.i(TAG, "Vision standby pre-warm ok=$vOk in ${SystemClock.elapsedRealtime() - vStarted} ms")
         }
         // Tick idle unloads and the configurable quiet auto-dismiss (default 12 s).
         silenceJob = scope.launch {
@@ -402,6 +409,8 @@ class AgentRuntime(
                 processJob?.cancel()
                 generation++
             }
+            answerForegroundPackage = null
+            overlay.clearAnswer()
             pauseMicForAction()
         } else if (running && micPausedForAction && (pendingConfirm != null || processJob?.isActive != true)) {
             resumeMicAfterAction("typing")
@@ -592,6 +601,21 @@ class AgentRuntime(
                 return
             }
         }
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            val eventPkg = event.packageName?.toString()
+            if (!eventPkg.isNullOrBlank() && eventPkg != ax.packageName) {
+                val guidePkg = guideForegroundPackage
+                if (guidePkg != null && eventPkg != guidePkg) {
+                    guideForegroundPackage = null
+                    overlay.clearFeedback()
+                }
+                val answerPkg = answerForegroundPackage
+                if (answerPkg != null && eventPkg != answerPkg) {
+                    answerForegroundPackage = null
+                    overlay.clearAnswer()
+                }
+            }
+        }
         if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
             event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED ||
             event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
@@ -675,7 +699,8 @@ class AgentRuntime(
                 val uiGoal = AccessibilityGoalParser.parse(text)
                 val listNavSynonym = uiGoal == AccessibilityGoal.Next ||
                     uiGoal == AccessibilityGoal.Previous || uiGoal == AccessibilityGoal.FirstItem ||
-                    uiGoal == AccessibilityGoal.Refresh || uiGoal is AccessibilityGoal.Scroll ||
+                    uiGoal == AccessibilityGoal.Refresh || uiGoal == AccessibilityGoal.ClearField ||
+                    uiGoal is AccessibilityGoal.Scroll ||
                     uiGoal is AccessibilityGoal.OpenPost || uiGoal is AccessibilityGoal.FeedAction
                 val cameraFastPath = uiGoal is AccessibilityGoal.Camera || uiGoal is AccessibilityGoal.CameraSequence ||
                     (uiGoal == AccessibilityGoal.ShowLastPhoto && isCameraForeground(foreground))
@@ -734,6 +759,28 @@ class AgentRuntime(
                             delay(220)
                             foreground = ax.foregroundPackage()
                             if (tryAccessibilityTapFastPath(text, foreground, started, token)) return@launch
+                        }
+                    }
+                }
+                // Compound Settings goals from Home (e.g. "find Display and open Dark theme")
+                // pre-open the matching Settings page instead of letting the NPU call Look on Home.
+                val compoundSettingsPage = if (foreground != "com.android.settings" &&
+                    (foreground == null || ListNavigation.isLauncherPackage(foreground))
+                ) {
+                    PhoneIndex.settingsPageForGoal(text, PhoneIndex.get(ax).appLabels())
+                } else null
+                if (compoundSettingsPage != null) {
+                    val pre = withContext(Dispatchers.Default) { tier1a.execute(InstantCommand.OpenSettings(compoundSettingsPage)) }
+                    if (pre.success) {
+                        Log.i(TAG, "Compound Settings OS hop '$compoundSettingsPage' for '${text.take(40)}' ok in ${SystemClock.elapsedRealtime() - started} ms")
+                        val deadline = SystemClock.elapsedRealtime() + 1200
+                        while (ax.foregroundPackage() != "com.android.settings" && SystemClock.elapsedRealtime() < deadline) delay(60)
+                        delay(220)
+                        foreground = ax.foregroundPackage()
+                        if (tryAccessibilityTapFastPath(text, foreground, started, token)) return@launch
+                        if (router.hasRouterModel) {
+                            runRouter(text, foreground, started, token, PreOpened("Settings", pre.startedApp ?: "com.android.settings"))
+                            return@launch
                         }
                     }
                 }
@@ -992,12 +1039,14 @@ class AgentRuntime(
         var lastForeground = foreground
         var steps = 0
         var lookCount = 0
+        var askRejectedOnce = false
         val lookUsedScreens = mutableSetOf<String>()
         var lastUnchangedTapKey: String? = null
         var lastUnchangedTapScreen: String? = null
         var unchangedTapRepeats = 0
         var switchFlipped = false
         var anyTapSucceeded = false
+        var lastSucceededTapLabel: String? = null
         val tappedElementKeys = mutableSetOf<String>()
         var consecutiveGuardRejections = 0
         var guardRejectionScreen: String? = null
@@ -1071,7 +1120,17 @@ class AgentRuntime(
                     return ok to "text_band_tap"
                 }
             }
-            val result = withContext(Dispatchers.Default) { ax.clickNodeVerified(target) }
+            var result = withContext(Dispatchers.Default) { ax.clickNodeVerified(target) }
+            if (!result.verified && result.reason?.contains("shifted", ignoreCase = true) == true) {
+                // Allow horizontal/vertical activity transitions to settle once before failing.
+                delay(200L)
+                val freshNodes = awaitNpuNodes(NpuAgentPrompt.MAX_ELEMENTS)
+                val retarget = freshNodes.firstOrNull {
+                    it.kind == target.kind && NodeClickPolicy.labelMatches(it.label, target.label)
+                } ?: target
+                result = withContext(Dispatchers.Default) { ax.clickNodeVerified(retarget) }
+                Log.i(TAG, "Pre-exec shift retry [${target.index}] '${target.label.take(40)}' verified=${result.verified} ok=${result.ok}")
+            }
             if (!result.verified) {
                 Log.w(TAG, "Pre-exec check failed for [${target.index}] '${target.label.take(40)}': ${result.reason}")
                 return false to "precheck_failed:${result.reason ?: "target missing"}"
@@ -1278,6 +1337,13 @@ class AgentRuntime(
                 workingNote = workingNote,
                 incident = activeIncident,
             )
+            if (steps > 0 && history.any { it.contains(" type ") } &&
+                AgentLoopPolicy.isNoSearchResultsText(phoneState.visibleText)
+            ) {
+                Log.i(TAG, "Detected 'No results found' after search; finishing cleanly without tapping Ask/Meta AI")
+                finish(token, false, "No results found.", badge())
+                return
+            }
             val unclearSingleWord = steps == 0 && history.isEmpty() && !informational &&
                 NpuAgentPrompt.isUnclearSingleWord(text, nodes, installed)
             val canLookNow = visionAvailable() && AgentLoopPolicy.canLook(lookCount)
@@ -1297,6 +1363,9 @@ class AgentRuntime(
                 else -> router.agentStep(
                     text, lastForeground, nodes, history, installed, recentTurns.toList(), phoneState,
                     canLook = canLookNow,
+                    foregroundAppLabel = lastForeground?.let { pkg ->
+                        PhoneIndex.get(ax).apps.firstOrNull { it.packageName == pkg }?.label
+                    },
                 )
             }
             if (!unclearSingleWord && !router.lastNote.isNullOrBlank()) {
@@ -1367,13 +1436,23 @@ class AgentRuntime(
                     return
                 }
                 is RouterPick.Ask -> {
+                    if (!askRejectedOnce && AgentLoopPolicy.shouldRejectActionableAsk(text, pick.text, nodes)) {
+                        askRejectedOnce = true
+                        steps++
+                        Log.i(TAG, "Rejected premature Ask '${pick.text}' for actionable goal='${text.take(60)}'; nudging Search/New chat")
+                        history.add("$steps. ask '${pick.text.take(40)}' -> rejected: goal is clear")
+                        openIncident("goal is clear; tap Search or New chat in Elements to find the target")
+                        continue
+                    }
                     steps++
+                    answerForegroundPackage = ax.foregroundPackage() ?: lastForeground
                     overlay.showAnswer(pick.text, append = false)
                     finish(token, true, "Question", badge())
                     return
                 }
                 is RouterPick.Answer -> {
                     steps++
+                    answerForegroundPackage = ax.foregroundPackage() ?: lastForeground
                     overlay.showAnswer(pick.text, append = false)
                     finish(token, true, "Answered", badge())
                     return
@@ -1397,10 +1476,23 @@ class AgentRuntime(
                     }
                     val fgBefore = ax.foregroundPackage() ?: lastForeground
                     val tapLabel = node.label.replace('\n', ' ').take(40)
+                    if (AgentLoopPolicy.isSingleMessageDeleteGoal(text) && AgentLoopPolicy.isBulkChatWipeControl(node.label)) {
+                        Log.w(TAG, "Hard-blocked bulk chat wipe control '$tapLabel' for single-message delete goal='${text.take(60)}'")
+                        finish(token, false, "Deleting a specific message requires long-pressing it; I won't clear the whole chat.", badge())
+                        return
+                    }
+                    if (AgentLoopPolicy.isFeedOrContentGoal(text) && AgentLoopPolicy.isAccountOrAuthControl(node.label)) {
+                        steps++
+                        Log.i(TAG, "Auth/account chrome guard blocked tap '$tapLabel' for feed goal='${text.take(60)}'")
+                        history.add("$steps. tap [${node.index}] $tapLabel -> blocked: account/auth control; press back to dismiss drawers/sheets")
+                        openIncident("blocked account/auth control '$tapLabel'; press back to dismiss drawers/sheets")
+                        if (recordNoProgress(screenSignature, "auth_chrome_blocked")) return
+                        continue
+                    }
                     val elementKey = AgentLoopPolicy.tapElementKey(fgBefore, node.label, node.bounds.centerX, node.bounds.centerY)
                     if (!allowRepeats && elementKey in tappedElementKeys) {
-                        Log.i(TAG, "Same-element tap lock blocked repeat tap [$tapLabel] pkg='$fgBefore' (anyTapSucceeded=$anyTapSucceeded switchFlipped=$switchFlipped)")
-                        if (AgentLoopPolicy.repeatTapShouldSucceed(anyTapSucceeded, switchFlipped)) {
+                        Log.i(TAG, "Same-element tap lock blocked repeat tap [$tapLabel] pkg='$fgBefore' (anyTapSucceeded=$anyTapSucceeded switchFlipped=$switchFlipped lastTap='${lastSucceededTapLabel.orEmpty()}')")
+                        if (AgentLoopPolicy.repeatTapShouldSucceed(text, lastSucceededTapLabel, anyTapSucceeded, switchFlipped)) {
                             finish(token, true, "Done", badge())
                         } else {
                             finish(token, false, "Stopped to avoid repeating the same tap.", badge())
@@ -1469,6 +1561,8 @@ class AgentRuntime(
                     consecutiveGuardRejections = 0
                     val risk = ConfirmationPolicy.detectUi(node.label, node.viewId, fgBefore)
                     val isCallRisk = risk?.kind == ActionKind.CALL || risk?.kind == ActionKind.WHATSAPP_CALL
+                    val isSendRisk = risk?.kind == ActionKind.SEND_MESSAGE || risk?.kind == ActionKind.WHATSAPP_SEND
+                    val isDeleteConfirmTap = AgentLoopPolicy.isDeleteConfirmControl(node.label)
                     if (risk != null && confirmations.needsGate(risk)) {
                         val approved = awaitConfirmation(risk)
                         if (!approved) {
@@ -1494,6 +1588,7 @@ class AgentRuntime(
                     consecutiveScrolls = 0
                     lastScrollDir = null
                     anyTapSucceeded = true
+                    lastSucceededTapLabel = node.label
                     tappedElementKeys.add(elementKey)
                     val (postSig, postNodes) = if (isSwitchTap) {
                         afterSwitchNodes(node, screenSignature)
@@ -1531,9 +1626,19 @@ class AgentRuntime(
                     )
                     history.add("$steps. tap [${node.index}] $tapLabel -> ok ($effect)")
                     Log.i(TAG, "NPU tap [${node.index}] '$tapLabel' method=$tapMethod screenDiffUs=${NativeCore.lastScreenDiffUs} -> ok ($effect) in ${SystemClock.elapsedRealtime() - started} ms")
-                    if (isSwitchTap && AgentLoopPolicy.isToggleSatisfied(text, switchChange)) {
-                        Log.i(TAG, "Auto-finished verified single toggle '$tapLabel' ($switchChange) in ${SystemClock.elapsedRealtime() - started} ms")
+                    if (isSwitchTap && AgentLoopPolicy.isToggleSatisfied(text, switchChange, node.label)) {
+                        Log.i(TAG, "Auto-finished verified toggle '$tapLabel' ($switchChange) in ${SystemClock.elapsedRealtime() - started} ms")
                         finish(token, true, "Done", badge())
+                        return
+                    }
+                    if (isSendRisk && changed && node.label.contains("send", ignoreCase = true)) {
+                        Log.i(TAG, "Auto-finished confirmed send tap '$tapLabel' in ${SystemClock.elapsedRealtime() - started} ms")
+                        finish(token, true, "Sent", badge())
+                        return
+                    }
+                    if (isDeleteConfirmTap && (changed || AgentLoopPolicy.isPostDeleteConfirmationText(runCatching { ax.visibleScreenText() }.getOrNull()))) {
+                        Log.i(TAG, "Auto-finished delete confirm tap '$tapLabel' in ${SystemClock.elapsedRealtime() - started} ms")
+                        finish(token, true, "Deleted", badge())
                         return
                     }
                     if (!isSwitchTap && changed &&
@@ -1671,6 +1776,11 @@ class AgentRuntime(
                         finish(token, true, "Searched for $shown", badge())
                         return
                     }
+                    if (!pick.submit && ok && AgentLoopPolicy.isPureTypeGoal(text)) {
+                        Log.i(TAG, "Auto-finished pure type goal '$shown' in ${SystemClock.elapsedRealtime() - started} ms")
+                        finish(token, true, "Typed", badge())
+                        return
+                    }
                     val pkg = ax.foregroundPackage() ?: lastForeground
                     trajectory.add(TrajectoryStep(action = "TYPE", textTemplate = typedText, prePackage = pkg, postPackage = pkg))
                 }
@@ -1714,6 +1824,25 @@ class AgentRuntime(
                 }
                 is RouterPick.OpenApp -> {
                     val fgBefore = ax.foregroundPackage() ?: lastForeground
+                    val phoneIndex = PhoneIndex.get(ax)
+                    val resolvedTarget = phoneIndex.resolveApp(pick.app, null)?.app?.packageName
+                    val isSameForeground = !fgBefore.isNullOrBlank() && (
+                        pick.app.equals(fgBefore, ignoreCase = true) ||
+                            (resolvedTarget != null && resolvedTarget.equals(fgBefore, ignoreCase = true))
+                        )
+                    if (isSameForeground) {
+                        val fgLabel = NpuAgentPrompt.humanAppName(
+                            fgBefore,
+                            phoneIndex.apps.firstOrNull { it.packageName == fgBefore }?.label,
+                        )
+                        steps++
+                        resetUnchangedTaps()
+                        Log.i(TAG, "Self-package open_app guard blocked '${pick.app}' (already in $fgBefore / $fgLabel)")
+                        history.add("$steps. open_app ${pick.app.take(32)} -> already in $fgLabel")
+                        openIncident("already in $fgLabel; tap, type, scroll, or open a different app")
+                        if (recordNoProgress(screenSignature, "open_app_same_app")) return
+                        continue
+                    }
                     val result = withContext(Dispatchers.Default) { tier1a.execute(InstantCommand.OpenApp(pick.app)) }
                     steps++
                     resetUnchangedTaps()
@@ -1906,6 +2035,7 @@ class AgentRuntime(
         // Fast path: use accessibility node bounds when the target is a visible label.
         val nodeRect = withContext(Dispatchers.Default) { ax.findNodeByText(target) }
         if (nodeRect != null) {
+            guideForegroundPackage = ax.foregroundPackage()
             overlay.showGuide(RectF(nodeRect), target.take(18))
             val elapsed = SystemClock.elapsedRealtime() - started
             finish(token, true, "Here is $target.", "Guide · $elapsed ms", keepFeedback = true)
@@ -1930,9 +2060,12 @@ class AgentRuntime(
         frame.bitmap.recycle()
         if (!kotlinx.coroutines.currentCoroutineContext().isActive || !takeover.isCurrent(token)) return
         val parsed = AgentActionParser.parse(raw ?: "")
+        val rawLabel = runCatching {
+            raw?.let { org.json.JSONObject(it).optString("label").trim().takeIf { s -> s.isNotEmpty() } }
+        }.getOrNull()
         val action = when (parsed) {
-            is AgentAction.Tap -> AgentAction.Guide(target.take(24), parsed.x, parsed.y)
-            is AgentAction.DoubleTap -> AgentAction.Guide(target.take(24), parsed.x, parsed.y)
+            is AgentAction.Tap -> AgentAction.Guide(rawLabel ?: target.take(24), parsed.x, parsed.y)
+            is AgentAction.DoubleTap -> AgentAction.Guide(rawLabel ?: target.take(24), parsed.x, parsed.y)
             else -> parsed
         }
         val elapsed = SystemClock.elapsedRealtime() - started
@@ -1941,10 +2074,29 @@ class AgentRuntime(
             val pt = action.x?.let { CoordinateMapper.toPixels(it, action.y ?: 500, geometry) }
             if (pt != null) {
                 val r = 56 * ax.resources.displayMetrics.density
-                overlay.showGuide(RectF(pt.x - r, pt.y - r, pt.x + r, pt.y + r), action.label.ifBlank { target.take(18) })
+                guideForegroundPackage = snapshot.packageName
+                val nearbyNodeLabel = runCatching {
+                    val normPt = CoordinateMapper.toPixels(action.x, action.y ?: 500, geometry)
+                    if (normPt != null) {
+                        ax.interactiveNodes(40).firstOrNull { n ->
+                            val nr = CoordinateMapper.toPixels(n.bounds.centerX, n.bounds.centerY, geometry)
+                            nr != null && kotlin.math.abs(nr.x - normPt.x) < 120 && kotlin.math.abs(nr.y - normPt.y) < 80
+                        }?.label?.takeIf { it.isNotBlank() && !it.equals("element", ignoreCase = true) }
+                    } else null
+                }.getOrNull()
+                val effectiveLabel = nearbyNodeLabel ?: AgentLoopPolicy.humanizeGuideLabel(rawLabel ?: action.label)
+                val shownLabel = effectiveLabel.ifBlank { target.take(18) }
+                overlay.showGuide(RectF(pt.x - r, pt.y - r, pt.x + r, pt.y + r), shownLabel)
+                val exactMatch = NodeClickPolicy.labelMatches(rawLabel ?: effectiveLabel, target)
+                val msg = if (exactMatch || effectiveLabel.isBlank()) {
+                    "Here is $target."
+                } else {
+                    "$target isn't visible here. Try $effectiveLabel."
+                }
+                finish(token, true, msg, "Guide · ${formatSeconds(elapsed)}", keepFeedback = true)
+            } else {
+                finish(token, false, "Model did not give a location.", "Guide · ${formatSeconds(elapsed)}")
             }
-            if (pt != null) finish(token, true, "Here is $target.", "Guide · ${formatSeconds(elapsed)}", keepFeedback = true)
-            else finish(token, false, "Model did not give a location.", "Guide · ${formatSeconds(elapsed)}")
         } else if (action is AgentAction.Answer) {
             overlay.showAnswer(action.text)
             finish(token, true, "Answered", "Guide · ${formatSeconds(elapsed)}")
@@ -2077,6 +2229,13 @@ class AgentRuntime(
                 finish(token, ok, if (ok) "Opened photo preview" else "Could not open the photo preview.", "Camera · $elapsed ms")
                 true
             }
+            is AccessibilityGoal.ClearField -> {
+                val ok = withContext(Dispatchers.Default) { ax.accessibilityClearText() }
+                val elapsed = SystemClock.elapsedRealtime() - started
+                Log.i(TAG, "Accessibility clear field ok=$ok in $elapsed ms")
+                finish(token, ok, if (ok) "Cleared" else "No editable message box found.", "Accessibility · $elapsed ms")
+                true
+            }
             is AccessibilityGoal.TypeText -> {
                 var ok = withContext(Dispatchers.Default) { ax.accessibilityType(intent.text) }
                 if (!ok) {
@@ -2117,6 +2276,7 @@ class AgentRuntime(
                 true
             }
             is AccessibilityGoal.FirstItem -> {
+                if (ListNavigation.isLauncherPackage(foreground)) return false
                 val nodes = withContext(Dispatchers.Default) {
                     runCatching { ax.interactiveNodes(40) }.getOrDefault(emptyList())
                 }
@@ -2168,6 +2328,7 @@ class AgentRuntime(
                 true
             }
             is AccessibilityGoal.OpenPost -> {
+                if (ListNavigation.isLauncherPackage(foreground)) return false
                 val nodes = withContext(Dispatchers.Default) {
                     runCatching { ax.interactiveNodes(40) }.getOrDefault(emptyList())
                 }
@@ -2218,7 +2379,10 @@ class AgentRuntime(
                 val nodes = withContext(Dispatchers.Default) {
                     runCatching { ax.interactiveNodes(40) }.getOrDefault(emptyList())
                 }
-                val pick = ListNavigation.pickFeedAction(nodes, intent.verb, intent.author) ?: return false
+                val pick = ListNavigation.pickFeedAction(nodes, intent.verb, intent.author, preferredAuthor = lastLikedAuthor) ?: return false
+                if (intent.verb.equals("like", ignoreCase = true) && !pick.context.isNullOrBlank()) {
+                    lastLikedAuthor = pick.context.take(36)
+                }
                 val preHasEdit = nodes.any { it.kind == "edit" }
                 val risk = ConfirmationPolicy.detectUi(pick.label, pick.viewId, foreground)
                 if (risk != null) {
@@ -3309,6 +3473,9 @@ class AgentRuntime(
                 delay(120L)
                 if (running && processJob?.isActive != true) {
                     runCatching { router.warmStandbyConversation() }
+                    if (visionAvailable()) {
+                        runCatching { npuVision.warmStandbyVisionConversation() }
+                    }
                 }
             }
         }
@@ -3378,7 +3545,9 @@ class AgentRuntime(
                 if (v.currentMode() != VoiceEngine.Mode.BLIND_KWS) {
                     v.abandonCommandAudioFocus()
                     v.startBlindKws()
-                    overlay.setState(AgentOverlay.State.LISTENING, "Hands-free: next, previous, like, pause, back, stop", "")
+                    if (pendingConfirm == null && !takeover.isActive() && processJob?.isActive != true) {
+                        overlay.setState(AgentOverlay.State.LISTENING, "Hands-free: next, previous, like, pause, back, stop", "")
+                    }
                 }
             }
             wakeOnly -> {
@@ -3387,7 +3556,9 @@ class AgentRuntime(
                     Log.i(TAG, "Switching to wake-word-only KWS ($reason)")
                     v.abandonCommandAudioFocus()
                     v.startWakeKws()
-                    overlay.setState(AgentOverlay.State.LISTENING, "Say \"Hey Pixel\" or tap", "", clearAnswer = false)
+                    if (pendingConfirm == null && !takeover.isActive() && processJob?.isActive != true) {
+                        overlay.setState(AgentOverlay.State.LISTENING, "Say \"Hey Pixel\" or tap", "", clearAnswer = false)
+                    }
                 }
             }
             else -> {

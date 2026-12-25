@@ -468,7 +468,8 @@ class LiteRtVisionEngine(private val context: Context) : AutoCloseable {
     }
 
     fun resetConversation() {
-        synchronized(templateLock) { closeStandbyLocked() }
+        // Keep the standby vision conversation warm across visionReset() calls;
+        // it is released only in invalidateWarmTemplate() on engine release / close().
     }
 
     fun abort() {

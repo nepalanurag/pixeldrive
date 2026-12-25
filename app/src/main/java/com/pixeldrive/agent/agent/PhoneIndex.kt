@@ -419,6 +419,33 @@ class PhoneIndex(
         }
 
         /**
+         * Matches compound/navigation goals targeting a known Android Settings page or toggle
+         * (e.g. "find Display and open Dark theme") without naming another installed app.
+         */
+        fun settingsPageForGoal(goal: String, installedLabels: List<String> = emptyList()): SettingsPage? {
+            val norm = goal.lowercase().replace(Regex("[^a-z0-9]+"), " ").trim()
+            if (norm.isEmpty()) return null
+            val otherAppNamed = installedLabels.any { raw ->
+                val app = raw.lowercase().replace(Regex("[^a-z0-9]+"), " ").trim()
+                app.length >= 4 && app != "settings" && app != "display" && app != "sound" && app != "apps" &&
+                    app != "battery" && app != "location" && app != "notifications" &&
+                    Regex("""(?:^|\s)${Regex.escape(app)}(?:$|\s)""").containsMatchIn(norm)
+            }
+            if (otherAppNamed) return null
+            val ordered = defaultSettings().filter { it.page != SettingsPage.GENERAL }
+            for (dest in ordered) {
+                if (dest.aliases.any { alias ->
+                        val a = alias.lowercase().replace(Regex("[^a-z0-9]+"), " ").trim()
+                        a.length >= 3 && Regex("""(?:^|\s)${Regex.escape(a)}(?:$|\s)""").containsMatchIn(norm)
+                    }
+                ) {
+                    return dest.page
+                }
+            }
+            return null
+        }
+
+        /**
          * Builds common spoken aliases from the label and package name only.
          * The generic keyword rules map standard Android app concepts (camera,
          * clock, photos, messages, maps, camera, browser) to any matching app.
@@ -942,6 +969,11 @@ object AccessibilityLabels {
 
 /** Pure helpers for generic list navigation synonyms ("open the first one", "next"). */
 object ListNavigation {
+    fun isLauncherPackage(packageName: String?): Boolean {
+        val pkg = packageName?.lowercase(Locale.ROOT)?.trim().orEmpty()
+        if (pkg.isEmpty()) return false
+        return pkg.contains("nexuslauncher") || pkg.contains("launcher") || pkg.contains("trebuchet") || pkg.contains("lawnchair")
+    }
     private val chromeLabels = setOf(
         "back", "navigate up", "up", "close", "cancel", "clear", "clear query", "more options",
         "more", "menu", "overflow menu", "options", "search", "search settings", "profile", "account",
@@ -1098,13 +1130,26 @@ object ListNavigation {
         ).firstOrNull()
     }
 
+    private val tweetInlineChromeLabels = setOf(
+        "show original", "show translation", "translate post", "translate tweet",
+        "see translation", "show more", "show less", "ad", "promoted", "sponsored",
+    )
+
+    /** Skips inline translation/expand/ad link children inside tweet cards so opening opens the thread. */
+    fun isTweetInlineChromeLabel(label: String): Boolean {
+        val n = norm(label)
+        return n in tweetInlineChromeLabels || n.startsWith("show original") || n.startsWith("show translation") ||
+            n.startsWith("translate post") || n.startsWith("translate tweet") || n.startsWith("see translation")
+    }
+
     private fun actionVerbMatches(verb: String, node: PickNode): Boolean {
         val v = verb.lowercase()
         val n = norm(node.label)
         val base = n.split(' ').firstOrNull().orEmpty()
         return when (v) {
-            "like" -> base == "like" && node.selected != true
-            "unlike" -> base == "unlike" || (base == "like" && node.selected == true)
+            "like" -> base == "like" && node.selected != true && node.checked != true && !n.contains("liked")
+            "unlike" -> base == "unlike" || n.contains("unlike") || n.contains("liked") ||
+                ((base == "like" || n.startsWith("like ")) && (node.selected == true || node.checked == true))
             "repost", "retweet" -> base == "repost" || base == "retweet"
             "bookmark" -> base == "bookmark"
             else -> base == v
@@ -1113,18 +1158,27 @@ object ListNavigation {
 
     /**
      * Picks a feed action button (Like/Unlike/Repost/Bookmark), scoped to [author] when given
-     * and ignoring top-edge clipped headerless action bars from scrolled-off posts.
+     * (or [preferredAuthor] for unliking the most recently liked post), and ignoring top-edge
+     * clipped headerless action bars from scrolled-off posts.
      */
-    fun pickFeedAction(nodes: List<PickNode>, verb: String, author: String? = null): PickNode? {
+    fun pickFeedAction(
+        nodes: List<PickNode>,
+        verb: String,
+        author: String? = null,
+        preferredAuthor: String? = null,
+    ): PickNode? {
         val matchingVerb = nodes.filter { it.kind == "tap" && actionVerbMatches(verb, it) }
         if (matchingVerb.isEmpty()) return null
         val unclipped = matchingVerb.filterNot { it.bounds.top < 190 && it.context.isNullOrBlank() }
         val pool = if (!author.isNullOrBlank()) {
             unclipped.filter { !it.context.isNullOrBlank() && authorMatches(author, "", it.context) }
         } else {
+            val preferred = if (!preferredAuthor.isNullOrBlank() && verb.equals("unlike", ignoreCase = true)) {
+                unclipped.filter { !it.context.isNullOrBlank() && authorMatches(preferredAuthor, "", it.context) }
+            } else emptyList()
             val fullyVisible = unclipped.filter { it.bounds.top >= 190 && it.bounds.bottom <= 900 }
             val withContext = fullyVisible.filter { !it.context.isNullOrBlank() }
-            withContext.ifEmpty { fullyVisible.ifEmpty { unclipped } }
+            preferred.ifEmpty { withContext.ifEmpty { fullyVisible.ifEmpty { unclipped } } }
         }
         if (pool.isEmpty()) return null
         return if (!author.isNullOrBlank()) {

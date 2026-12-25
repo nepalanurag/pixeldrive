@@ -9,6 +9,7 @@ sealed interface AccessibilityGoal {
     data object Refresh : AccessibilityGoal
     data object ShowLastPhoto : AccessibilityGoal
     data class TypeText(val text: String) : AccessibilityGoal
+    data object ClearField : AccessibilityGoal
     data class Search(val text: String) : AccessibilityGoal
     data class Camera(val action: CameraAction) : AccessibilityGoal
     data class CameraSequence(val actions: List<CameraAction>) : AccessibilityGoal
@@ -171,6 +172,10 @@ object AccessibilityGoalParser {
         """^(?:keep\s+)?scroll(?:ing)?(?:\s+more)?$""",
         RegexOption.IGNORE_CASE,
     )
+    private val clearField = Regex(
+        """^(?:clear|erase|empty)\s+(?:the\s+|that\s+|this\s+|my\s+)?(?:text|field|text\s+box|input|message)(?:\s+box)?$""",
+        RegexOption.IGNORE_CASE,
+    )
     private val refresh = Regex(
         """^(?:(?:refresh|reload)(?:\s+(?:the\s+|this\s+|my\s+)?(?:feed|page|screen|timeline|app))?|pull\s+(?:down\s+)?to\s+refresh)$""",
         RegexOption.IGNORE_CASE,
@@ -231,6 +236,7 @@ object AccessibilityGoalParser {
         scroll.matchEntire(text)?.let { return AccessibilityGoal.Scroll(it.groupValues[1].lowercase()) }
         if (bareScroll.matches(text)) return AccessibilityGoal.Scroll("down")
         if (refresh.matches(text)) return AccessibilityGoal.Refresh
+        if (clearField.matches(text)) return AccessibilityGoal.ClearField
         if (showLastPhoto.matches(text)) return AccessibilityGoal.ShowLastPhoto
         if (nextItem.matches(text)) return AccessibilityGoal.Next
         if (prevItem.matches(text)) return AccessibilityGoal.Previous

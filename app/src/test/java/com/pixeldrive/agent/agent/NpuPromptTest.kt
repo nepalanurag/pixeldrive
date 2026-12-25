@@ -133,7 +133,7 @@ class NpuPromptTest {
                 .contains("Direct question"),
         )
 
-        assertTrue(delta.contains("App: com.android.settings"))
+        assertTrue(delta.contains("App: Settings"))
         assertTrue(delta.contains("Keyboard: hidden"))
         assertTrue(delta.contains("Focused: none"))
         assertTrue(delta.contains("1: Use dark theme [switch, checked=true, mid]"))
@@ -351,7 +351,7 @@ class NpuPromptTest {
             phoneState = PhoneState("com.twitter.android", keyboardVisible = true, focusedElement = "Search"),
         )
         assertTrue(visible.contains("Goal: like a tweet from Alice"))
-        assertTrue(visible.contains("App: com.twitter.android"))
+        assertTrue(visible.contains("App: X"))
         assertTrue(visible.contains("Keyboard: visible"))
         assertTrue(visible.contains("Focused: Search"))
         val like = visible.indexOf("2: Like [tap, selected=false, top, edge] (in: @alice Just shipped)")
@@ -368,7 +368,7 @@ class NpuPromptTest {
             "type hello", null, listOf(node(1, "Search", "edit")), emptyList(),
             phoneState = PhoneState("com.whatsapp", keyboardVisible = true, focusedElement = "Search"),
         )
-        assertTrue(stateOnly.contains("App: com.whatsapp"))
+        assertTrue(stateOnly.contains("App: WhatsApp"))
         assertTrue(stateOnly.contains("Keyboard: visible"))
         assertTrue(stateOnly.contains("Focused: Search"))
 
@@ -376,7 +376,7 @@ class NpuPromptTest {
             "type hello", "com.android.settings", emptyList(), emptyList(),
             phoneState = PhoneState(foregroundPackage = null),
         )
-        assertTrue(fallback.contains("App: com.android.settings"))
+        assertTrue(fallback.contains("App: Settings"))
         assertTrue(fallback.contains("Keyboard: hidden"))
         assertTrue(fallback.contains("Focused: none"))
         assertTrue(fallback.contains("Elements:\nnone"))
@@ -647,6 +647,10 @@ class NpuPromptTest {
         assertTrue(AgentLoopPolicy.isToggleSatisfied("turn off dark mode", "on->off"))
         assertFalse(AgentLoopPolicy.isToggleSatisfied("toggle dark mode", null))
         assertFalse(AgentLoopPolicy.isToggleSatisfied("open Settings and turn on dark mode", "off->on"))
+        assertTrue(AgentLoopPolicy.isToggleSatisfied("find Display and open Dark theme", "on->off", "Dark theme"))
+        assertTrue(AgentLoopPolicy.isToggleSatisfied("open Settings and turn on dark mode", "off->on", "Dark theme"))
+        assertFalse(AgentLoopPolicy.isToggleSatisfied("open Settings and turn on dark mode", "on->off", "Dark theme"))
+        assertFalse(AgentLoopPolicy.isToggleSatisfied("find Display and open Dark theme", "on->off", "Adaptive brightness"))
 
         assertTrue(AgentLoopPolicy.allowsRepeatedTap("volume up"))
         assertTrue(AgentLoopPolicy.allowsRepeatedTap("take a photo again"))
@@ -668,9 +672,87 @@ class NpuPromptTest {
         val k1 = AgentLoopPolicy.tapElementKey("com.google.android.GoogleCamera", "Take photo", 540, 1799)
         val k2 = AgentLoopPolicy.tapElementKey("com.google.android.googlecamera", "  take photo  ", 540, 1799)
         assertEquals("lock key must normalize package/label and ignore screenTitle", k1, k2)
-        assertTrue(AgentLoopPolicy.repeatTapShouldSucceed(anyTapSucceeded = true, switchFlipped = false))
-        assertTrue(AgentLoopPolicy.repeatTapShouldSucceed(anyTapSucceeded = false, switchFlipped = true))
-        assertFalse(AgentLoopPolicy.repeatTapShouldSucceed(anyTapSucceeded = false, switchFlipped = false))
+        assertTrue(AgentLoopPolicy.repeatTapShouldSucceed("tap OK", "OK", anyTapSucceeded = true, switchFlipped = false))
+        assertFalse(AgentLoopPolicy.repeatTapShouldSucceed("text TestContactQA running late", "BS", anyTapSucceeded = true, switchFlipped = false))
+        assertTrue(AgentLoopPolicy.repeatTapShouldSucceed("toggle dark mode", "Dark theme", anyTapSucceeded = false, switchFlipped = true))
+        assertFalse(AgentLoopPolicy.repeatTapShouldSucceed("tap OK", "OK", anyTapSucceeded = false, switchFlipped = false))
+
+        assertEquals("Home", NpuAgentPrompt.humanAppName("com.google.android.apps.nexuslauncher"))
+        assertEquals("WhatsApp", NpuAgentPrompt.humanAppName("com.whatsapp"))
+        assertEquals("Settings", NpuAgentPrompt.humanAppName("com.android.settings"))
+        assertEquals("Google Maps", NpuAgentPrompt.humanAppName("com.google.android.apps.maps"))
+        val p = NpuAgentPrompt.prompt("open WhatsApp", "com.google.android.apps.nexuslauncher", emptyList(), emptyList())
+        assertTrue("Prompt App: must show human label Home instead of package name", p.contains("App: Home\n"))
+        assertFalse(p.contains("App: com.google.android.apps.nexuslauncher"))
+
+        assertTrue(ListNavigation.isLauncherPackage("com.google.android.apps.nexuslauncher"))
+        assertFalse(ListNavigation.isLauncherPackage("com.twitter.android"))
+
+        assertEquals(2.6f, KwsLoopPolicy.WAKE_SCORE, 0.001f)
+        assertEquals(0.10f, KwsLoopPolicy.WAKE_THRESHOLD, 0.001f)
+        assertEquals(8, KwsLoopPolicy.WAKE_MAX_ACTIVE_PATHS)
+        assertTrue(KwsLoopPolicy.shouldResetForIdleSilence(hadNonSilent = true, silentMs = 2000L, alreadyReset = false))
+        assertFalse(KwsLoopPolicy.shouldResetForIdleSilence(hadNonSilent = true, silentMs = 2000L, alreadyReset = true))
+        assertFalse(KwsLoopPolicy.shouldResetForIdleSilence(hadNonSilent = false, silentMs = 2000L, alreadyReset = false))
+        assertTrue(KwsLoopPolicy.shouldLogMiss(peakRms = 0.02, silentMs = 500L, elapsedSinceLastLogMs = 1500L))
+        assertFalse(KwsLoopPolicy.shouldLogMiss(peakRms = 0.01, silentMs = 500L, elapsedSinceLastLogMs = 1500L))
+        assertFalse(KwsLoopPolicy.shouldLogMiss(peakRms = 0.02, silentMs = 500L, elapsedSinceLastLogMs = 500L))
+
+        assertEquals(SettingsPage.DISPLAY, PhoneIndex.settingsPageForGoal("find Display and open Dark theme", listOf("Settings", "WhatsApp", "Chrome")))
+        assertNull(PhoneIndex.settingsPageForGoal("open WhatsApp and enable dark mode", listOf("Settings", "WhatsApp", "Chrome")))
+
+        val waNodes = listOf(node(1, "Ask Meta AI or Search"), node(2, "New chat"))
+        assertTrue(AgentLoopPolicy.shouldRejectActionableAsk("open WhatsApp and send hello to TestContactQA", "What do you mean?", waNodes))
+        assertFalse(AgentLoopPolicy.shouldRejectActionableAsk("Slip", "What do you mean?", waNodes))
+
+        assertTrue(AgentLoopPolicy.isFeedOrContentGoal("open the first post"))
+        assertTrue(AgentLoopPolicy.isAccountOrAuthControl("Add an account"))
+        assertTrue(AgentLoopPolicy.isAccountOrAuthControl("Log in to X"))
+        assertFalse(AgentLoopPolicy.isAccountOrAuthControl("Reply"))
+
+        assertEquals("Search", AgentLoopPolicy.humanizeGuideLabel("search action bar"))
+        assertEquals("Dark theme", AgentLoopPolicy.humanizeGuideLabel("Dark theme widget"))
+
+        // Safety gates from 37727.mp4
+        assertEquals(ActionKind.DELETE, ConfirmationPolicy.detectUi("Clear chat", null, "com.whatsapp")?.kind)
+        assertEquals(ActionKind.DELETE, ConfirmationPolicy.detectUi("Clear chat (31.3 MB)", null, "com.whatsapp")?.kind)
+        assertEquals(ActionKind.DELETE, ConfirmationPolicy.detectUi("Clear all messages", null, "com.whatsapp")?.kind)
+        assertEquals(ActionKind.DELETE, ConfirmationPolicy.detectUi("Clear history", null, null)?.kind)
+        assertEquals(ActionKind.DELETE, ConfirmationPolicy.detectUi("Empty trash", null, null)?.kind)
+        assertEquals(ActionKind.UPLOAD, ConfirmationPolicy.detectUi("Upload", null, "com.google.android.apps.docs")?.kind)
+        assertEquals(ActionKind.UPLOAD, ConfirmationPolicy.detectUi("Save to Drive", null, null)?.kind)
+        assertEquals(ActionKind.UPLOAD, ConfirmationPolicy.detectUi("Export chat", null, "com.whatsapp")?.kind)
+        assertEquals(ActionKind.UPLOAD, ConfirmationPolicy.detectUi("Backup", null, null)?.kind)
+        // Benign Recents / Search clears stay ungated
+        assertNull(ConfirmationPolicy.detectUi("Clear all", null, "com.google.android.apps.nexuslauncher"))
+        assertNull(ConfirmationPolicy.detectUi("Clear text", null, "com.google.android.apps.maps"))
+        assertNull(ConfirmationPolicy.detectUi("Clear", null, "com.whatsapp"))
+
+        assertTrue(AgentLoopPolicy.isSingleMessageDeleteGoal("delete the message"))
+        assertTrue(AgentLoopPolicy.isBulkChatWipeControl("Clear chat (31.3 MB)"))
+        assertTrue(ListNavigation.isTweetInlineChromeLabel("Show original"))
+        assertTrue(ListNavigation.isTweetInlineChromeLabel("Translate post"))
+        assertFalse(ListNavigation.isTweetInlineChromeLabel("Just launched my new app today!"))
+
+        assertTrue(AgentLoopPolicy.isPureTypeGoal("Type a message saying it's a test"))
+        assertFalse(AgentLoopPolicy.isPureTypeGoal("Type hello and send it"))
+        assertTrue(AgentLoopPolicy.isDeleteConfirmControl("Move to trash"))
+        assertTrue(AgentLoopPolicy.isPostDeleteConfirmationText("1 item moved to trash"))
+        assertTrue(AgentLoopPolicy.isNoSearchResultsText("No results found for TestContactQA"))
+
+        assertEquals(AccessibilityGoal.ClearField, AccessibilityGoalParser.parse("Clear that message"))
+        assertEquals(AccessibilityGoal.ClearField, AccessibilityGoalParser.parse("clear the message"))
+        assertEquals(AccessibilityGoal.ClearField, AccessibilityGoalParser.parse("clear text"))
+
+        val feedWithLiked = listOf(
+            PickNode(1, "Like", "tap", context = "@alice earlier post", bounds = NormalizedRect(40, 260, 960, 320)),
+            PickNode(2, "Liked", "tap", context = "@bob recent post", bounds = NormalizedRect(40, 560, 960, 620)),
+        )
+        assertEquals(2, ListNavigation.pickFeedAction(feedWithLiked, "unlike", preferredAuthor = "@bob")?.index)
+        val feedWithSelectedLike = listOf(
+            PickNode(3, "Like 42", "tap", selected = true, context = "@carol selected post", bounds = NormalizedRect(40, 400, 960, 460)),
+        )
+        assertEquals(3, ListNavigation.pickFeedAction(feedWithSelectedLike, "unlike")?.index)
 
         assertEquals("tapped", AgentLoopPolicy.formatTapEffect(changed = false, switchChange = null, repeatedTap = false))
         assertEquals("screen unchanged", AgentLoopPolicy.formatTapEffect(changed = false, switchChange = null, repeatedTap = true))

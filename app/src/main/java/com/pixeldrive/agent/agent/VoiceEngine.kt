@@ -891,10 +891,10 @@ class VoiceEngine internal constructor(
             .setChannelMask(AudioFormat.CHANNEL_IN_MONO)
             .build()
         return AudioRecord.Builder()
-            // VOICE_COMMUNICATION enables platform AEC for command/blind modes; MIC avoids Spatial Audio glitch in passive wake mode.
+            // VOICE_COMMUNICATION enables platform AEC for command/blind modes; VOICE_RECOGNITION tunes far-field speech without MODE_IN_COMMUNICATION or Spatial Audio glitches.
             .setAudioSource(
                 if (useVoiceCommunication) MediaRecorder.AudioSource.VOICE_COMMUNICATION
-                else MediaRecorder.AudioSource.MIC
+                else MediaRecorder.AudioSource.VOICE_RECOGNITION
             )
             .setAudioFormat(fmt)
             .setBufferSizeInBytes(minBuf * 2)
@@ -1095,7 +1095,7 @@ class VoiceEngine internal constructor(
                 provider = "cpu",
                 debug = false,
             ),
-            maxActivePaths = 4,
+            maxActivePaths = if (wakeOnly) KwsLoopPolicy.WAKE_MAX_ACTIVE_PATHS else 4,
             keywordsFile = file,
             keywordsScore = score,
             keywordsThreshold = threshold,
@@ -1122,6 +1122,14 @@ class VoiceEngine internal constructor(
         val stream = engine.createStream()
         val chunk = ShortArray(1600)
         val samples = FloatArray(chunk.size)
+        val chunkMs = (chunk.size * 1000L) / SAMPLE_RATE
+        var hadNonSilent = false
+        var silentMs = 0L
+        var idleResetDone = false
+        var burstPeakRms = 0.0
+        var burstMissLogged = false
+        var lastMissLogMs = 0L
+        var lastTokens = emptyList<String>()
         callback.onStatus(readyStatus)
         try {
             while (mode == targetMode && currentCoroutineContextActive()) {
@@ -1133,14 +1141,57 @@ class VoiceEngine internal constructor(
                     samples[i] = v
                     energy += (v * v).toDouble()
                 }
-                if (!wakeOnly && sqrt(energy / n) > 0.02) callback.onSpeechActivity()
+                val rms = sqrt(energy / n)
+                val stepMs = if (n == chunk.size) chunkMs else (n * 1000L) / SAMPLE_RATE
+                if (!wakeOnly && rms > 0.02) callback.onSpeechActivity()
+                if (wakeOnly) {
+                    if (rms >= KwsLoopPolicy.IDLE_SILENCE_RMS) {
+                        hadNonSilent = true
+                        silentMs = 0L
+                        idleResetDone = false
+                        if (rms > burstPeakRms) {
+                            burstPeakRms = rms
+                            burstMissLogged = false
+                        }
+                    } else {
+                        silentMs += stepMs
+                        val nowMs = SystemClock.elapsedRealtime()
+                        if (!burstMissLogged && KwsLoopPolicy.shouldLogMiss(burstPeakRms, silentMs, nowMs - lastMissLogMs)) {
+                            burstMissLogged = true
+                            lastMissLogMs = nowMs
+                            val tokStr = lastTokens.takeLast(12).joinToString(" ")
+                            Log.d(
+                                "PixelDriveVoice",
+                                "WAKE_KWS miss peakRms=${String.format(java.util.Locale.ROOT, "%.4f", burstPeakRms)} tokens=[$tokStr]",
+                            )
+                            burstPeakRms = 0.0
+                            lastTokens = emptyList()
+                        }
+                        if (KwsLoopPolicy.shouldResetForIdleSilence(hadNonSilent, silentMs, idleResetDone)) {
+                            engine.reset(stream)
+                            idleResetDone = true
+                            hadNonSilent = false
+                            burstPeakRms = 0.0
+                            lastTokens = emptyList()
+                        }
+                    }
+                }
                 stream.acceptWaveform(if (n == samples.size) samples else samples.copyOf(n), SAMPLE_RATE)
                 while (engine.isReady(stream)) {
                     engine.decode(stream)
                     val result = engine.getResult(stream)
+                    if (wakeOnly && result.tokens.isNotEmpty()) {
+                        lastTokens = result.tokens.toList()
+                    }
                     // Keep transducer state intact across chunks; reset and break ONLY on a hit.
                     if (KwsLoopPolicy.shouldResetAndBreak(result.keyword)) {
                         engine.reset(stream)
+                        hadNonSilent = false
+                        silentMs = 0L
+                        idleResetDone = true
+                        burstPeakRms = 0.0
+                        burstMissLogged = false
+                        lastTokens = emptyList()
                         if (wakeOnly) {
                             val wake = BlindAppPolicy.parseWakeWord(result.keyword)
                             if (wake != null) {
@@ -1495,13 +1546,27 @@ object TranscriptReranker {
 
 /** Pure policy for sherpa-onnx KWS stream resets and passive idle stay-alive. */
 object KwsLoopPolicy {
-    const val WAKE_SCORE = 2.0f
-    const val WAKE_THRESHOLD = 0.18f
+    const val WAKE_SCORE = 2.6f
+    const val WAKE_THRESHOLD = 0.10f
+    const val WAKE_MAX_ACTIVE_PATHS = 8
     const val BLIND_SCORE = 1.5f
     const val BLIND_THRESHOLD = 0.25f
+    const val IDLE_SILENCE_RMS = 0.008
+    const val IDLE_RESET_MS = 2_000L
+    const val MISS_MIN_PEAK_RMS = 0.015
+    const val MISS_SILENCE_MS = 500L
+    const val MISS_LOG_INTERVAL_MS = 1_500L
 
     /** Only reset and break out of the transducer decode loop on an actual keyword hit. */
     fun shouldResetAndBreak(keyword: String): Boolean = keyword.isNotBlank()
+
+    /** Resets the transducer beam once when returning to idle silence after speech/noise. */
+    fun shouldResetForIdleSilence(hadNonSilent: Boolean, silentMs: Long, alreadyReset: Boolean): Boolean =
+        hadNonSilent && !alreadyReset && silentMs >= IDLE_RESET_MS
+
+    /** Rate-limited miss diagnostic after a speech burst finishes without a wake hit. */
+    fun shouldLogMiss(peakRms: Double, silentMs: Long, elapsedSinceLastLogMs: Long): Boolean =
+        peakRms >= MISS_MIN_PEAK_RMS && silentMs >= MISS_SILENCE_MS && elapsedSinceLastLogMs >= MISS_LOG_INTERVAL_MS
 
     /** Keeps passive wake-word listening alive past 12 s quiet timeout unless quick-tap auto-dismiss is set. */
     fun shouldKeepIdleWakeAlive(isWakeKws: Boolean, autoDismissOnSilence: Boolean): Boolean =

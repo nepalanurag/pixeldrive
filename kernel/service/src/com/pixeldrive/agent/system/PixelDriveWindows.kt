@@ -506,6 +506,8 @@ class PixelDriveWindows : AccessibilityService() {
         var bestNode: AccessibilityNodeInfo? = null
         var bestRect: Rect? = null
         var bestScore = Int.MIN_VALUE
+        var nearestLabelDelta: String? = null
+        var nearestLabelDist = Int.MAX_VALUE
         while (queue.isNotEmpty() && visited < 650) {
             val node = queue.removeFirst()
             visited++
@@ -513,28 +515,70 @@ class PixelDriveWindows : AccessibilityService() {
             if (node.isPassword || (node.isEditable && PixelDriveEditor.sensitive(node.inputType))) continue
             val rect = rectOf(node)
             if (rect.isEmpty) continue
-            val nr = normalizeRect(rect, geometry)
+            val isSwitch = isSwitchWidget(node)
+            val checkDesc = if (target.kind == "switch" && node.isClickable && !isSwitch) {
+                findCheckableDescendant(node, geometry)
+            } else null
+            val checkRect = checkDesc?.let { rectOf(it) }?.takeIf { !it.isEmpty }
+            val effRect = checkRect ?: rect
+            val nr = normalizeRect(effRect, geometry)
             val dx = kotlin.math.abs(nr.centerX - target.bounds.centerX)
             val dy = kotlin.math.abs(nr.centerY - target.bounds.centerY)
-            if (dx > 90 || dy > 110) continue
-            val idMatch = !target.viewId.isNullOrBlank() && node.viewIdResourceName == target.viewId
+            if (!NodeClickPolicy.withinBoundsTolerance(nr, target.bounds)) {
+                val candLabel = interactiveLabel(node)
+                if (NodeClickPolicy.labelMatches(candLabel, target.label) && dx + dy < nearestLabelDist) {
+                    nearestLabelDist = dx + dy
+                    nearestLabelDelta = "kind=${target.kind} target=(${target.bounds.centerX},${target.bounds.centerY}) live=(${nr.centerX},${nr.centerY}) dx=$dx dy=$dy label='$candLabel' switch=$isSwitch checkDesc=${checkDesc != null}"
+                }
+                continue
+            }
+            val idMatch = !target.viewId.isNullOrBlank() && (
+                node.viewIdResourceName == target.viewId ||
+                    (checkDesc != null && checkDesc.viewIdResourceName == target.viewId)
+                )
             val liveLabel = interactiveLabel(node)
-            val labelMatch = labelMatchesPrecheck(liveLabel, target.label)
+            val ancestorLabels = if (isSwitch && !NodeClickPolicy.labelMatches(liveLabel, target.label)) {
+                buildList {
+                    var ancestor = node.parent
+                    var level = 0
+                    while (ancestor != null && level < 3) {
+                        val ar = rectOf(ancestor)
+                        if (!ar.isEmpty && ar.height() <= geometry.height * 0.35) {
+                            add(interactiveLabel(ancestor))
+                        }
+                        ancestor = ancestor.parent
+                        level++
+                    }
+                }
+            } else emptyList()
+            val labelMatch = if (target.kind == "switch") {
+                NodeClickPolicy.matchesSwitchRow(target, nr, liveLabel, ancestorLabels)
+            } else {
+                labelMatchesPrecheck(liveLabel, target.label)
+            }
             if (!idMatch && !labelMatch) continue
             var score = 0
             if (idMatch) score += 100
             if (labelMatch) score += 60
-            if (node.isClickable || isSwitchWidget(node)) score += 30
-            if (node.isEnabled) score += 15
+            if (node.isClickable || isSwitch || checkDesc != null) score += 30
+            if (node.isEnabled && (checkDesc?.isEnabled != false)) score += 15
             score -= (dx + dy) / 4
             if (score > bestScore) {
                 bestScore = score
-                bestNode = node
-                bestRect = rect
+                bestNode = if (checkDesc != null) {
+                    if (checkDesc.isClickable) checkDesc else (clickableRowTarget(node, geometry) ?: node)
+                } else node
+                bestRect = effRect
             }
         }
         val matched = bestNode
-            ?: return@runCatching ClickResult(false, "none", false, null, "target disappeared or shifted")
+            ?: return@runCatching ClickResult(
+                false,
+                "none",
+                false,
+                null,
+                nearestLabelDelta?.let { "target shifted ($it)" } ?: "target disappeared or shifted",
+            )
         if (!matched.isEnabled) {
             return@runCatching ClickResult(false, "none", false, bestRect, "target disabled")
         }
@@ -604,7 +648,15 @@ class PixelDriveWindows : AccessibilityService() {
             val txt = listOfNotNull(n.text?.toString(), n.contentDescription?.toString())
                 .joinToString(" ").trim()
             if (txt.length < 3 || ListNavigation.isMediaOnlyNode(txt, n.viewIdResourceName)) continue
-            if (ListNavigation.isChromeLabel(txt)) continue
+            if (ListNavigation.isChromeLabel(txt) || ListNavigation.isTweetInlineChromeLabel(txt)) continue
+            // Skip author headers / @handles / short single-word display names in the top card band
+            // so opening a tweet opens its thread instead of the author's profile.
+            val cardHeight = (target.bounds.bottom - target.bounds.top).coerceAtLeast(1)
+            val inTopHeaderBand = (nr.top - target.bounds.top) < (cardHeight * 0.22).toInt().coerceAtMost(90)
+            val isHandleOrAuthorHeader = txt.startsWith("@") ||
+                (inTopHeaderBand && !txt.contains(' ') && !txt.any { it in ".!?,:;" } && txt.length <= 28) ||
+                (inTopHeaderBand && txt.contains(" @") && txt.length <= 42)
+            if (isHandleOrAuthorHeader) continue
             val score = txt.length.coerceAtMost(80) - nr.top / 10
             if (score > bestScore) {
                 bestScore = score
@@ -842,6 +894,17 @@ class PixelDriveWindows : AccessibilityService() {
     }
 
     fun findEditableRect(): Rect? = findEditableNode()?.let { rectOf(it).takeIf { r -> !r.isEmpty } }
+
+    /** Clears text directly on the focused/first editable field via ACTION_SET_TEXT. */
+    fun accessibilityClearText(): Boolean {
+        val node = findEditableNode() ?: return false
+        runCatching { node.performAction(AccessibilityNodeInfo.ACTION_FOCUS) }
+        return runCatching {
+            node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, "")
+            })
+        }.getOrDefault(false)
+    }
 
     /** Sets text directly on the focused/first editable field. No IME or AI needed. */
     fun accessibilityType(text: String): Boolean {

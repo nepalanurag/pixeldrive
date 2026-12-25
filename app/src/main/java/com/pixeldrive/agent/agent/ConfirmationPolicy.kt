@@ -3,7 +3,8 @@ package com.pixeldrive.agent.agent
 enum class ActionKind(val label: String) {
     POST("Post"), TWEET("Post"), SEND_MESSAGE("Send message"), WHATSAPP_SEND("WhatsApp send"),
     CALL("Call"), WHATSAPP_CALL("WhatsApp call"), PAY("Pay"), BUY("Buy"), DELETE("Delete"),
-    INSTALL("Install"), UNINSTALL("Uninstall"), TRANSFER("Transfer"), OTHER_EXTERNAL("External action")
+    UPLOAD("Upload"), INSTALL("Install"), UNINSTALL("Uninstall"), TRANSFER("Transfer"),
+    OTHER_EXTERNAL("External action")
 }
 
 data class ConfirmationRequest(
@@ -76,8 +77,27 @@ object ConfirmationPolicy {
         return ConfirmationRequest(kind, kind.label, text.trim())
     }
 
+    private val destructiveBulkUiRegex = Regex(
+        """(?i)\b(?:clear\s+chat|clear\s+all\s+messages|clear\s+history|empty\s+trash|erase\s+all|factory\s+reset|reset)\b"""
+    )
+    private val externalUploadUiRegex = Regex(
+        """(?i)\b(?:upload|save\s+to\s+drive|export\s+chat|back\s*up|backup)\b"""
+    )
+    private val benignSearchClearUiRegex = Regex(
+        """(?i)^(?:clear|clear\s+(?:text|query|search|input|all)|reset\s+filters?)$"""
+    )
+
     /** Classify a risky UI node. Used before tapping or replaying a compiled step. */
     fun detectUi(nodeText: String?, viewId: String?, packageName: String? = null): ConfirmationRequest? {
+        val rawText = nodeText?.replace(Regex("\\s+"), " ")?.trim().orEmpty()
+        if (rawText.isNotEmpty() && !benignSearchClearUiRegex.matches(rawText)) {
+            if (destructiveBulkUiRegex.containsMatchIn(rawText)) {
+                return ConfirmationRequest(ActionKind.DELETE, ActionKind.DELETE.label, nodeText ?: viewId ?: "Delete")
+            }
+            if (externalUploadUiRegex.containsMatchIn(rawText)) {
+                return ConfirmationRequest(ActionKind.UPLOAD, ActionKind.UPLOAD.label, nodeText ?: viewId ?: "Upload")
+            }
+        }
         val keyword = NonLlmUiMatcher.riskyKeyword(nodeText) ?: NonLlmUiMatcher.riskyId(viewId) ?: return null
         val kind = when (keyword) {
             "post", "tweet", "publish" -> ActionKind.POST

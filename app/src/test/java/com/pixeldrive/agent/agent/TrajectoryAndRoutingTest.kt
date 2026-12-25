@@ -443,7 +443,7 @@ class TrajectoryAndRoutingTest {
         val settingsNodes = listOf(PickNode(1, "Search Settings", "tap"), PickNode(9, "Modes", "tap"))
         val prompt = NpuAgentPrompt.prompt("open Modes", "com.android.settings", settingsNodes, emptyList())
         assertTrue(prompt.contains("Goal: open Modes"))
-        assertTrue(prompt.contains("App: com.android.settings"))
+        assertTrue(prompt.contains("App: Settings"))
         assertTrue(prompt.contains("Elements:"))
         assertTrue(prompt.contains("History:"))
         assertFalse(prompt.contains("App playbook:"))

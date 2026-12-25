@@ -14,7 +14,7 @@ sealed interface InstantCommand {
     data object TakeScreenshot : InstantCommand
     data class OpenSettings(val page: SettingsPage) : InstantCommand
     data class OpenApp(val query: String) : InstantCommand
-    data class NavigateMaps(val query: String) : InstantCommand
+    data class NavigateMaps(val query: String, val directions: Boolean = true) : InstantCommand
     data class WhatsAppChat(val contact: String) : InstantCommand
     data class WhatsAppCall(val contact: String) : InstantCommand
     data class SetTimer(val seconds: Int, val label: String) : InstantCommand

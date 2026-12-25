@@ -69,10 +69,14 @@ object FastIntentRegistry {
     private val showPhotos = Regex(
         """^(?:show|open|view|see|display)\s+(?:me\s+)?(?:the\s+|my\s+)?(?:photos?|pictures?|gallery|photo\s+gallery)$"""
     )
-    private val maps = Regex(
-        """^(?:navigate|directions|drive)\s+to\s+(?:the\s+)?(.+?)(?:\s+on\s+(?:google\s+)?maps)?$""" +
-            """|^(?:open\s+)?maps\s+(?:to|for)\s+(.+)$""" +
-            """|^open\s+(?:google\s+)?maps\s+(?:for|to)\s+(.+)$""" +
+    private val mapsDirections = Regex(
+        """^(?:(?:get|show|give(?:\s+me)?)\s+)?(?:directions|route)\s+to\s+(?:the\s+)?(.+?)(?:\s+on\s+(?:google\s+)?maps)?$""" +
+            """|^(?:navigate|drive|take\s+me)\s+to\s+(?:the\s+)?(.+?)(?:\s+on\s+(?:google\s+)?maps)?$""" +
+            """|^how\s+do\s+i\s+get\s+to\s+(?:the\s+)?(.+?)(?:\s+on\s+(?:google\s+)?maps)?$"""
+    )
+    private val mapsSearch = Regex(
+        """^(?:find|search(?:\s+for)?|look\s+up)\s+(?:the\s+)?(.+?)\s+(?:on|in)\s+(?:google\s+)?maps$""" +
+            """|^(?:open\s+)?(?:google\s+)?maps\s+(?:to|for)\s+(.+)$""" +
             """|^go\s+to\s+(?:the\s+)?(.+?)\s+on\s+(?:google\s+)?maps$"""
     )
     private val notificationPanel = Regex(
@@ -222,7 +226,7 @@ object FastIntentRegistry {
             val who = (m.groupValues[1].ifBlank { m.groupValues[2] }).trim()
             if (who.isNotBlank()) return InstantCommand.WhatsAppChat(who)
         }
-        parseSms(text, contacts)?.let { return it }
+        parseSms(text, contacts, raw)?.let { return it }
         parseEmail(text, contacts)?.let { return it }
         callContact.matchEntire(text)?.let { m ->
             val who = m.groupValues[1].trim()
@@ -237,9 +241,17 @@ object FastIntentRegistry {
         if (selfieCamera.matches(text)) return InstantCommand.SelfieCamera
 
         if (showPhotos.matches(text)) return InstantCommand.OpenApp("photos")
-        maps.matchEntire(text)?.let { m ->
-            val place = (1..4).map { m.groupValues[it] }.firstOrNull { it.isNotBlank() }?.trim().orEmpty()
-            if (place.isNotBlank() && !containsMultiStepConnector(place)) return InstantCommand.NavigateMaps(place)
+        mapsDirections.matchEntire(text)?.let { m ->
+            val place = (1..3).map { m.groupValues[it] }.firstOrNull { it.isNotBlank() }?.trim().orEmpty()
+            if (place.isNotBlank() && !containsMultiStepConnector(place)) {
+                return InstantCommand.NavigateMaps(place, directions = true)
+            }
+        }
+        mapsSearch.matchEntire(text)?.let { m ->
+            val place = (1..3).map { m.groupValues[it] }.firstOrNull { it.isNotBlank() }?.trim().orEmpty()
+            if (place.isNotBlank() && !containsMultiStepConnector(place)) {
+                return InstantCommand.NavigateMaps(place, directions = false)
+            }
         }
         open.matchEntire(text)?.let { m ->
             val target = m.groupValues[1].trim()
@@ -326,7 +338,7 @@ object FastIntentRegistry {
                 "android.intent.extra.USE_FRONT_CAMERA" to true,
             ),
         )
-        is InstantCommand.NavigateMaps -> mapsSpec(command.query)
+        is InstantCommand.NavigateMaps -> mapsSpec(command.query, command.directions)
         InstantCommand.InternetPanel -> FastIntentSpec(Settings.Panel.ACTION_INTERNET_CONNECTIVITY)
         is InstantCommand.OpenSettings -> if (command.page == SettingsPage.BLUETOOTH) {
             FastIntentSpec(Settings.ACTION_BLUETOOTH_SETTINGS)
@@ -368,8 +380,15 @@ object FastIntentRegistry {
         )
     }
 
-    fun mapsSpec(query: String): FastIntentSpec =
-        FastIntentSpec(action = Intent.ACTION_VIEW, dataUri = "geo:0,0?q=${encodeUriPart(query)}")
+    fun mapsSpec(query: String, directions: Boolean = true): FastIntentSpec =
+        if (directions) {
+            FastIntentSpec(
+                action = Intent.ACTION_VIEW,
+                dataUri = "https://www.google.com/maps/dir/?api=1&destination=${encodeUriPart(query)}",
+            )
+        } else {
+            FastIntentSpec(action = Intent.ACTION_VIEW, dataUri = "geo:0,0?q=${encodeUriPart(query)}")
+        }
 
     internal fun encodeUriPart(raw: String): String {
         val out = StringBuilder()
@@ -421,11 +440,12 @@ object FastIntentRegistry {
         return InstantCommand.SetTimer(seconds, "Timer")
     }
 
-    private fun parseSms(text: String, contacts: ContactIndex): InstantCommand.SmsDraft? {
+    private fun parseSms(text: String, contacts: ContactIndex, raw: String = text): InstantCommand.SmsDraft? {
         val m = smsDraft.matchEntire(text) ?: return null
         val rest = m.groupValues[1].trim()
-        if (rest.isEmpty()) return null
-        val (recipient, message) = splitRecipient(rest, contacts)
+        if (rest.isEmpty() || containsAppSpecifier(rest)) return null
+        val rawRest = smsDraft.matchEntire(raw.trim())?.groupValues?.get(1)?.trim() ?: rest
+        val (recipient, message) = splitRecipient(rest, contacts, rawRest)
         if (recipient.isBlank() || message.isBlank()) return null
         if (message.length > 500) return null
         return InstantCommand.SmsDraft(recipient, message)
@@ -434,12 +454,13 @@ object FastIntentRegistry {
     private fun parseEmail(text: String, contacts: ContactIndex): InstantCommand.EmailDraft? {
         val m = emailDraft.matchEntire(text) ?: return null
         val rest = m.groupValues[1].trim()
-        if (rest.isEmpty()) return null
+        if (rest.isEmpty() || containsAppSpecifier(rest)) return null
         val (recipient, remainder) = splitRecipientAllowEmpty(rest, contacts)
         if (recipient.isBlank()) return null
         val hasAddress = recipient.contains("@")
         val knownContact = contacts.resolveUnique(recipient) != null
-        if (!hasAddress && !knownContact) return null
+        val explicitAbout = remainder.trim().startsWith("about ")
+        if (!hasAddress && !knownContact && !explicitAbout) return null
         var subject: String? = null
         var body = remainder.trim()
         val subjectMatch = Regex("""^subject\s+(.+?)(?:\s+body\s+(.+))?$""").matchEntire(body)
@@ -454,12 +475,16 @@ object FastIntentRegistry {
         return InstantCommand.EmailDraft(recipient, subject, body)
     }
 
-    private fun splitRecipient(rest: String, contacts: ContactIndex): Pair<String, String> {
-        val (recipient, remainder) = splitRecipientAllowEmpty(rest, contacts)
+    private fun containsAppSpecifier(rest: String): Boolean =
+        Regex("""\b(?:on|via|through)\s+(?:whatsapp|telegram|signal|messenger|slack|gmail|outlook)\b""", RegexOption.IGNORE_CASE)
+            .containsMatchIn(rest)
+
+    private fun splitRecipient(rest: String, contacts: ContactIndex, rawRest: String = rest): Pair<String, String> {
+        val (recipient, remainder) = splitRecipientAllowEmpty(rest, contacts, rawRest)
         return recipient to remainder.trim()
     }
 
-    private fun splitRecipientAllowEmpty(rest: String, contacts: ContactIndex): Pair<String, String> {
+    private fun splitRecipientAllowEmpty(rest: String, contacts: ContactIndex, rawRest: String = rest): Pair<String, String> {
         contacts.longestPrefixMatch(rest)?.let { (_, remainder) ->
             val matched = rest.substring(0, rest.length - remainder.length).trim()
             if (matched.isNotEmpty()) return matched to stripLeadIn(remainder.trim())
@@ -483,8 +508,19 @@ object FastIntentRegistry {
                 return "" to ""
             }
         }
-        // With a populated contact index, never guess by splitting the first word.
-        // The NPU can handle unresolved multi-word recipient phrases instead.
+        // Even with a populated contact index, keep clear single-word "text <Name> <msg>"
+        // (when the second word is lowercase, avoiding splitting multi-word names like "Unknown Person")
+        // and "email <Name> about <subject>" patterns so Tier 1A fails fast instead of hitting NPU.
+        val firstWord = words.first()
+        val rawWords = rawRest.split(Regex("\\s+")).filter { it.isNotEmpty() }
+        val secondWordIsCapitalized = rawWords.size >= 2 && rawWords[1].firstOrNull()?.isUpperCase() == true
+        val clearAbout = words.size >= 3 && words[1].equals("about", ignoreCase = true)
+        val clearSingleWordSms = contacts.contacts.isNotEmpty() && words.size >= 2 && !secondWordIsCapitalized &&
+            firstWord.matches(Regex("""^[a-z][a-z0-9._-]{1,28}$""", RegexOption.IGNORE_CASE)) &&
+            firstWord.lowercase(Locale.ROOT) !in setOf("me", "my", "the", "a", "an", "that", "this", "it", "him", "her", "them", "someone")
+        if (clearAbout || clearSingleWordSms) {
+            return firstWord to stripLeadIn(words.drop(1).joinToString(" "))
+        }
         if (contacts.contacts.isNotEmpty()) return "" to ""
         if (words.size == 1) return words.first() to ""
         return words.first() to words.drop(1).joinToString(" ")
