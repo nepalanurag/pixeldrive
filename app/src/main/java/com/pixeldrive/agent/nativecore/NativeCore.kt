@@ -105,6 +105,27 @@ object NativeCore {
 
     @JvmStatic private external fun nativeBoundedLevenshtein(a: String, b: String, maxDist: Int): Int
 
+    @JvmStatic private external fun nativeLoadLayaTokenizer(path: String): Long
+
+    @JvmStatic private external fun nativeEncodeLaya(handle: Long, text: String): IntArray
+
+    @JvmStatic private external fun nativeDestroyLayaTokenizer(handle: Long)
+
+    fun loadLayaTokenizer(path: String): Long {
+        if (!isLoaded || path.isBlank()) return 0L
+        return runCatching { nativeLoadLayaTokenizer(path) }.getOrDefault(0L)
+    }
+
+    fun encodeLaya(handle: Long, text: String): IntArray {
+        if (!isLoaded || handle == 0L || text.isEmpty()) return IntArray(0)
+        return runCatching { nativeEncodeLaya(handle, text) }.getOrDefault(IntArray(0))
+    }
+
+    fun destroyLayaTokenizer(handle: Long) {
+        if (!isLoaded || handle == 0L) return
+        runCatching { nativeDestroyLayaTokenizer(handle) }
+    }
+
     /**
      * Single-pass bilinear resize into [dstScaled] plus 36x64 grayscale luma extraction
      * into [outGray36x64] with zero intermediate Bitmap or IntArray allocations.

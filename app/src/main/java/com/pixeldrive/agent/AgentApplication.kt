@@ -100,6 +100,10 @@ object AgentModels {
                 idleUnloadMs = 180_000L,
             ),
             com.pixeldrive.agent.agent.ModelSpec(
+                com.pixeldrive.agent.agent.ModelSlot.UI_POLICY, ModelPaths.UI_POLICY, 340L * 1024 * 1024,
+                idleUnloadMs = 180_000L,
+            ),
+            com.pixeldrive.agent.agent.ModelSpec(
                 com.pixeldrive.agent.agent.ModelSlot.NPU_AGENT, ModelPaths.ROUTER, 3_600L * 1024 * 1024,
                 idleUnloadMs = 180_000L,
             ),
@@ -125,6 +129,8 @@ object ModelPaths {
     const val ROUTER = "models/gemma-4-E2B-it_Google_Tensor_G6.litertlm"
     /** Optional Laya-Android 322M accessibility-tree typed-decision policy. */
     const val UI_POLICY = "models/laya_android.tflite"
+    /** Compact LTOK v1 Metaspace+BPE tokenizer matching ByunByun/laya-android. */
+    const val UI_POLICY_TOKENIZER = "models/laya_tokenizer.bin"
     /** Compatibility alias: vision reuses the same resident Gemma 4 E2B engine. */
     const val NPU_VISION = ROUTER
 }

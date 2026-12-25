@@ -17,12 +17,23 @@ run_adb() {
 }
 [ -d "$MODELS_DIR" ] || { echo "Missing $MODELS_DIR; run scripts/download_models.sh" >&2; exit 1; }
 FILES="gemma-4-E2B-it_Google_Tensor_G6.litertlm embeddinggemma-300m.litertlm"
+LAYA_DIR=${LAYA_DIR:-/tmp/laya-convert}
+OPTIONAL_FILES="laya_android.tflite laya_tokenizer.bin"
 for f in $FILES; do
     [ -s "$MODELS_DIR/$f" ] || { echo "Missing active model: $MODELS_DIR/$f (run scripts/download_models.sh)" >&2; exit 1; }
 done
 run_adb shell mkdir -p "/sdcard/Android/data/$APP_ID/files/models"
 for f in $FILES; do
     run_adb push "$MODELS_DIR/$f" "/sdcard/Android/data/$APP_ID/files/models/$f"
+done
+for f in $OPTIONAL_FILES; do
+    if [ -s "$MODELS_DIR/$f" ]; then
+        run_adb push "$MODELS_DIR/$f" "/sdcard/Android/data/$APP_ID/files/models/$f"
+    elif [ -s "$LAYA_DIR/$f" ]; then
+        run_adb push "$LAYA_DIR/$f" "/sdcard/Android/data/$APP_ID/files/models/$f"
+    else
+        echo "skip (optional, absent): $f"
+    fi
 done
 # Directories created by the shell user are not traversable by the app's uid on
 # Android 17 FUSE; make the pushed tree readable/writable for the app.

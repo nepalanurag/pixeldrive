@@ -1282,7 +1282,8 @@ class AgentRuntime(
                 NpuAgentPrompt.isUnclearSingleWord(text, nodes, installed)
             val canLookNow = visionAvailable() && AgentLoopPolicy.canLook(lookCount)
             val policyDecision = if (!informational && !unclearSingleWord && policyEngine.isAvailable && nodes.isNotEmpty()) {
-                policyEngine.decide(text, lastForeground, nodes, history)
+                val shortlisted = router.shortlist(text, nodes)
+                policyEngine.decide(text, lastForeground, shortlisted, history)
             } else null
             val pick = when {
                 unclearSingleWord -> RouterPick.Ask("What do you mean?")

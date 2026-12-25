@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace pixeldrive {
@@ -99,5 +100,55 @@ int text_match_score(std::string_view label, std::string_view query);
 
 /** Sanitize single-line output strings (removes tabs/newlines/control chars). */
 std::string sanitize_inline(std::string_view raw, size_t max_chars);
+
+/**
+ * Compact LTOK v1 Metaspace + BPE + byte-fallback tokenizer matching ByunByun/laya-android
+ * (Gemma-style 256k vocab, 580,604 merges). Immutable and thread-safe after load().
+ */
+class BpeTokenizer {
+public:
+    struct SpecialIds {
+        int32_t pad_id = 0;
+        int32_t eos_id = 1;
+        int32_t bos_id = 2;
+        int32_t mask_id = 4;
+    };
+
+    bool load(const std::string& path);
+    bool load_from_bytes(const uint8_t* data, size_t size);
+
+    bool is_loaded() const { return loaded_; }
+    uint32_t vocab_size() const { return vocab_size_; }
+    uint32_t num_merges() const { return num_merges_; }
+    const SpecialIds& specials() const { return specials_; }
+
+    /** Encodes UTF-8 text without adding BOS/EOS tokens. */
+    std::vector<int32_t> encode(std::string_view text) const;
+
+private:
+    struct MergeRule {
+        uint32_t rank;
+        uint32_t merged_id;
+    };
+    struct AddedToken {
+        std::string text;
+        int32_t id;
+        bool lstrip;
+    };
+
+    void encode_plain_segment(std::string_view seg, std::vector<int32_t>& out) const;
+    void encode_piece(std::string_view piece, std::vector<int32_t>& out) const;
+
+    bool loaded_ = false;
+    uint32_t vocab_size_ = 0;
+    uint32_t num_merges_ = 0;
+    SpecialIds specials_;
+    std::vector<std::string> id_to_tok_;
+    std::unordered_map<std::string, int32_t> tok_to_id_;
+    std::unordered_map<uint64_t, MergeRule> merges_;
+    std::vector<AddedToken> added_tokens_;
+    std::unordered_map<uint8_t, std::vector<size_t>> added_by_first_;
+    int32_t byte_token_ids_[256];
+};
 
 } // namespace pixeldrive

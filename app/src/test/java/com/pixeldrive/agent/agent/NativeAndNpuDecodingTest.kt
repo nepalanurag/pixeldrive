@@ -215,11 +215,69 @@ class NativeAndNpuDecodingTest {
         val nodes = listOf(
             node(1, "Use dark theme", kind = "switch", context = "Dark theme", checked = false, top = 300, bottom = 380),
             node(2, "OK", kind = "tap", context = "Legal Disclaimer", top = 500, bottom = 580),
+            node(3, "Search messages", kind = "edit", checked = true, top = 120, bottom = 180)
+                .copy(selected = true),
+            node(4, "", kind = "tap", top = 600, bottom = 680),
         )
         val formatted = LayaCandidateFormatter.format(nodes)
-        assertEquals(2, formatted.size)
-        assertEquals("switch | Use dark theme | Dark theme | checked=false | 40,300,960,380", formatted[0])
-        assertEquals("tap | OK | Legal Disclaimer |  | 40,500,960,580", formatted[1])
+        assertEquals(4, formatted.size)
+        assertEquals("Use dark theme (Switch)", formatted[0])
+        assertEquals("OK (Button)", formatted[1])
+        assertEquals("Search messages (EditText) edit on selected", formatted[2])
+        assertEquals("- (Button)", formatted[3])
+
+        // Verify OP_DESC exact 12-item order and state JSON format.
+        assertEquals(12, LayaCandidateFormatter.OP_DESC.size)
+        assertEquals("tap a UI element", LayaCandidateFormatter.OP_DESC[0])
+        assertEquals("the goal is complete; stop", LayaCandidateFormatter.OP_DESC[11])
+        val stateJson = JSONObject(LayaCandidateFormatter.serializeState("tap ok", listOf("OPEN_APP App"), formatted))
+        assertEquals("tap ok", stateJson.getString("goal"))
+        assertEquals("[1] OK (Button)", stateJson.getJSONArray("ui").getString(1))
+
+        // Verify calibratedSoftmax sums to 1.0 and temperature scales probabilities.
+        val logits = floatArrayOf(2.0f, 1.0f, 0.0f, -999f)
+        val probs = LayaCandidateFormatter.calibratedSoftmax(logits, count = 3, temperature = 1.1609286f)
+        assertEquals(3, probs.size)
+        assertEquals(1.0f, probs.sum(), 1e-4f)
+        assertTrue(probs[0] > probs[1] && probs[1] > probs[2])
+
+        // Verify packLayaSequence layout, markers, padding, and state-only truncation.
+        val stubEncode: (String) -> IntArray = { s -> IntArray(s.length.coerceAtLeast(1)) { 100 + it } }
+        val packed = LayaCandidateFormatter.packLayaSequence(
+            encode = stubEncode,
+            instruction = "Which?",
+            options = listOf("a", "bc"),
+            stateJson = "{\"goal\":\"ok\"}",
+            maxSeqLen = 768,
+            maxCandidates = 24,
+        )
+        assertEquals(768, packed.inputIds.size)
+        assertEquals(768, packed.attentionMask.size)
+        assertEquals(24, packed.markerPos.size)
+        assertEquals(24, packed.markerMask.size)
+        assertEquals(0, packed.qtype[0])
+        assertEquals(1, packed.inputIds[0]) // [EOS/CLS]
+        assertEquals(2, packed.candidateCount)
+        assertEquals(4, packed.inputIds[packed.markerPos[0]])
+        assertEquals(4, packed.inputIds[packed.markerPos[1]])
+        assertEquals(1, packed.markerMask[0])
+        assertEquals(1, packed.markerMask[1])
+        assertEquals(0, packed.markerMask[2])
+        assertEquals(1, packed.inputIds[packed.seqLength - 1])
+        assertEquals(0, packed.inputIds[packed.seqLength])
+        assertFalse(packed.truncated)
+
+        val truncatedPacked = LayaCandidateFormatter.packLayaSequence(
+            encode = stubEncode,
+            instruction = "Q",
+            options = listOf("opt0"),
+            stateJson = "x".repeat(900),
+            maxSeqLen = 768,
+            maxCandidates = 24,
+        )
+        assertTrue(truncatedPacked.truncated)
+        assertEquals(768, truncatedPacked.seqLength)
+        assertEquals(1, truncatedPacked.inputIds[767])
 
         // High-confidence non-generative actions accepted
         assertTrue(PolicyConfidenceGate.shouldAccept(RouterPick.Tap(2, "OK"), 0.90f, 0.85f))

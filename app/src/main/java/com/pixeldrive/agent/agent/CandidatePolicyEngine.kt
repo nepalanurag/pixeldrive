@@ -3,32 +3,199 @@ package com.pixeldrive.agent.agent
 import android.content.Context
 import android.os.SystemClock
 import com.pixeldrive.agent.ModelPaths
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
+import kotlin.math.exp
+
+/** Fixed-shape packed tensor inputs for Laya-Android (`batch=1`, `seq=768`, `cands=24`). */
+class PackedLayaInput(
+    val inputIds: IntArray,
+    val attentionMask: IntArray,
+    val markerPos: IntArray,
+    val markerMask: IntArray,
+    val qtype: IntArray,
+    val seqLength: Int,
+    val candidateCount: Int,
+    val truncated: Boolean,
+)
 
 /**
- * Pure candidate descriptor formatter matching the Byun11/laya-android
- * accessibility-tree schema: `role | label | context | state | bounds`.
+ * Pure formatting, serialization, calibration, and fixed-shape sequence packing
+ * matching `Byun11/laya-android` (`src/candidates.py` + `src/serialization.py`).
  */
 object LayaCandidateFormatter {
+    const val MAX_SEQ_LEN = 768
+    const val MAX_CANDIDATES = 24
+    const val CALIBRATED_TEMPERATURE_CHOICE = 1.1609286f
+    const val PAD_ID = 0
+    const val EOS_ID = 1
+    const val MASK_ID = 4
+
+    const val Q_OP = "Which operation should be performed next?"
+    const val Q_TARGET = "Which UI element should be targeted?"
+
+    /** Exact 12-item operation enum order (indices 0..11) from `src/serialization.py` `OP_DESC`. */
+    val OP_DESC: List<String> = listOf(
+        "tap a UI element",               // 0: CLICK
+        "long-press a UI element",        // 1: LONG_PRESS
+        "scroll up",                      // 2: SCROLL_UP
+        "scroll down",                    // 3: SCROLL_DOWN
+        "scroll left",                    // 4: SCROLL_LEFT
+        "scroll right",                   // 5: SCROLL_RIGHT
+        "launch an app by name",          // 6: OPEN_APP
+        "type text into the focused field", // 7: INPUT_TEXT
+        "press the system back button",   // 8: BACK
+        "go to the home screen",          // 9: HOME
+        "wait for the screen to update",  // 10: WAIT
+        "the goal is complete; stop",     // 11: DONE
+    )
+
     private val whitespace = Regex("\\s+")
 
     private fun clean(raw: String?, maxChars: Int): String =
         raw?.replace(whitespace, " ")?.trim()?.take(maxChars).orEmpty()
 
+    private fun classNameFor(kind: String): String = when (kind.trim().lowercase()) {
+        "edit" -> "EditText"
+        "switch" -> "Switch"
+        "tap" -> "Button"
+        else -> "TextView"
+    }
+
+    /** Formats one node as `"<label[:40] or '-'> (<class>) <flags>"`. */
     fun formatNode(node: PickNode): String {
-        val role = clean(node.kind.ifBlank { "tap" }, 16)
-        val label = clean(node.label, 64)
-        val context = clean(node.context, 64)
-        val state = buildList {
-            if (node.checked != null) add("checked=${node.checked}")
-            if (node.selected != null) add("selected=${node.selected}")
-        }.joinToString(",")
-        val b = node.bounds
-        val bounds = "${b.left},${b.top},${b.right},${b.bottom}"
-        return "$role | $label | $context | $state | $bounds"
+        val label = clean(node.label, 40).ifEmpty { "-" }
+        val cls = classNameFor(node.kind)
+        val flags = buildList {
+            if (node.kind.equals("edit", ignoreCase = true)) add("edit")
+            if (node.checked == true) add("on")
+            if (node.selected == true) add("selected")
+        }
+        return if (flags.isEmpty()) "$label ($cls)" else "$label ($cls) ${flags.joinToString(" ")}"
     }
 
     fun format(nodes: List<PickNode>): List<String> = nodes.map { formatNode(it) }
+
+    /** Serializes screen state matching `src/serialization.py`: `{"goal": ..., "history": [...], "ui": ["[0] ...", ...]}`. */
+    fun serializeState(goal: String, history: List<String>, formattedNodes: List<String>): String {
+        val root = JSONObject()
+        root.put("goal", goal)
+        val histArr = JSONArray()
+        for (h in history) histArr.put(h)
+        root.put("history", histArr)
+        val uiArr = JSONArray()
+        formattedNodes.forEachIndexed { i, label -> uiArr.put("[$i] $label") }
+        root.put("ui", uiArr)
+        return root.toString()
+    }
+
+    /** Temperature-scaled softmax over `logits[0 until count]`. */
+    fun calibratedSoftmax(
+        logits: FloatArray,
+        count: Int,
+        temperature: Float = CALIBRATED_TEMPERATURE_CHOICE,
+    ): FloatArray {
+        val n = count.coerceIn(0, logits.size)
+        if (n == 0) return FloatArray(0)
+        val invT = if (temperature.isFinite() && temperature > 0f) 1.0 / temperature else 1.0
+        var maxScaled = Double.NEGATIVE_INFINITY
+        for (i in 0 until n) {
+            val v = logits[i].toDouble() * invT
+            if (v > maxScaled) maxScaled = v
+        }
+        val out = FloatArray(n)
+        var sum = 0.0
+        for (i in 0 until n) {
+            val e = exp((logits[i].toDouble() * invT) - maxScaled)
+            out[i] = e.toFloat()
+            sum += e
+        }
+        if (sum > 0.0 && sum.isFinite()) {
+            val invSum = 1.0 / sum
+            for (i in 0 until n) {
+                out[i] = (out[i].toDouble() * invSum).toFloat()
+            }
+        }
+        return out
+    }
+
+    /**
+     * Packs `[1] + encode("choice question: " + instruction) + [1] + ([4] + encode(" " + opt))* + [1] + encode(stateJson) + [1]`.
+     * Records each `[4]` marker position in `markerPos` and truncates only `stateJson` tokens before final `[1]` if total > [maxSeqLen].
+     */
+    fun packLayaSequence(
+        encode: (String) -> IntArray,
+        instruction: String,
+        options: List<String>,
+        stateJson: String,
+        maxSeqLen: Int = MAX_SEQ_LEN,
+        maxCandidates: Int = MAX_CANDIDATES,
+    ): PackedLayaInput {
+        val inputIds = IntArray(maxSeqLen) // PAD_ID = 0
+        val attentionMask = IntArray(maxSeqLen)
+        val markerPos = IntArray(maxCandidates)
+        val markerMask = IntArray(maxCandidates)
+
+        val headTokens = ArrayList<Int>(256)
+        headTokens.add(EOS_ID)
+        val insIds = encode("choice question: $instruction")
+        for (id in insIds) headTokens.add(id)
+        headTokens.add(EOS_ID)
+
+        val limitOpts = minOf(options.size, maxCandidates)
+        var recordedCandidates = 0
+        for (i in 0 until limitOpts) {
+            if (headTokens.size >= maxSeqLen - 1) break
+            val mPos = headTokens.size
+            headTokens.add(MASK_ID)
+            markerPos[i] = mPos
+            markerMask[i] = 1
+            recordedCandidates++
+            val optIds = encode(" ${options[i]}")
+            val room = (maxSeqLen - 1) - headTokens.size
+            val copyLen = minOf(optIds.size, room)
+            for (j in 0 until copyLen) headTokens.add(optIds[j])
+        }
+        if (headTokens.size < maxSeqLen) {
+            headTokens.add(EOS_ID)
+        }
+
+        val stateIds = encode(stateJson)
+        val stateRoom = (maxSeqLen - 1 - headTokens.size).coerceAtLeast(0)
+        val usedState = minOf(stateIds.size, stateRoom)
+        val truncated = usedState < stateIds.size
+
+        var cursor = 0
+        for (id in headTokens) {
+            if (cursor >= maxSeqLen) break
+            inputIds[cursor] = id
+            attentionMask[cursor] = 1
+            cursor++
+        }
+        for (i in 0 until usedState) {
+            if (cursor >= maxSeqLen - 1) break
+            inputIds[cursor] = stateIds[i]
+            attentionMask[cursor] = 1
+            cursor++
+        }
+        if (cursor < maxSeqLen) {
+            inputIds[cursor] = EOS_ID
+            attentionMask[cursor] = 1
+            cursor++
+        }
+
+        return PackedLayaInput(
+            inputIds = inputIds,
+            attentionMask = attentionMask,
+            markerPos = markerPos,
+            markerMask = markerMask,
+            qtype = intArrayOf(0),
+            seqLength = cursor,
+            candidateCount = recordedCandidates,
+            truncated = truncated,
+        )
+    }
 }
 
 /** Single forward-pass typed decision from an optional Laya-Android policy model. */
@@ -79,8 +246,8 @@ interface CandidatePolicyBackend : AutoCloseable {
 }
 
 /**
- * Zero-overhead pluggable hook for optional `models/laya_android.tflite`.
- * When the model file is absent, [isAvailable] is false and [decide] returns null
+ * Zero-overhead pluggable hook for optional `models/laya_android.tflite` + `models/laya_tokenizer.bin`.
+ * When either file is absent, [isAvailable] is false and [decide] returns null
  * in <0.1 ms with zero allocations so Gemma 4 E2B handles every step directly.
  */
 class CandidatePolicyEngine internal constructor(
@@ -89,14 +256,24 @@ class CandidatePolicyEngine internal constructor(
 ) : AutoCloseable {
     constructor(context: Context) : this(
         modelFileProvider = {
-            val rel = ModelPaths.UI_POLICY
-            listOfNotNull(
-                File(context.filesDir, rel),
-                context.getExternalFilesDir(null)?.let { File(it, rel) },
-            ).firstOrNull { it.isFile && it.length() > 0L }
+            resolveCompanionFile(context, ModelPaths.UI_POLICY)?.takeIf {
+                resolveCompanionFile(context, ModelPaths.UI_POLICY_TOKENIZER) != null
+            }
         },
-        backendFactory = { null },
+        backendFactory = { modelFile ->
+            resolveCompanionFile(context, ModelPaths.UI_POLICY_TOKENIZER)?.let { tokFile ->
+                LiteRtCandidatePolicyBackend.create(context, modelFile, tokFile)
+            }
+        },
     )
+
+    companion object {
+        fun resolveCompanionFile(context: Context, relativePath: String): File? =
+            listOfNotNull(
+                File(context.filesDir, relativePath),
+                context.getExternalFilesDir(null)?.let { File(it, relativePath) },
+            ).firstOrNull { it.isFile && it.length() > 0L }
+    }
 
     @Volatile private var closed = false
     @Volatile private var backend: CandidatePolicyBackend? = null
@@ -122,9 +299,12 @@ class CandidatePolicyEngine internal constructor(
         } ?: return null
 
         val started = SystemClock.elapsedRealtime()
-        val candidates = LayaCandidateFormatter.format(nodes)
+        val cappedNodes = if (nodes.size > LayaCandidateFormatter.MAX_CANDIDATES) {
+            nodes.take(LayaCandidateFormatter.MAX_CANDIDATES)
+        } else nodes
+        val candidates = LayaCandidateFormatter.format(cappedNodes)
         val raw = runCatching {
-            activeBackend.predict(goal, foregroundPackage, candidates, nodes, history)
+            activeBackend.predict(goal, foregroundPackage, candidates, cappedNodes, history)
         }.getOrNull() ?: return null
         if (!PolicyConfidenceGate.shouldAccept(raw.pick, raw.operationConfidence, raw.targetConfidence)) {
             return null

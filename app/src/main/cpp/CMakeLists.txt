@@ -10,6 +10,7 @@ add_library(pixeldrive_core SHARED
     ui_ranker.cpp
     screen_diff.cpp
     text_matcher.cpp
+    bpe_tokenizer.cpp
 )
 
 target_compile_options(pixeldrive_core PRIVATE

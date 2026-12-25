@@ -171,11 +171,110 @@ static void test_text_matcher() {
     std::cout << "[PASS] text_matcher & bounded Levenshtein\n";
 }
 
+static void push_u16_le(std::vector<uint8_t>& buf, uint16_t v) {
+    buf.push_back(static_cast<uint8_t>(v & 0xFFu));
+    buf.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+}
+
+static void push_u32_le(std::vector<uint8_t>& buf, uint32_t v) {
+    buf.push_back(static_cast<uint8_t>(v & 0xFFu));
+    buf.push_back(static_cast<uint8_t>((v >> 8) & 0xFFu));
+    buf.push_back(static_cast<uint8_t>((v >> 16) & 0xFFu));
+    buf.push_back(static_cast<uint8_t>((v >> 24) & 0xFFu));
+}
+
+static void push_i32_le(std::vector<uint8_t>& buf, int32_t v) {
+    push_u32_le(buf, static_cast<uint32_t>(v));
+}
+
+static void test_bpe_tokenizer() {
+    // 1. Synthetic mini LTOK v1 buffer (tests header parsing, Metaspace, non-doubling, merges, and '\n').
+    const std::vector<std::string> mini_vocab = {
+        "<pad>", "<eos>", "<bos>", "<unk>", "<mask>",
+        "\xE2\x96\x81", // 5: "▁"
+        "a",            // 6
+        "b",            // 7
+        "\xE2\x96\x81" "a",  // 8: "▁a"
+        "\xE2\x96\x81" "ab", // 9: "▁ab"
+        "\n",           // 10
+        "<0x41>",       // 11 (synthetic byte fallback for 'A')
+    };
+    std::vector<uint8_t> blob;
+    blob.insert(blob.end(), {'L', 'T', 'O', 'K'});
+    push_u32_le(blob, 1u);
+    push_u32_le(blob, static_cast<uint32_t>(mini_vocab.size()));
+    push_u32_le(blob, 2u); // 2 merges: ("▁", "a") -> "▁a", ("▁a", "b") -> "▁ab"
+    push_i32_le(blob, 0);  // pad_id
+    push_i32_le(blob, 1);  // eos_id
+    push_i32_le(blob, 2);  // bos_id
+    push_i32_le(blob, 4);  // mask_id
+    for (const auto& tok : mini_vocab) {
+        push_u16_le(blob, static_cast<uint16_t>(tok.size()));
+        blob.insert(blob.end(), tok.begin(), tok.end());
+    }
+    push_u32_le(blob, 5u); push_u32_le(blob, 6u); push_u32_le(blob, 8u);
+    push_u32_le(blob, 8u); push_u32_le(blob, 7u); push_u32_le(blob, 9u);
+
+    BpeTokenizer mini;
+    assert(mini.load_from_bytes(blob.data(), blob.size()));
+    assert(mini.vocab_size() == mini_vocab.size());
+    assert(mini.num_merges() == 2u);
+    assert((mini.encode("ab") == std::vector<int32_t>{9}));
+    assert((mini.encode(" ab") == std::vector<int32_t>{9})); // leading space must NOT double "▁"
+    assert((mini.encode("ab\nab") == std::vector<int32_t>{9, 10, 9}));
+    assert((mini.encode("A") == std::vector<int32_t>{5, 11})); // byte fallback
+
+    // Invalid magic rejected cleanly.
+    blob[0] = 'X';
+    BpeTokenizer bad;
+    assert(!bad.load_from_bytes(blob.data(), blob.size()));
+
+    // 2. Full Laya-Android tokenizer exact HF AutoTokenizer parity (if artifact exists on disk).
+    const std::string full_path = "/tmp/laya-convert/laya_tokenizer.bin";
+    BpeTokenizer full;
+    if (full.load(full_path)) {
+        assert(full.vocab_size() == 256000u);
+        assert(full.num_merges() == 580604u);
+        assert(full.specials().pad_id == 0);
+        assert(full.specials().eos_id == 1);
+        assert(full.specials().bos_id == 2);
+        assert(full.specials().mask_id == 4);
+
+        const std::vector<int32_t> exp0 = {6241, 2872, 235292, 12236, 6791, 1412, 614, 8261, 2351, 235336};
+        const std::vector<int32_t> got0 = full.encode("choice question: Which operation should be performed next?");
+        assert(got0 == exp0);
+
+        const std::vector<int32_t> exp1 = {
+            19946, 25701, 1192, 664, 6047, 12215, 235290, 9024, 8791, 824, 664, 14868, 1192, 10890,
+            30355, 235298, 11515, 20813, 12229, 664, 2030, 1192, 10890, 235309, 235276, 235307,
+            10824, 724, 9574, 591, 32350, 21569, 31281, 235274, 235307, 12215, 235290, 9024, 591,
+            11658, 235275, 193101
+        };
+        const std::vector<int32_t> got1 = full.encode(
+            "{\"goal\": \"Open Wi-Fi settings\", \"history\": [\"OPEN_APP Settings\"], \"ui\": [\"[0] Network & internet (LinearLayout)\", \"[1] Wi-Fi (TextView)\"]}"
+        );
+        assert(got1 == exp1);
+
+        const std::vector<int32_t> exp2 = {
+            8682, 476, 14149, 14044, 9378, 2062, 96537, 72373, 18688, 226,
+            235274, 235276, 235276, 235358, 108, 10210, 2017
+        };
+        const std::vector<int32_t> got2 = full.encode(
+            " Find a nike casual shoes \xE2\x80\x94 r\xC3\xA9sum\xC3\xA9 \xF0\x9F\x94\xA5 caf\xC3\xA9\t100%\nNext line"
+        );
+        assert(got2 == exp2);
+        std::cout << "[PASS] bpe_tokenizer (mini LTOK + full 256k HF parity 3/3)\n";
+    } else {
+        std::cout << "[PASS] bpe_tokenizer (mini LTOK; full bin absent)\n";
+    }
+}
+
 int main() {
     test_vision_prep_and_mae();
     test_ui_ranker_and_flat_clustering();
     test_screen_diff_and_hash();
     test_text_matcher();
+    test_bpe_tokenizer();
     std::cout << "ALL C++20 CORE TESTS PASSED\n";
     return 0;
 }
