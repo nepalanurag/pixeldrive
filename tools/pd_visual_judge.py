@@ -217,11 +217,42 @@ def run_case(tid: str, cmd: str, setup_cmd: str = None, wait_s: float = 1.5, tim
     elif tid == "2.1b":
         if "Compound Settings OS hop" not in logs or "Finish ok=true" not in logs:
             issues.append("SETTINGS_COMPOUND_MISS")
+        step_evts = [e for e in trace_slice if e.get("event") == "step"]
+        after_titles = " | ".join(str(e.get("afterTitle") or "") for e in step_evts)
+        step_methods = " | ".join(str(e.get("method") or "") for e in step_evts)
+        night_after, _, _ = adb("shell", "cmd uimode night")
+        if "brightness" in after_titles.lower() and "dark theme" not in after_titles.lower():
+            issues.append("SETTINGS_STAYED_ON_DISPLAY")
+        if "dark theme" not in after_titles.lower() and "dark theme" not in after_state.lower():
+            issues.append("SETTINGS_DARK_THEME_SUBPAGE_NOT_OPENED")
+        if "night mode: no" in night_after.lower() and "row_" not in step_methods:
+            issues.append("SETTINGS_TOGGLED_INSTEAD_OF_OPEN")
     elif tid == "3.3b":
-        if "Show original" in logs or "Accessibility first item" not in logs:
+        if "Show original" in logs or ("Accessibility first item" not in logs and "Accessibility open post" not in logs):
             issues.append("TWITTER_FIRST_POST_MISS")
-        if "Reply" not in after_state and "Post options" not in after_state and "com.twitter.android" in after_act:
-            issues.append("TWITTER_STILL_ON_FEED")
+        after_act_l = after_act.lower()
+        after_state_l = after_state.lower()
+        is_profile = (
+            "profileactivity" in after_act_l
+            or "user_profile" in after_act_l
+            or ("follow" in after_state_l and ("posts" in after_state_l or "followers" in after_state_l or "following" in after_state_l))
+        )
+        is_tweet_detail = (
+            "tweetdetail" in after_act_l
+            or "conversationactivity" in after_act_l
+            or "post your reply" in after_state_l
+            or "post options" in after_state_l
+        )
+        if is_profile:
+            issues.append("TWITTER_OPENED_PROFILE_NOT_TWEET")
+        elif not is_tweet_detail:
+            # Also check live window title/resumed view hierarchy summary via dumpsys activity top
+            top_dump, _, _ = adb("shell", "dumpsys activity top | grep -E 'ACTIVITY|TweetDetail|ProfileActivity|Post your reply' | head -n 6")
+            td_l = top_dump.lower()
+            if "profileactivity" in td_l:
+                issues.append("TWITTER_OPENED_PROFILE_NOT_TWEET")
+            elif "tweetdetail" not in td_l and "post your reply" not in td_l:
+                issues.append("TWITTER_STILL_ON_FEED")
     elif tid == "4.1":
         if "No results found" not in logs:
             issues.append("WA_NO_RESULTS_MISS")

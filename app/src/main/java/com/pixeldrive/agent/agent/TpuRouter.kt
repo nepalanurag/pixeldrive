@@ -729,9 +729,57 @@ object AgentLoopPolicy {
             singleToggleFlip.matches(g) || singleSwitchExplicit.matches(g)
     }
 
+    private val explicitToggleVerbRegex = Regex(
+        """(?i)\b(?:turn\s+on|turn\s+off|switch\s+on|switch\s+off|toggle|flip|enable|disable|uncheck|check\s+the)\b"""
+    )
+    private val explicitOpenNavVerbRegex = Regex(
+        """(?i)\b(?:open|go\s+to|show|view|enter|navigate\s+to|bring\s+up|head\s+to)\b"""
+    )
+
+    private fun finalClause(goal: String): String =
+        goal.trim().trim('.', '!', '?')
+            .split(Regex("(?i)\\b(?:and\\s+then|then|and)\\b"))
+            .lastOrNull()?.trim().orEmpty()
+
+    /** True when the goal (or final clause) explicitly requests flipping a toggle/switch state. */
+    fun wantsToggleAction(goal: String): Boolean {
+        val clause = finalClause(goal)
+        return clause.isNotEmpty() && explicitToggleVerbRegex.containsMatchIn(clause)
+    }
+
+    /** True when the goal (or final clause) asks to open/navigate to a page rather than flip a switch. */
+    fun wantsOpenNavigation(goal: String): Boolean {
+        val clause = finalClause(goal)
+        return clause.isNotEmpty() && explicitOpenNavVerbRegex.containsMatchIn(clause) && !wantsToggleAction(goal)
+    }
+
+    /** True when tapping a Settings two-target switch row should open its left sub-page, not flip the switch. */
+    fun shouldOpenTwoTargetRow(goal: String, nodeKind: String, nodeChecked: Boolean?): Boolean =
+        isSwitchNode(nodeKind, nodeChecked) && wantsOpenNavigation(goal)
+
+    /**
+     * True when opening a two-target row navigated to a new screen whose title matches
+     * the requested open target (so the agent stops instead of wandering into sub-switches).
+     */
+    fun isOpenSubpageSatisfied(
+        goal: String,
+        tappedLabel: String,
+        beforeTitle: String?,
+        afterTitle: String?,
+    ): Boolean {
+        if (!wantsOpenNavigation(goal) || afterTitle.isNullOrBlank()) return false
+        if (afterTitle.equals(beforeTitle, ignoreCase = true)) return false
+        val targetPhrase = finalClause(goal)
+            .replace(Regex("(?i)^(?:open|go\\s+to|show|view|enter|navigate\\s+to|bring\\s+up|head\\s+to)\\s+(?:the\\s+)?"), "")
+            .trim()
+        if (targetPhrase.isEmpty()) return false
+        return NodeClickPolicy.labelMatches(afterTitle, tappedLabel) &&
+            NodeClickPolicy.labelMatches(afterTitle, targetPhrase)
+    }
+
     /** True once a verified switch flip satisfies a single toggle goal or final clause of a compound toggle goal. */
     fun isToggleSatisfied(goal: String, switchChange: String?, switchLabel: String? = null): Boolean {
-        if (switchChange.isNullOrBlank()) return false
+        if (switchChange.isNullOrBlank() || !wantsToggleAction(goal)) return false
         if (isSingleToggleGoal(goal)) {
             return when (desiredSwitchState(goal)) {
                 true -> switchChange.endsWith("->on")

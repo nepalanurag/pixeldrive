@@ -35,6 +35,7 @@ import com.pixeldrive.agent.agent.UiNode
 import com.pixeldrive.agent.agent.UiSnapshot
 import com.pixeldrive.agent.agent.CustomAccessibilityActionPolicy
 import com.pixeldrive.agent.agent.ListNavigation
+import com.pixeldrive.agent.agent.TweetClickPolicy
 import com.pixeldrive.agent.agent.NormalizedRect
 import com.pixeldrive.agent.agent.NodeClickPolicy
 import com.pixeldrive.agent.agent.NodeVisibilityPolicy
@@ -621,8 +622,100 @@ class PixelDriveWindows : AccessibilityService() {
     }
 
     /**
-     * For tall feed/tweet cards with embedded media, finds a clickable non-media text/author
-     * child inside the card's upper region so opening a tweet opens its thread, not a lightbox.
+     * For Android Settings-style two-target rows (left preference/title opens a sub-page,
+     * right Switch flips state), clicks the left non-switch clickable child or returns a
+     * safe left-35% tap rect inside the row bounds so "open Dark theme" navigates instead
+     * of flipping the switch.
+     */
+    fun openSwitchRowSubpage(target: PickNode): ClickResult = runCatching {
+        val (_, root, _) = focusedRootInfo()
+            ?: return@runCatching ClickResult(false, "none", false, null, "screen unavailable")
+        val geometry = currentGeometry()
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var visited = 0
+        var matchedRow: AccessibilityNodeInfo? = null
+        var matchedSwitch: AccessibilityNodeInfo? = null
+        var matchedSwitchRect: Rect? = null
+        while (queue.isNotEmpty() && visited < 650) {
+            val node = queue.removeFirst()
+            visited++
+            for (i in 0 until minOf(node.childCount, 40)) node.getChild(i)?.let { queue.add(it) }
+            if (node.isPassword || !isSwitchWidget(node)) continue
+            val sr = rectOf(node)
+            if (sr.isEmpty) continue
+            val snr = normalizeRect(sr, geometry)
+            if (!NodeClickPolicy.withinBoundsTolerance(snr, target.bounds)) continue
+            val ownLabel = interactiveLabel(node)
+            val ancestorLabels = mutableListOf<String>()
+            var rowCandidate: AccessibilityNodeInfo? = null
+            var ancestor = node.parent
+            var level = 0
+            while (ancestor != null && level < 4) {
+                val ar = rectOf(ancestor)
+                if (!ar.isEmpty && ar.height() <= geometry.height * 0.25) {
+                    val al = interactiveLabel(ancestor)
+                    ancestorLabels.add(al)
+                    if (rowCandidate == null && ar.width() >= sr.width() * 2 && ar.left < sr.left - 80) {
+                        rowCandidate = ancestor
+                    }
+                }
+                ancestor = ancestor.parent
+                level++
+            }
+            if (NodeClickPolicy.matchesSwitchRow(target, snr, ownLabel, ancestorLabels)) {
+                matchedSwitch = node
+                matchedSwitchRect = sr
+                matchedRow = rowCandidate
+                break
+            }
+        }
+        val sw = matchedSwitch ?: return@runCatching ClickResult(false, "none", false, null, "switch row not found")
+        val swRect = matchedSwitchRect ?: return@runCatching ClickResult(false, "none", false, null, "switch rect empty")
+        val row = matchedRow ?: return@runCatching ClickResult(false, "none", false, null, "not a two-target row")
+        val rowRect = rectOf(row)
+        if (rowRect.isEmpty || rowRect.width() < swRect.width() * 2) {
+            return@runCatching ClickResult(false, "none", false, null, "not a two-target row")
+        }
+        // Look for a distinct clickable left-side preference container inside the row.
+        val childQueue = ArrayDeque<AccessibilityNodeInfo>()
+        for (i in 0 until minOf(row.childCount, 20)) row.getChild(i)?.let { childQueue.add(it) }
+        var leftVisited = 0
+        var leftClickable: AccessibilityNodeInfo? = null
+        var leftRect: Rect? = null
+        while (childQueue.isNotEmpty() && leftVisited < 60) {
+            val c = childQueue.removeFirst()
+            leftVisited++
+            if (c === sw || isSwitchWidget(c) || c.isCheckable) continue
+            val cr = rectOf(c)
+            if (!cr.isEmpty && cr.right <= swRect.left + 24 && cr.width() >= rowRect.width() / 3 && c.isClickable && c.isEnabled) {
+                leftClickable = c
+                leftRect = cr
+                break
+            }
+            for (i in 0 until minOf(c.childCount, 20)) c.getChild(i)?.let { childQueue.add(it) }
+        }
+        if (leftClickable != null && leftRect != null) {
+            val clicked = runCatching { leftClickable.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false)
+            if (clicked) {
+                return@runCatching ClickResult(true, "row_open_click", true, leftRect, null)
+            }
+            return@runCatching ClickResult(false, "row_left_tap", true, leftRect, "left ACTION_CLICK returned false")
+        }
+        // Fall back to tapping the left ~35% of the row (guaranteed left of the Switch widget).
+        val tapX = (rowRect.left + (rowRect.width() * 0.35f).toInt())
+            .coerceIn(rowRect.left + 16, (swRect.left - 36).coerceAtLeast(rowRect.left + 16))
+        val tapY = rowRect.centerY()
+        val tapRect = Rect(tapX - 8, tapY - 8, tapX + 8, tapY + 8)
+        ClickResult(false, "row_left_tap", true, tapRect, "no distinct left clickable child")
+    }.getOrElse { e ->
+        ClickResult(false, "none", false, null, e.javaClass.simpleName)
+    }
+
+    /**
+     * For tall feed/tweet cards with embedded media, finds a tweet body text child below
+     * the author header row so opening a tweet opens its thread, never the author's profile
+     * or a media lightbox.
      */
     fun clickTweetTextChild(target: PickNode): ClickResult? = runCatching {
         val (_, root, _) = focusedRootInfo() ?: return@runCatching null
@@ -630,15 +723,14 @@ class PixelDriveWindows : AccessibilityService() {
         val queue = ArrayDeque<AccessibilityNodeInfo>()
         queue.add(root)
         var visited = 0
-        var best: AccessibilityNodeInfo? = null
-        var bestScore = Int.MIN_VALUE
-        var bestRect: Rect? = null
-        val maxY = target.bounds.top + ((target.bounds.bottom - target.bounds.top) * 0.55).toInt()
+        val candidates = mutableListOf<TweetClickPolicy.TextCandidate>()
+        val nodesById = mutableMapOf<Int, Pair<AccessibilityNodeInfo, Rect>>()
+        val maxY = target.bounds.top + ((target.bounds.bottom - target.bounds.top) * 0.65).toInt()
         while (queue.isNotEmpty() && visited < 650) {
             val n = queue.removeFirst()
             visited++
             for (i in 0 until minOf(n.childCount, 40)) n.getChild(i)?.let { queue.add(it) }
-            if (!n.isClickable || !n.isEnabled || n.isPassword) continue
+            if (!n.isEnabled || n.isPassword) continue
             val r = rectOf(n)
             if (r.isEmpty) continue
             val nr = normalizeRect(r, geometry)
@@ -647,26 +739,31 @@ class PixelDriveWindows : AccessibilityService() {
             if ((nr.bottom - nr.top) >= (target.bounds.bottom - target.bounds.top) - 20) continue
             val txt = listOfNotNull(n.text?.toString(), n.contentDescription?.toString())
                 .joinToString(" ").trim()
-            if (txt.length < 3 || ListNavigation.isMediaOnlyNode(txt, n.viewIdResourceName)) continue
-            if (ListNavigation.isChromeLabel(txt) || ListNavigation.isTweetInlineChromeLabel(txt)) continue
-            // Skip author headers / @handles / short single-word display names in the top card band
-            // so opening a tweet opens its thread instead of the author's profile.
-            val cardHeight = (target.bounds.bottom - target.bounds.top).coerceAtLeast(1)
-            val inTopHeaderBand = (nr.top - target.bounds.top) < (cardHeight * 0.22).toInt().coerceAtMost(90)
-            val isHandleOrAuthorHeader = txt.startsWith("@") ||
-                (inTopHeaderBand && !txt.contains(' ') && !txt.any { it in ".!?,:;" } && txt.length <= 28) ||
-                (inTopHeaderBand && txt.contains(" @") && txt.length <= 42)
-            if (isHandleOrAuthorHeader) continue
-            val score = txt.length.coerceAtMost(80) - nr.top / 10
-            if (score > bestScore) {
-                bestScore = score
-                best = n
-                bestRect = r
-            }
+            if (txt.length < 3) continue
+            val id = candidates.size + 1
+            candidates.add(
+                TweetClickPolicy.TextCandidate(
+                    id = id,
+                    text = txt,
+                    viewId = n.viewIdResourceName,
+                    bounds = nr,
+                    clickable = n.isClickable,
+                )
+            )
+            nodesById[id] = n to r
         }
-        val child = best ?: return@runCatching null
-        val ok = runCatching { child.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false)
-        ClickResult(ok, if (ok) "text_child_click" else "coord_fallback", true, bestRect, null)
+        val winner = TweetClickPolicy.pickBestTweetBodyChild(
+            cardBounds = target.bounds,
+            candidates = candidates,
+            knownAuthor = target.context ?: target.label,
+        ) ?: return@runCatching null
+        val (child, rect) = nodesById[winner.id] ?: return@runCatching null
+        if (winner.clickable) {
+            val ok = runCatching { child.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false)
+            return@runCatching ClickResult(ok, if (ok) "text_child_click" else "text_band_tap", true, rect, null)
+        }
+        // Return the safe non-clickable body text rect so caller dispatches text_band_tap on it.
+        ClickResult(false, "text_band_tap", true, rect, null)
     }.getOrNull()
 
     /** Re-verifies a [NodeMatch] bounds target and tries native ACTION_CLICK first. */

@@ -1111,6 +1111,22 @@ class AgentRuntime(
 
         suspend fun nodeFirstTap(target: PickNode): Pair<Boolean, String> {
             val fgNow = ax.foregroundPackage() ?: lastForeground
+            if (AgentLoopPolicy.shouldOpenTwoTargetRow(text, target.kind, target.checked)) {
+                val openRes = withContext(Dispatchers.Default) { ax.openSwitchRowSubpage(target) }
+                if (openRes.ok) {
+                    val r = openRes.liveRect
+                    if (r != null && !r.isEmpty) overlay.showTapRing(r.exactCenterX(), r.exactCenterY())
+                    Log.i(TAG, "Tap [${target.index}] '${target.label.take(40)}' method=${openRes.method}")
+                    return true to openRes.method
+                }
+                if (openRes.method == "row_left_tap" && openRes.liveRect != null && !openRes.liveRect.isEmpty) {
+                    val lr = openRes.liveRect
+                    overlay.showTapRing(lr.exactCenterX(), lr.exactCenterY())
+                    val ok = dispatchTapAwait(lr.exactCenterX(), lr.exactCenterY())
+                    Log.i(TAG, "Tap [${target.index}] '${target.label.take(40)}' method=row_left_tap (${lr.exactCenterX().toInt()},${lr.exactCenterY().toInt()}) ok=$ok")
+                    return ok to "row_left_tap"
+                }
+            }
             val allowMedia = ListNavigation.goalRequestsMedia(text)
             if (ListNavigation.shouldUseTextBandTap(target, allowMedia, fgNow)) {
                 val childRes = withContext(Dispatchers.Default) { ax.clickTweetTextChild(target) }
@@ -1124,6 +1140,15 @@ class AgentRuntime(
                     }
                     Log.i(TAG, "Tap [${target.index}] '${target.label.take(40)}' method=text_child_click")
                     return true to "text_child_click"
+                }
+                val bodyRect = childRes?.takeIf { it.method == "text_band_tap" }?.liveRect?.takeIf { !it.isEmpty }
+                if (bodyRect != null) {
+                    val bx = bodyRect.exactCenterX()
+                    val by = bodyRect.exactCenterY()
+                    overlay.showTapRing(bx, by)
+                    val ok = dispatchTapAwait(bx, by)
+                    Log.i(TAG, "Tap [${target.index}] '${target.label.take(40)}' method=text_band_tap (body rect ${bx.toInt()},${by.toInt()}) ok=$ok")
+                    return ok to "text_band_tap"
                 }
                 val (sx, sy) = ListNavigation.safeTapPoint(target, fgNow)
                 val pt = CoordinateMapper.toPixels(sx, sy, ax.currentGeometry())
@@ -1515,7 +1540,8 @@ class AgentRuntime(
                         return
                     }
                     var isSwitchTap = false
-                    if (AgentLoopPolicy.isSwitchNode(node.kind, node.checked)) {
+                    val openTwoTarget = AgentLoopPolicy.shouldOpenTwoTargetRow(text, node.kind, node.checked)
+                    if (AgentLoopPolicy.isSwitchNode(node.kind, node.checked) && !openTwoTarget) {
                         isSwitchTap = true
                         val plausible = SwitchTargetGuard.isPlausible(
                             goal = text,
@@ -1657,6 +1683,11 @@ class AgentRuntime(
                     if (isSwitchTap && AgentLoopPolicy.isToggleSatisfied(text, switchChange, node.label)) {
                         Log.i(TAG, "Auto-finished verified toggle '$tapLabel' ($switchChange) in ${SystemClock.elapsedRealtime() - started} ms")
                         finish(token, true, "Done", badge())
+                        return
+                    }
+                    if (openTwoTarget && changed && AgentLoopPolicy.isOpenSubpageSatisfied(text, node.label, preTitle, postTitle)) {
+                        Log.i(TAG, "Auto-finished two-target sub-page open '$tapLabel' ($preTitle -> $postTitle) in ${SystemClock.elapsedRealtime() - started} ms")
+                        finish(token, true, "Opened $tapLabel", badge())
                         return
                     }
                     if (isSendRisk && changed && node.label.contains("send", ignoreCase = true)) {
@@ -2210,24 +2241,54 @@ class AgentRuntime(
                 }
                 val cx = match.rect.exactCenterX()
                 val cy = match.rect.exactCenterY()
-                val clickRes = withContext(Dispatchers.Default) { ax.clickMatchVerified(match) }
-                if (!clickRes.verified) {
-                    Log.w(TAG, "Accessibility tap precheck failed '${match.label}': ${clickRes.reason}")
+                val openTwoTarget = match.checkable && !intent.preferSwitch && AgentLoopPolicy.wantsOpenNavigation(goal)
+                val clickRes = if (openTwoTarget) {
+                    val g = ax.currentGeometry()
+                    val w = g.width.coerceAtLeast(1)
+                    val h = g.height.coerceAtLeast(1)
+                    val nr = NormalizedRect(
+                        left = ((match.rect.left - g.left) * 1000 / w).coerceIn(0, 1000),
+                        top = ((match.rect.top - g.top) * 1000 / h).coerceIn(0, 1000),
+                        right = ((match.rect.right - g.left) * 1000 / w).coerceIn(0, 1000),
+                        bottom = ((match.rect.bottom - g.top) * 1000 / h).coerceIn(0, 1000),
+                    )
+                    withContext(Dispatchers.Default) {
+                        ax.openSwitchRowSubpage(PickNode(index = 1, label = match.label, kind = "switch", checked = match.checked, bounds = nr))
+                    }
+                } else {
+                    withContext(Dispatchers.Default) { ax.clickMatchVerified(match) }
+                }
+                if (openTwoTarget && clickRes.method == "row_left_tap" && clickRes.liveRect != null && !clickRes.liveRect.isEmpty) {
+                    val lr = clickRes.liveRect
+                    val tx = lr.exactCenterX()
+                    val ty = lr.exactCenterY()
+                    val ok = dispatchTapAwait(tx, ty).also { if (it) overlay.showTapRing(tx, ty) }
+                    val elapsed = SystemClock.elapsedRealtime() - started
+                    Log.i(TAG, "Accessibility tap '${intent.label}' matched='${match.label}' method=row_left_tap (${tx.toInt()},${ty.toInt()}) ok=$ok in $elapsed ms")
+                    finish(token, ok, if (ok) "Done" else "Could not open ${intent.label}.", "Accessibility · $elapsed ms")
+                    return true
+                }
+                val finalClickRes = if (openTwoTarget && !clickRes.verified) {
+                    withContext(Dispatchers.Default) { ax.clickMatchVerified(match) }
+                } else clickRes
+                if (!finalClickRes.verified) {
+                    Log.w(TAG, "Accessibility tap precheck failed '${match.label}': ${finalClickRes.reason}")
                     return false
                 }
-                val ok = if (clickRes.ok) {
-                    overlay.showTapRing(cx, cy)
+                val ok = if (finalClickRes.ok) {
+                    val lr = finalClickRes.liveRect ?: match.rect
+                    overlay.showTapRing(lr.exactCenterX(), lr.exactCenterY())
                     true
                 } else {
-                    val live = clickRes.liveRect ?: match.rect
+                    val live = finalClickRes.liveRect ?: match.rect
                     val tx = live.exactCenterX()
                     val ty = live.exactCenterY()
                     dispatchTapAwait(tx, ty).also { if (it) overlay.showTapRing(tx, ty) }
                 }
-                val method = if (clickRes.ok) "action_click" else "coord_fallback"
+                val method = if (finalClickRes.ok) finalClickRes.method else "coord_fallback"
                 val elapsed = SystemClock.elapsedRealtime() - started
                 val semantic = found == null
-                Log.i(TAG, "Accessibility tap '${intent.label}' matched='${match.label}' method=$method actionClick=${clickRes.ok} coordFallback=${!clickRes.ok} semantic=$semantic switch=${intent.preferSwitch} rect=${match.rect.left},${match.rect.top},${match.rect.right},${match.rect.bottom} scan=${scanMs}ms ok=$ok in $elapsed ms")
+                Log.i(TAG, "Accessibility tap '${intent.label}' matched='${match.label}' method=$method actionClick=${finalClickRes.ok} coordFallback=${!finalClickRes.ok} semantic=$semantic switch=${intent.preferSwitch} rect=${match.rect.left},${match.rect.top},${match.rect.right},${match.rect.bottom} scan=${scanMs}ms ok=$ok in $elapsed ms")
                 finish(token, ok, if (ok) "Done" else "Could not tap ${intent.label}.", "Accessibility · $elapsed ms")
                 true
             }
@@ -2334,11 +2395,17 @@ class AgentRuntime(
                 val ok: Boolean
                 if (ListNavigation.shouldUseTextBandTap(pick, allowMedia, foreground)) {
                     val childRes = withContext(Dispatchers.Default) { ax.clickTweetTextChild(pick) }
+                    val bodyRect = childRes?.takeIf { it.method == "text_band_tap" }?.liveRect?.takeIf { !it.isEmpty }
                     if (childRes != null && childRes.ok) {
                         val r = childRes.liveRect
                         if (r != null && !r.isEmpty) overlay.showTapRing(r.exactCenterX(), r.exactCenterY())
                         method = "text_child_click"
                         ok = true
+                    } else if (bodyRect != null) {
+                        method = "text_band_tap"
+                        ok = dispatchTapAwait(bodyRect.exactCenterX(), bodyRect.exactCenterY()).also {
+                            if (it) overlay.showTapRing(bodyRect.exactCenterX(), bodyRect.exactCenterY())
+                        }
                     } else {
                         val (sx, sy) = ListNavigation.safeTapPoint(pick, foreground)
                         val safePt = CoordinateMapper.toPixels(sx, sy, geometry) ?: return false
@@ -2385,11 +2452,17 @@ class AgentRuntime(
                 val ok: Boolean
                 if (ListNavigation.shouldUseTextBandTap(pick, allowMedia = false, foreground)) {
                     val childRes = withContext(Dispatchers.Default) { ax.clickTweetTextChild(pick) }
+                    val bodyRect = childRes?.takeIf { it.method == "text_band_tap" }?.liveRect?.takeIf { !it.isEmpty }
                     if (childRes != null && childRes.ok) {
                         val r = childRes.liveRect
                         if (r != null && !r.isEmpty) overlay.showTapRing(r.exactCenterX(), r.exactCenterY())
                         method = "text_child_click"
                         ok = true
+                    } else if (bodyRect != null) {
+                        method = "text_band_tap"
+                        ok = dispatchTapAwait(bodyRect.exactCenterX(), bodyRect.exactCenterY()).also {
+                            if (it) overlay.showTapRing(bodyRect.exactCenterX(), bodyRect.exactCenterY())
+                        }
                     } else {
                         val (sx, sy) = ListNavigation.safeTapPoint(pick, foreground)
                         val safePt = CoordinateMapper.toPixels(sx, sy, geometry) ?: return false

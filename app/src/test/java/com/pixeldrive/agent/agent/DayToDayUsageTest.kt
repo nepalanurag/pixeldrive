@@ -89,7 +89,35 @@ class DayToDayUsageTest {
         assertFalse(ListNavigation.shouldUseTextBandTap(tallMediaTweet, allowMedia = true, packageName = "com.twitter.android"))
         val (tapX, tapY) = ListNavigation.safeTapPoint(tallMediaTweet, "com.twitter.android")
         assertTrue("tapX must avoid left avatar and right overflow menu: $tapX", tapX in 250..500)
-        assertTrue("tapY must land in upper text band, not center media (480): $tapY", tapY in 250..320)
+        assertTrue("tapY must land in body band below header and above center media (480): $tapY", tapY in 320..380)
+
+        // TweetClickPolicy must skip author header/handle/avatar/timestamp nodes in favor of body text.
+        val cardBounds = NormalizedRect(0, 220, 1000, 740)
+        val bodyWinner = TweetClickPolicy.pickBestTweetBodyChild(
+            cardBounds = cardBounds,
+            knownAuthor = "Ministry of Memes",
+            candidates = listOf(
+                TweetClickPolicy.TextCandidate(1, "Ministry of Memes", "com.twitter.android:id/tweet_header_name", NormalizedRect(140, 230, 520, 270), clickable = true),
+                TweetClickPolicy.TextCandidate(2, "@MemersOfNepal", "com.twitter.android:id/screen_name", NormalizedRect(530, 230, 760, 270), clickable = true),
+                TweetClickPolicy.TextCandidate(3, "3h", "com.twitter.android:id/timestamp", NormalizedRect(770, 230, 820, 270), clickable = false),
+                TweetClickPolicy.TextCandidate(4, "Ministry of Memes", null, NormalizedRect(140, 232, 520, 272), clickable = true),
+                TweetClickPolicy.TextCandidate(5, "Avatar", "com.twitter.android:id/avatar", NormalizedRect(20, 230, 120, 320), clickable = true),
+                TweetClickPolicy.TextCandidate(6, "Why this, any expert here, pls reason", "com.twitter.android:id/tweet_content_text", NormalizedRect(140, 340, 960, 420), clickable = true),
+                TweetClickPolicy.TextCandidate(7, "Image", "com.twitter.android:id/media_container", NormalizedRect(140, 430, 960, 700), clickable = true),
+            ),
+        )
+        assertEquals(6, bodyWinner?.id)
+
+        // Even when the body text child is non-clickable, return it (not the clickable author header).
+        val nonClickableBody = TweetClickPolicy.pickBestTweetBodyChild(
+            cardBounds = cardBounds,
+            knownAuthor = "Ministry of Memes",
+            candidates = listOf(
+                TweetClickPolicy.TextCandidate(1, "Ministry of Memes", null, NormalizedRect(140, 232, 520, 272), clickable = true),
+                TweetClickPolicy.TextCandidate(2, "Breaking news update from today", null, NormalizedRect(140, 340, 960, 410), clickable = false),
+            ),
+        )
+        assertEquals(2, nonClickableBody?.id)
 
         // Author display name resolves cleanly.
         val resolved = AgentRuntime.resolveNpuTap(RouterPick.Tap(-1, "PSF"), feedNodes)

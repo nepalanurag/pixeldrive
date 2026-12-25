@@ -1215,7 +1215,8 @@ object ListNavigation {
         val width = (node.bounds.right - node.bounds.left).coerceAtLeast(0)
         if (height > 260 && (packageName == "com.twitter.android" || height > 320)) {
             val x = (node.bounds.left + (width * 0.35).toInt()).coerceIn(node.bounds.left, node.bounds.right)
-            val yOffset = minOf((height * 0.22).toInt(), 95)
+            // Stay safely below the author header row (~top 22%) and above embedded media.
+            val yOffset = (height * 0.28).toInt().coerceIn(72, 130)
             val y = (node.bounds.top + yOffset).coerceIn(node.bounds.top, node.bounds.bottom)
             return x to y
         }
@@ -1256,5 +1257,108 @@ object ListNavigation {
         val rowBuckets = content.map { it.bounds.centerY / 80 }.distinct().size
         return if (content.size >= 4 && rowBuckets >= 3) NextGesture.VERTICAL_FORWARD
         else NextGesture.HORIZONTAL_FORWARD
+    }
+}
+
+/**
+ * Pure-JVM policy for picking a tweet/post body text child inside a tall feed card
+ * without accidentally tapping the author header, @handle, avatar, timestamp, or media.
+ */
+object TweetClickPolicy {
+    data class TextCandidate(
+        val id: Int,
+        val text: String,
+        val viewId: String?,
+        val bounds: NormalizedRect,
+        val clickable: Boolean,
+    )
+
+    private val authorHeaderViewIdRegex = Regex(
+        """(?i)(?:user_?name|screen_?name|profile|avatar|author|header|badge)"""
+    )
+    private val preferredBodyViewIdRegex = Regex(
+        """(?i)(?:tweet_content_text|tweet_text|status_text|body_text|post_text)"""
+    )
+    private val relativeTimestampRegex = Regex(
+        """(?i)^(?:·\s*)?(?:\d+\s*(?:s|m|h|d|w|mo|y|sec|min|hr|day|wk)|just\s+now|yesterday)(?:\s+ago)?$"""
+    )
+    private val inlineTimestampSuffixRegex = Regex(
+        """(?i)\s*[·•]\s*\d+\s*(?:s|m|h|d|w)\s*$"""
+    )
+
+    fun isAuthorOrHeaderViewId(viewId: String?): Boolean {
+        val id = viewId.orEmpty()
+        return id.isNotEmpty() && authorHeaderViewIdRegex.containsMatchIn(id)
+    }
+
+    fun isPreferredBodyViewId(viewId: String?): Boolean {
+        val id = viewId.orEmpty()
+        return id.isNotEmpty() && preferredBodyViewIdRegex.containsMatchIn(id)
+    }
+
+    fun isTimestampOnly(text: String): Boolean =
+        relativeTimestampRegex.matches(text.trim())
+
+    fun isAuthorOrHeaderText(
+        text: String,
+        inTopHeaderBand: Boolean,
+        hasTextBelow: Boolean,
+        knownAuthor: String? = null,
+    ): Boolean {
+        val t = text.replace(Regex("\\s+"), " ").trim()
+        if (t.isEmpty()) return true
+        if (t.startsWith("@") && !t.contains(' ')) return true
+        if (isTimestampOnly(t)) return true
+        if (!knownAuthor.isNullOrBlank()) {
+            val ka = knownAuthor.lowercase().replace(Regex("\\s+"), " ").trim()
+            val tl = t.lowercase().replace(inlineTimestampSuffixRegex, "").trim()
+            if (ka.length in 2..42 && !ka.contains('.') && (tl == ka || tl.startsWith("$ka @") || tl.startsWith("$ka ·"))) {
+                return true
+            }
+        }
+        if (inTopHeaderBand && hasTextBelow) return true
+        if (inTopHeaderBand && t.contains(" @") && t.length <= 60) return true
+        if (inTopHeaderBand && !t.contains(' ') && !t.any { it in ".!?,:;" } && t.length <= 28) return true
+        return false
+    }
+
+    /**
+     * Picks the safest tweet body text child inside [cardBounds], skipping author/header/profile
+     * nodes and embedded media/chrome. Prefers clickable `tweet_content_text`/`tweet_text` nodes
+     * below the top 22% header band; falls back to the longest safe non-clickable body text node
+     * below the header so callers can tap its exact bounds via `text_band_tap`.
+     */
+    fun pickBestTweetBodyChild(
+        cardBounds: NormalizedRect,
+        candidates: List<TextCandidate>,
+        knownAuthor: String? = null,
+    ): TextCandidate? {
+        val cardHeight = (cardBounds.bottom - cardBounds.top).coerceAtLeast(1)
+        val headerCutoffY = cardBounds.top + (cardHeight * 0.22).toInt()
+        val safePool = candidates.filter { c ->
+            val txt = c.text.replace(Regex("\\s+"), " ").trim()
+            txt.length >= 3 &&
+                !ListNavigation.isMediaOnlyNode(txt, c.viewId) &&
+                !ListNavigation.isChromeLabel(txt) &&
+                !ListNavigation.isTweetInlineChromeLabel(txt) &&
+                !isAuthorOrHeaderViewId(c.viewId) &&
+                !(txt.startsWith("@") && !txt.contains(' ')) &&
+                !isTimestampOnly(txt)
+        }
+        if (safePool.isEmpty()) return null
+        val hasTextBelow = safePool.any { it.bounds.top >= headerCutoffY && it.text.trim().length >= 6 }
+        val filtered = safePool.filterNot { c ->
+            val inTopHeaderBand = c.bounds.top < headerCutoffY
+            isAuthorOrHeaderText(c.text, inTopHeaderBand, hasTextBelow, knownAuthor)
+        }
+        if (filtered.isEmpty()) return null
+        return filtered.maxByOrNull { c ->
+            val txtLen = c.text.trim().length.coerceAtMost(120)
+            var score = txtLen
+            if (isPreferredBodyViewId(c.viewId)) score += 300
+            if (c.bounds.top >= headerCutoffY) score += 200
+            if (c.clickable) score += 100
+            score - (c.bounds.top - cardBounds.top) / 16
+        }
     }
 }
