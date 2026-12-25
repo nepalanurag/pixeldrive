@@ -1,9 +1,12 @@
 package com.pixeldrive.agent.agent
 
+import com.pixeldrive.agent.nativecore.NativeCore
+
 enum class GateResult { CHANGED, UNCHANGED, SETTLED }
 
 /**
- * EdgeTPU-class frame-diff settle gate. An INT8 luma comparison at 1-5 ms:
+ * EdgeTPU-class frame-diff settle gate. An INT8 luma comparison at 1-5 ms
+ * (with NEON-accelerated MAE telemetry via [NativeCore.frameDiffMae]):
  * frames that differ from the previous frame are CHANGED; a screen that stays
  * still for [settleFrames] checks is SETTLED and ready for the VLM.
  */
@@ -16,11 +19,14 @@ class FrameDiffGate(
     private var stableCount = 0
     var lastChangedFraction: Double = 1.0
         private set
+    var lastMae: Float = 255f
+        private set
 
     fun reset() {
         previous = null
         stableCount = 0
         lastChangedFraction = 1.0
+        lastMae = 255f
     }
 
     fun submit(gray: ByteArray): GateResult {
@@ -30,8 +36,10 @@ class FrameDiffGate(
             previous = gray.copyOf()
             stableCount = 0
             lastChangedFraction = 1.0
+            lastMae = 255f
             return GateResult.CHANGED
         }
+        lastMae = NativeCore.frameDiffMae(prev, gray)
         var changed = 0
         for (i in gray.indices) {
             val d = (gray[i].toInt() and 0xff) - (prev[i].toInt() and 0xff)

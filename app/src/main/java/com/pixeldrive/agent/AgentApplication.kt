@@ -123,6 +123,8 @@ object ModelPaths {
     const val EMBEDDING = "models/embeddinggemma-300m.litertlm"
     /** Unified Gemma 4 E2B multimodal screen agent on the Tensor G6 NPU. */
     const val ROUTER = "models/gemma-4-E2B-it_Google_Tensor_G6.litertlm"
+    /** Optional Laya-Android 322M accessibility-tree typed-decision policy. */
+    const val UI_POLICY = "models/laya_android.tflite"
     /** Compatibility alias: vision reuses the same resident Gemma 4 E2B engine. */
     const val NPU_VISION = ROUTER
 }

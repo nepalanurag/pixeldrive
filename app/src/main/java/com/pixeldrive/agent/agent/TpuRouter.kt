@@ -17,6 +17,7 @@ import com.pixeldrive.agent.agent.skill.SkillDistiller
 import com.pixeldrive.agent.agent.skill.SkillDistillSuggestion
 import com.pixeldrive.agent.agent.skill.TextEmbedder
 import com.pixeldrive.agent.agent.skill.VerifiedTrajectory
+import com.pixeldrive.agent.nativecore.NativeCore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -173,13 +174,21 @@ object AppEscapePolicy {
 
 /** Compact vertical spatial-zone tags for Elements so Gemma 4 E2B reads layout on unseen apps. */
 object ElementZonePolicy {
-    fun zoneTags(bounds: NormalizedRect): List<String> {
+    fun zoneTagsFromBounds(bounds: NormalizedRect): List<String> {
         val vert = when {
             bounds.centerY < 300 -> "top"
             bounds.centerY > 700 -> "bot"
             else -> "mid"
         }
         return if (bounds.top < 160 || bounds.bottom > 920) listOf(vert, "edge") else listOf(vert)
+    }
+
+    fun zoneTags(bounds: NormalizedRect): List<String> = zoneTagsFromBounds(bounds)
+
+    fun zoneTags(node: PickNode): List<String> {
+        val pre = node.zone?.trim()
+        if (!pre.isNullOrEmpty()) return pre.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+        return zoneTagsFromBounds(node.bounds)
     }
 }
 
@@ -297,6 +306,7 @@ data class PickNode(
     val context: String? = null,
     val bounds: NormalizedRect = NormalizedRect(500, 500, 500, 500),
     val viewId: String? = null,
+    val zone: String? = null,
 )
 
 /** Live phone context sent to Gemma 4 E2B so it avoids focused fields, wrong sub-pages, and keyboard-covered controls. */
@@ -328,7 +338,10 @@ object AccessibilityMatchPolicy {
 
     fun compact(raw: String): String = normalize(raw).replace("-", "").replace(" ", "")
 
-    fun labelScore(label: String, query: String): Int? {
+    fun labelScore(label: String, query: String): Int? =
+        if (NativeCore.isLoaded) NativeCore.textMatchScore(label, query) else labelScoreKotlin(label, query)
+
+    internal fun labelScoreKotlin(label: String, query: String): Int? {
         val l = normalize(label)
         val q = normalize(query)
         if (l.isEmpty() || q.isEmpty()) return null
@@ -1049,7 +1062,7 @@ object NpuAgentPrompt {
                 tags.add(sanitizeForModel(n.kind.ifBlank { "tap" }, 20))
                 if (n.kind == "switch" && n.checked != null) tags.add("checked=${n.checked}")
                 if (n.selected != null) tags.add("selected=${n.selected}")
-                tags.addAll(ElementZonePolicy.zoneTags(n.bounds))
+                tags.addAll(ElementZonePolicy.zoneTags(n))
                 val label = sanitizeForModel(n.label.replace(Regex("\\s+"), " ").trim(), 70)
                 sb.append("${n.index}: $label [${tags.joinToString(", ")}]")
                 val context = n.context?.replace(Regex("\\s+"), " ")?.trim()?.let { sanitizeForModel(it, 96) }
@@ -1238,8 +1251,39 @@ object NpuAgentPrompt {
         return ParsedRouterPick(RouterPick.Look, note)
     }
 
-    /** One unified schema for every step: only `action` is required. */
+    /** Static fallback schema for every step: only `action` is required. */
     fun responseFormat(): ResponseFormat = ResponseFormat.json(SCHEMA)
+
+    /**
+     * Generates a constrained per-screen JSON schema from the live shortlist:
+     *  - omits "tap" when [nodes] is empty
+     *  - omits "type" when [hasEditable] is false
+     *  - omits "look" when [canLook] is false (vision unavailable or look cap reached)
+     *  - constrains "index" to the exact shortlisted element indices when non-empty
+     */
+    fun schemaJson(nodes: List<PickNode>, hasEditable: Boolean, canLook: Boolean): String {
+        val actions = buildList {
+            if (nodes.isNotEmpty()) add("tap")
+            if (hasEditable) add("type")
+            add("scroll")
+            add("open_app")
+            add("back")
+            add("home")
+            if (canLook) add("look")
+            add("done")
+            add("ask")
+            add("answer")
+        }
+        val actionEnum = actions.joinToString(",") { "\"$it\"" }
+        val indices = nodes.map { it.index }.distinct().sorted()
+        val indexProp = if (indices.isNotEmpty()) {
+            "\"index\":{\"type\":\"integer\",\"enum\":[${indices.joinToString(",")}]},"
+        } else ""
+        return """{"type":"object","properties":{"action":{"type":"string","enum":[$actionEnum]},$indexProp"label":{"type":"string"},"text":{"type":"string"},"submit":{"type":"boolean"},"direction":{"type":"string","enum":["up","down","left","right"]},"app":{"type":"string"},"note":{"type":"string"}},"required":["action"],"additionalProperties":false}"""
+    }
+
+    fun responseFormat(nodes: List<PickNode>, hasEditable: Boolean, canLook: Boolean): ResponseFormat =
+        ResponseFormat.json(schemaJson(nodes, hasEditable, canLook))
 
     private const val SCHEMA = """{"type":"object","properties":{"action":{"type":"string","enum":["tap","type","scroll","open_app","back","home","look","done","ask","answer"]},"index":{"type":"integer"},"label":{"type":"string"},"text":{"type":"string"},"submit":{"type":"boolean"},"direction":{"type":"string","enum":["up","down","left","right"]},"app":{"type":"string"},"note":{"type":"string"}},"required":["action"],"additionalProperties":false}"""
 }
@@ -1442,6 +1486,55 @@ internal class WarmConversationTracker(private val maxSteps: Int = MAX_WARM_STEP
 }
 
 /**
+ * Holds at most one pre-warmed standby NPU Conversation keyed by (modelPath, systemPrompt).
+ * Step 1 of the next voice command claims it synchronously instead of creating a cold session.
+ */
+internal class StandbyConversationSlot<T> {
+    private var item: T? = null
+    private var path: String? = null
+    private var systemPrompt: String? = null
+    var hitCount: Int = 0
+        private set
+
+    val isReady: Boolean get() = item != null
+
+    /** Stores [value] as standby and returns any displaced conversation for closing. */
+    fun store(path: String, systemPrompt: String?, value: T): T? {
+        val displaced = item
+        item = value
+        this.path = path
+        this.systemPrompt = systemPrompt
+        return displaced
+    }
+
+    /** Claims the standby conversation if key matches; returns (claimed, staleToClose). */
+    fun claim(path: String, systemPrompt: String?): Pair<T?, T?> {
+        val held = item ?: return null to null
+        item = null
+        val match = this.path == path && this.systemPrompt == systemPrompt
+        this.path = null
+        this.systemPrompt = null
+        return if (match) {
+            hitCount++
+            held to null
+        } else {
+            null to held
+        }
+    }
+
+    fun matches(path: String, systemPrompt: String?): Boolean =
+        item != null && this.path == path && this.systemPrompt == systemPrompt
+
+    fun clear(): T? {
+        val held = item
+        item = null
+        path = null
+        systemPrompt = null
+        return held
+    }
+}
+
+/**
  * Tier 1B on-device NPU brain:
  *  - Gemma 4 E2B unified multimodal Google Tensor G6 bundle through LiteRT-LM 0.20.x
  *    Backend.NPU(), shared with [LiteRtVisionEngine] through [Gemma4SharedEngine];
@@ -1470,10 +1563,15 @@ class TpuRouter internal constructor(
     private var activeConversation: Conversation? = null
     private var activeConversationPath: String? = null
     private var activeConversationSystem: String? = null
+    private val standbySlot = StandbyConversationSlot<Conversation>()
     private val warmTracker = WarmConversationTracker()
     @Volatile var lastWarmReuse: Boolean = false
         private set
     @Volatile var lastWarmFallbackFresh: Boolean = false
+        private set
+    @Volatile var lastStandbyHit: Boolean = false
+        private set
+    @Volatile var lastDynamicSchemaFallback: Boolean = false
         private set
     @Volatile var lastPromptChars: Int = 0
         private set
@@ -1517,6 +1615,7 @@ class TpuRouter internal constructor(
     }
 
     init {
+        Gemma4SharedEngine.registerBeforeRelease(this) { releaseRouterEngine() }
         AgentModels.nativeHooks.bind(ModelSlot.NPU_AGENT, this) { releaseRouterEngine() }
         AgentModels.nativeHooks.bind(ModelSlot.EMBEDDING_GEMMA, this) {
             semanticEmbedder?.releaseNative()
@@ -1541,8 +1640,27 @@ class TpuRouter internal constructor(
         return vec
     }
 
-    /** Fast spatial shortlist; screens with <= SHORTLIST_SIZE nodes skip embeddings. */
+    /** Hybrid native spatial clustering + ranking fused with EmbeddingGemma cosine similarity. */
     fun shortlist(goal: String, nodes: List<PickNode>, limit: Int = NpuAgentPrompt.SHORTLIST_SIZE): List<PickNode> {
+        if (nodes.isEmpty() || limit <= 0) return emptyList()
+        val nativeRanked = NativeCore.rankAndCluster(goal, nodes, nodes.size)
+        val byIndex = nativeRanked.associateBy { it.index }
+        val enriched = nodes.map { n ->
+            val info = byIndex[n.index]
+            if (info == null) n else n.copy(
+                zone = info.zones.takeIf { it.isNotBlank() } ?: n.zone,
+                context = n.context?.takeIf { it.isNotBlank() } ?: info.clusterContext.takeIf { it.isNotBlank() },
+            )
+        }
+        val spatialOrder = compareBy<PickNode> { it.bounds.top }.thenBy { it.bounds.left }.thenBy { it.index }
+        if (enriched.size <= limit) return enriched.sortedWith(spatialOrder)
+        val topNativeScore = nativeRanked.maxOfOrNull { it.score } ?: 0.0
+        if (NativeCore.isLoaded && topNativeScore >= 1.5) {
+            val enrichedByIdx = enriched.associateBy { it.index }
+            val top = nativeRanked.take(limit).mapNotNull { enrichedByIdx[it.index] }.toMutableList()
+            retainKeyAffordances(top, enriched, limit)
+            return top.sortedWith(spatialOrder)
+        }
         val budget = EmbeddingBudget(MAX_UNCACHED_EMBEDDINGS)
         val embed: (String) -> FloatArray = { text ->
             val key = text.lowercase().replace(Regex("\\s+"), " ").trim()
@@ -1553,14 +1671,14 @@ class TpuRouter internal constructor(
                 else -> FloatArray(0)
             }
         }
-        return SemanticShortlist.shortlist(goal, nodes, embed, limit)
+        return SemanticShortlist.shortlist(goal, enriched, embed, limit)
     }
 
     /**
      * Run one Gemma 4 E2B NPU screen-agent step. The model sees the goal, app,
      * phone state, shortlisted accessibility elements, and step history; it
-     * returns one JSON action from the unified protocol. The shared engine and
-     * warm KV prefix stay on the Tensor NPU across steps of the same goal.
+     * returns one JSON action from the unified protocol constrained to valid
+     * on-screen actions and shortlisted element indices.
      */
     suspend fun agentStep(
         goal: String,
@@ -1570,6 +1688,7 @@ class TpuRouter internal constructor(
         installedApps: List<String> = emptyList(),
         recentTurns: List<RecentTurn> = emptyList(),
         phoneState: PhoneState? = null,
+        canLook: Boolean = true,
     ): RouterPick? {
         val file = resolveModel(ModelPaths.ROUTER) ?: return null
         return withContext(Dispatchers.IO) {
@@ -1580,6 +1699,8 @@ class TpuRouter internal constructor(
                     val shortlistStarted = SystemClock.elapsedRealtime()
                     val shortlist = if (NpuAgentPrompt.isInformationalQuestion(goal)) emptyList() else shortlist(goal, nodes)
                     val shortlistMs = SystemClock.elapsedRealtime() - shortlistStarted
+                    val rankerUs = NativeCore.lastRankerUs
+                    val hasEditable = nodes.any { it.kind == "edit" }
                     val state = PhoneState(
                         foregroundPackage = foregroundPackage,
                         keyboardVisible = phoneState?.keyboardVisible == true,
@@ -1594,24 +1715,27 @@ class TpuRouter internal constructor(
                     )
                     val deltaPrompt = NpuAgentPrompt.deltaPrompt(foregroundPackage, shortlist, history, state, goal)
                     val stepNumber = history.size + 1
+                    val dynamicFormat = NpuAgentPrompt.responseFormat(shortlist, hasEditable = hasEditable, canLook = canLook)
+                    val staticFormat = NpuAgentPrompt.responseFormat()
                     val npuStarted = SystemClock.elapsedRealtime()
                     val raw = generate(
                         file,
                         prompt,
-                        NpuAgentPrompt.responseFormat(),
+                        dynamicFormat,
                         maxOutputTokens = 160,
                         systemPrompt = NpuAgentPrompt.systemPrompt(),
                         continueConversation = true,
                         conversationKey = goal.trim().replace(Regex("\\s+"), " ").lowercase(),
                         stepNumber = stepNumber,
                         deltaPrompt = deltaPrompt,
+                        fallbackResponseFormat = staticFormat,
                     )
                     val npuMs = SystemClock.elapsedRealtime() - npuStarted
                     if (raw != null) lastError = null
                     if (raw == null) {
                         android.util.Log.i(
                             "PixelDriveRouter",
-                            "NPU step=$stepNumber shortlistMs=$shortlistMs npuMs=$npuMs in ${SystemClock.elapsedRealtime() - started} ms nodes=${nodes.size} shortlist=${shortlist.size} foreground=$foregroundPackage promptChars=$lastPromptChars warmReuse=${lastWarmReuse} warmFallbackFresh=${lastWarmFallbackFresh} action=null",
+                            "NPU step=$stepNumber shortlistMs=$shortlistMs rankerUs=$rankerUs native=${NativeCore.isLoaded} npuMs=$npuMs in ${SystemClock.elapsedRealtime() - started} ms nodes=${nodes.size} shortlist=${shortlist.size} foreground=$foregroundPackage promptChars=$lastPromptChars warmReuse=${lastWarmReuse} standbyHit=${lastStandbyHit} dynFallback=${lastDynamicSchemaFallback} warmFallbackFresh=${lastWarmFallbackFresh} action=null",
                         )
                         return@runExclusive null
                     }
@@ -1627,7 +1751,7 @@ class TpuRouter internal constructor(
                     }
                     android.util.Log.i(
                         "PixelDriveRouter",
-                        "NPU step=$stepNumber shortlistMs=$shortlistMs npuMs=$npuMs in ${SystemClock.elapsedRealtime() - started} ms nodes=${nodes.size} shortlist=${shortlist.size} foreground=$foregroundPackage promptChars=$lastPromptChars warmReuse=${lastWarmReuse} warmFallbackFresh=${lastWarmFallbackFresh} note=${lastNote.orEmpty()} action=$parsed raw=${raw.replace('\n', ' ').take(160)}",
+                        "NPU step=$stepNumber shortlistMs=$shortlistMs rankerUs=$rankerUs native=${NativeCore.isLoaded} npuMs=$npuMs in ${SystemClock.elapsedRealtime() - started} ms nodes=${nodes.size} shortlist=${shortlist.size} foreground=$foregroundPackage promptChars=$lastPromptChars warmReuse=${lastWarmReuse} standbyHit=${lastStandbyHit} dynFallback=${lastDynamicSchemaFallback} warmFallbackFresh=${lastWarmFallbackFresh} note=${lastNote.orEmpty()} action=$parsed raw=${raw.replace('\n', ' ').take(160)}",
                     )
                     parsed
                 }
@@ -1685,105 +1809,184 @@ class TpuRouter internal constructor(
         conversationKey: String? = null,
         stepNumber: Int = 1,
         deltaPrompt: String? = null,
-    ): String? = synchronized(lock) {
-        lastWarmReuse = false
-        lastWarmFallbackFresh = false
-        lastPromptChars = 0
-        try {
-            val e = Gemma4SharedEngine.ensureEngine(file, nativeLibraryDir, cacheDir)
-            if (e == null) {
+        fallbackResponseFormat: ResponseFormat? = null,
+    ): String? {
+        // Leaf-lock discipline: ALWAYS acquire/ensure the shared engine OUTSIDE TpuRouter.lock
+        // because Gemma4SharedEngine.beforeRelease invokes releaseRouterEngine() which acquires lock.
+        synchronized(lock) {
+            lastWarmReuse = false
+            lastWarmFallbackFresh = false
+            lastStandbyHit = false
+            lastDynamicSchemaFallback = false
+            lastPromptChars = 0
+        }
+        val e = try {
+            Gemma4SharedEngine.ensureEngine(file, nativeLibraryDir, cacheDir)
+        } catch (err: Throwable) {
+            synchronized(lock) {
                 closeActiveConversationLocked()
+                closeStandbyConversationLocked()
+                warmTracker.onResetRequested("engine_unavailable")
+                lastError = "${err.javaClass.simpleName}: ${err.message}"
+            }
+            return null
+        }
+        if (e == null) {
+            synchronized(lock) {
+                closeActiveConversationLocked()
+                closeStandbyConversationLocked()
                 warmTracker.onResetRequested("engine_unavailable")
                 lastError = Gemma4SharedEngine.lastError ?: "Gemma 4 E2B engine unavailable"
-                android.util.Log.w(
-                    "PixelDriveRouter",
-                    "Gemma 4 E2B NPU engine unavailable: ${Gemma4SharedEngine.summary()} error=$lastError",
-                )
-                return null
             }
-            val warm = continueConversation && conversationKey != null
-            var reuse = false
-            if (warm) {
-                val decision = warmTracker.decide(conversationKey, stepNumber)
-                reuse = decision.reuse && activeConversation != null &&
-                    activeConversationPath == file.absolutePath && activeConversationSystem == systemPrompt
-                if (reuse) {
-                    val deltaTurn = NpuAgentPrompt.turnPrompt(useWarmReuse = true, fullPrompt = prompt, deltaPrompt = deltaPrompt)
-                    val usedTokens = runCatching { activeConversation?.getTokenCount() ?: 0 }.getOrDefault(0)
-                    // Conservative char-to-token estimate (~3 chars/token) + max output headroom.
-                    val estimatedTurnTokens = (deltaTurn.length / 3) + (maxOutputTokens ?: 160) + 64
-                    if (usedTokens > 0 && usedTokens + estimatedTurnTokens >= Gemma4SharedEngine.MAX_NUM_TOKENS) {
-                        android.util.Log.i(
-                            "PixelDriveRouter",
-                            "Warm conversation budget nearly full ($usedTokens + ~$estimatedTurnTokens >= ${Gemma4SharedEngine.MAX_NUM_TOKENS}); resetting proactively",
-                        )
-                        warmTracker.onResetRequested("token_budget")
-                        closeActiveConversationLocked()
-                        reuse = false
-                    }
-                } else {
-                    if (decision.reuse) warmTracker.onResetRequested("stale_conversation")
-                    closeActiveConversationLocked()
-                }
-            } else {
-                closeActiveConversationLocked()
-                warmTracker.onResetRequested("ephemeral")
-            }
-            if (reuse) {
-                try {
-                    val turn = NpuAgentPrompt.turnPrompt(useWarmReuse = true, fullPrompt = prompt, deltaPrompt = deltaPrompt)
-                    lastPromptChars = turn.length
-                    val text = sendConversationLocked(activeConversation!!, turn, responseFormat)
-                    lastWarmReuse = true
-                    warmTracker.markReused()
-                    return text
-                } catch (e: Throwable) {
-                    closeActiveConversationLocked()
-                    warmTracker.onReuseFailure()
-                    lastError = "${e.javaClass.simpleName}: ${e.message}"
-                    android.util.Log.w(
-                        "PixelDriveRouter",
-                        "Gemma 4 E2B warm conversation reuse failed; retrying fresh conversation: ${e.javaClass.simpleName}: ${e.message}",
-                        e,
-                    )
-                    lastWarmFallbackFresh = true
-                }
-            }
-            val conversation = e.createConversation(
-                ConversationConfig(
-                    systemInstruction = systemPrompt?.let { Contents.of(Content.Text(it)) },
-                    enableResponseFormat = responseFormat != null,
-                    maxOutputToken = maxOutputTokens,
-                    // Gemma 4 E2B can emit thinking; disable it for fast screen actions.
-                    thinkingConfig = ThinkingConfig(enableThinking = false),
-                    samplerConfig = SamplerConfig(topK = 1, topP = 1.0, temperature = 0.0),
-                )
-            )
-            val ephemeral = !warm
-            if (warm) {
-                activeConversation = conversation
-                activeConversationPath = file.absolutePath
-                activeConversationSystem = systemPrompt
-                warmTracker.markConversation(conversationKey)
-            }
-            // Fresh conversation (first step or warm fallback) always gets the full prompt.
-            val turn = NpuAgentPrompt.turnPrompt(useWarmReuse = false, fullPrompt = prompt, deltaPrompt = deltaPrompt)
-            lastPromptChars = turn.length
-            try {
-                return sendConversationLocked(conversation, turn, responseFormat)
-            } finally {
-                if (ephemeral) runCatching { conversation.close() }
-            }
-        } catch (e: Throwable) {
-            closeActiveConversationLocked()
-            warmTracker.onError()
-            lastError = "${e.javaClass.simpleName}: ${e.message}"
             android.util.Log.w(
                 "PixelDriveRouter",
-                "Gemma 4 E2B NPU generate failed; warm conversation reset: ${e.javaClass.simpleName}: ${e.message}",
-                e,
+                "Gemma 4 E2B NPU engine unavailable: ${Gemma4SharedEngine.summary()} error=$lastError",
             )
-            null
+            return null
+        }
+        return synchronized(lock) {
+            try {
+                val warm = continueConversation && conversationKey != null
+                var reuse = false
+                if (warm) {
+                    val decision = warmTracker.decide(conversationKey, stepNumber)
+                    reuse = decision.reuse && activeConversation != null &&
+                        activeConversationPath == file.absolutePath && activeConversationSystem == systemPrompt
+                    if (reuse) {
+                        val deltaTurn = NpuAgentPrompt.turnPrompt(useWarmReuse = true, fullPrompt = prompt, deltaPrompt = deltaPrompt)
+                        val usedTokens = runCatching { activeConversation?.getTokenCount() ?: 0 }.getOrDefault(0)
+                        // Conservative char-to-token estimate (~3 chars/token) + max output headroom.
+                        val estimatedTurnTokens = (deltaTurn.length / 3) + (maxOutputTokens ?: 160) + 64
+                        if (usedTokens > 0 && usedTokens + estimatedTurnTokens >= Gemma4SharedEngine.MAX_NUM_TOKENS) {
+                            android.util.Log.i(
+                                "PixelDriveRouter",
+                                "Warm conversation budget nearly full ($usedTokens + ~$estimatedTurnTokens >= ${Gemma4SharedEngine.MAX_NUM_TOKENS}); resetting proactively",
+                            )
+                            warmTracker.onResetRequested("token_budget")
+                            closeActiveConversationLocked()
+                            reuse = false
+                        }
+                    } else {
+                        if (decision.reuse) warmTracker.onResetRequested("stale_conversation")
+                        closeActiveConversationLocked()
+                    }
+                } else {
+                    closeActiveConversationLocked()
+                    warmTracker.onResetRequested("ephemeral")
+                }
+                if (reuse) {
+                    try {
+                        val turn = NpuAgentPrompt.turnPrompt(useWarmReuse = true, fullPrompt = prompt, deltaPrompt = deltaPrompt)
+                        lastPromptChars = turn.length
+                        val text = sendWithSchemaFallbackLocked(activeConversation!!, turn, responseFormat, fallbackResponseFormat)
+                        lastWarmReuse = true
+                        warmTracker.markReused()
+                        return text
+                    } catch (err: Throwable) {
+                        closeActiveConversationLocked()
+                        warmTracker.onReuseFailure()
+                        lastError = "${err.javaClass.simpleName}: ${err.message}"
+                        android.util.Log.w(
+                            "PixelDriveRouter",
+                            "Gemma 4 E2B warm conversation reuse failed; retrying fresh conversation: ${err.javaClass.simpleName}: ${err.message}",
+                            err,
+                        )
+                        lastWarmFallbackFresh = true
+                    }
+                }
+                fun newConversation(): Conversation = e.createConversation(
+                    ConversationConfig(
+                        systemInstruction = systemPrompt?.let { Contents.of(Content.Text(it)) },
+                        enableResponseFormat = responseFormat != null || fallbackResponseFormat != null,
+                        maxOutputToken = maxOutputTokens,
+                        // Gemma 4 E2B can emit thinking; disable it for fast screen actions.
+                        thinkingConfig = ThinkingConfig(enableThinking = false),
+                        samplerConfig = SamplerConfig(topK = 1, topP = 1.0, temperature = 0.0),
+                    )
+                )
+                val conversation = if (warm) {
+                    val (claimed, stale) = standbySlot.claim(file.absolutePath, systemPrompt)
+                    if (stale != null) runCatching { stale.close() }
+                    if (claimed != null) {
+                        lastStandbyHit = true
+                        claimed
+                    } else {
+                        newConversation()
+                    }
+                } else {
+                    newConversation()
+                }
+                val ephemeral = !warm
+                if (warm) {
+                    activeConversation = conversation
+                    activeConversationPath = file.absolutePath
+                    activeConversationSystem = systemPrompt
+                    warmTracker.markConversation(conversationKey)
+                }
+                // Fresh conversation (first step or warm fallback) always gets the full prompt.
+                val turn = NpuAgentPrompt.turnPrompt(useWarmReuse = false, fullPrompt = prompt, deltaPrompt = deltaPrompt)
+                lastPromptChars = turn.length
+                try {
+                    return try {
+                        sendConversationLocked(conversation, turn, responseFormat)
+                    } catch (schemaErr: Throwable) {
+                        if (fallbackResponseFormat == null || fallbackResponseFormat === responseFormat) throw schemaErr
+                        android.util.Log.w(
+                            "PixelDriveRouter",
+                            "Dynamic schema rejected by LiteRT-LM; retrying fresh conversation with static schema: ${schemaErr.javaClass.simpleName}: ${schemaErr.message}",
+                        )
+                        lastDynamicSchemaFallback = true
+                        if (warm) {
+                            closeActiveConversationLocked()
+                        } else {
+                            runCatching { conversation.close() }
+                        }
+                        val retryConv = newConversation()
+                        if (warm) {
+                            activeConversation = retryConv
+                            activeConversationPath = file.absolutePath
+                            activeConversationSystem = systemPrompt
+                            warmTracker.markConversation(conversationKey)
+                        }
+                        try {
+                            sendConversationLocked(retryConv, turn, fallbackResponseFormat)
+                        } finally {
+                            if (ephemeral) runCatching { retryConv.close() }
+                        }
+                    }
+                } finally {
+                    if (ephemeral && !lastDynamicSchemaFallback) runCatching { conversation.close() }
+                }
+            } catch (err: Throwable) {
+                closeActiveConversationLocked()
+                warmTracker.onError()
+                lastError = "${err.javaClass.simpleName}: ${err.message}"
+                android.util.Log.w(
+                    "PixelDriveRouter",
+                    "Gemma 4 E2B NPU generate failed; warm conversation reset: ${err.javaClass.simpleName}: ${err.message}",
+                    err,
+                )
+                null
+            }
+        }
+    }
+
+    private fun sendWithSchemaFallbackLocked(
+        conversation: Conversation,
+        prompt: String,
+        responseFormat: ResponseFormat?,
+        fallbackResponseFormat: ResponseFormat?,
+    ): String {
+        return try {
+            sendConversationLocked(conversation, prompt, responseFormat)
+        } catch (e: Throwable) {
+            if (fallbackResponseFormat == null || fallbackResponseFormat === responseFormat) throw e
+            android.util.Log.w(
+                "PixelDriveRouter",
+                "Dynamic schema rejected by LiteRT-LM; falling back to static schema: ${e.javaClass.simpleName}: ${e.message}",
+            )
+            lastDynamicSchemaFallback = true
+            sendConversationLocked(conversation, prompt, fallbackResponseFormat)
         }
     }
 
@@ -1810,16 +2013,72 @@ class TpuRouter internal constructor(
         if (old != null) runCatching { old.close() }
     }
 
-    /** Drop the multi-step Gemma 4 E2B conversation; call at the start of each new goal. */
-    fun resetAgentConversation() = synchronized(lock) {
+    private fun closeStandbyConversationLocked() {
+        standbySlot.clear()?.let { runCatching { it.close() } }
+    }
+
+    /** Drop the active multi-step conversation; leaves standby ready for the next goal unless [dropStandby]. */
+    fun resetAgentConversation(dropStandby: Boolean = false) = synchronized(lock) {
         closeActiveConversationLocked()
+        if (dropStandby) closeStandbyConversationLocked()
         warmTracker.onResetRequested("new_goal")
     }
 
     /** Conversation-only cleanup: [Gemma4SharedEngine] and residency own engine lifetime. */
     private fun releaseRouterEngineLocked() {
         closeActiveConversationLocked()
+        closeStandbyConversationLocked()
         warmTracker.onResetRequested("engine_release")
+    }
+
+    /**
+     * Pre-creates a single standby NPU Conversation with systemPrompt() right after
+     * engine warm-up or goal completion so Step 1 of the next voice command avoids
+     * cold Conversation creation. Always runs under [BusTask.TPU_ROUTER].
+     */
+    fun warmStandbyConversation(): Boolean {
+        if (closed) return false
+        val file = resolveModel(ModelPaths.ROUTER) ?: return false
+        if (!AgentModels.initialized) return false
+        if (AgentModels.residency.acquire(ModelSlot.NPU_AGENT) == null) return false
+        return try {
+            AgentModels.scheduler.runExclusive(BusTask.TPU_ROUTER) {
+                if (closed) return@runExclusive false
+                val sys = NpuAgentPrompt.systemPrompt()
+                if (synchronized(lock) { standbySlot.matches(file.absolutePath, sys) }) {
+                    return@runExclusive true
+                }
+                // Always call ensureEngine OUTSIDE TpuRouter.lock to avoid AB-BA deadlock.
+                val e = Gemma4SharedEngine.ensureEngine(file, nativeLibraryDir, cacheDir) ?: return@runExclusive false
+                synchronized(lock) {
+                    if (closed) return@runExclusive false
+                    if (standbySlot.matches(file.absolutePath, sys)) return@runExclusive true
+                    // Keep only one resident conversation at a time after a goal finishes.
+                    closeActiveConversationLocked()
+                    val started = SystemClock.elapsedRealtime()
+                    val conv = e.createConversation(
+                        ConversationConfig(
+                            systemInstruction = Contents.of(Content.Text(sys)),
+                            enableResponseFormat = true,
+                            maxOutputToken = 160,
+                            thinkingConfig = ThinkingConfig(enableThinking = false),
+                            samplerConfig = SamplerConfig(topK = 1, topP = 1.0, temperature = 0.0),
+                        )
+                    )
+                    standbySlot.store(file.absolutePath, sys, conv)?.let { runCatching { it.close() } }
+                    android.util.Log.i(
+                        "PixelDriveRouter",
+                        "Standby NPU conversation pre-warmed in ${SystemClock.elapsedRealtime() - started} ms",
+                    )
+                    true
+                }
+            }
+        } catch (e: Throwable) {
+            android.util.Log.w("PixelDriveRouter", "Standby NPU conversation pre-warm failed: ${e.javaClass.simpleName}: ${e.message}")
+            false
+        } finally {
+            AgentModels.residency.release(ModelSlot.NPU_AGENT)
+        }
     }
 
     /**
@@ -1832,30 +2091,32 @@ class TpuRouter internal constructor(
         val file = resolveModel(ModelPaths.ROUTER) ?: return false
         if (!AgentModels.initialized) return false
         if (AgentModels.residency.acquire(ModelSlot.NPU_AGENT) == null) return false
-        return try {
+        val loaded = try {
             AgentModels.scheduler.runExclusive(BusTask.TPU_ROUTER) {
-                synchronized(lock) {
-                    if (closed) return@runExclusive false
-                    if (Gemma4SharedEngine.isLoaded(file)) return@runExclusive true
-                    val started = SystemClock.elapsedRealtime()
-                    Gemma4SharedEngine.ensureEngine(file, nativeLibraryDir, cacheDir) ?: run {
-                        lastError = Gemma4SharedEngine.lastError
-                        return@runExclusive false
-                    }
-                    android.util.Log.i(
-                        "PixelDriveRouter",
-                        "Gemma 4 E2B NPU pre-warm ready ${Gemma4SharedEngine.summary()} elapsedMs=${SystemClock.elapsedRealtime() - started}",
-                    )
-                    true
+                if (closed) return@runExclusive false
+                if (Gemma4SharedEngine.isLoaded(file)) return@runExclusive true
+                val started = SystemClock.elapsedRealtime()
+                // Always call ensureEngine OUTSIDE TpuRouter.lock to avoid AB-BA deadlock.
+                val engine = Gemma4SharedEngine.ensureEngine(file, nativeLibraryDir, cacheDir)
+                if (engine == null) {
+                    synchronized(lock) { lastError = Gemma4SharedEngine.lastError }
+                    return@runExclusive false
                 }
+                android.util.Log.i(
+                    "PixelDriveRouter",
+                    "Gemma 4 E2B NPU pre-warm ready ${Gemma4SharedEngine.summary()} elapsedMs=${SystemClock.elapsedRealtime() - started}",
+                )
+                true
             }
         } catch (e: Throwable) {
-            lastError = "${e.javaClass.simpleName}: ${e.message}"
+            synchronized(lock) { lastError = "${e.javaClass.simpleName}: ${e.message}" }
             android.util.Log.w("PixelDriveRouter", "Gemma 4 E2B NPU pre-warm failed: ${e.javaClass.simpleName}: ${e.message}")
             false
         } finally {
             AgentModels.residency.release(ModelSlot.NPU_AGENT)
         }
+        if (loaded) warmStandbyConversation()
+        return loaded
     }
 
     /** Warms EmbeddingGemma on NPU in the background so semantic switch fast paths run warm. */
@@ -1878,6 +2139,7 @@ class TpuRouter internal constructor(
 
     override fun close() {
         closed = true
+        Gemma4SharedEngine.unregisterBeforeRelease(this)
         releaseNative()
         AgentModels.nativeHooks.unbind(ModelSlot.NPU_AGENT, this)
         AgentModels.nativeHooks.unbind(ModelSlot.EMBEDDING_GEMMA, this)
@@ -1887,6 +2149,28 @@ class TpuRouter internal constructor(
 
     companion object {
         private const val MAX_UNCACHED_EMBEDDINGS = 4
+
+        /**
+         * Ensures key affordances (edit, switch, search, send, delete, camera controls)
+         * from [allNodes] stay inside [top] (up to [limit]) by replacing lowest-ranked
+         * non-key entries from the tail. Shared by the native fast path and JVM tests.
+         */
+        internal fun retainKeyAffordances(
+            top: MutableList<PickNode>,
+            allNodes: List<PickNode>,
+            limit: Int,
+        ) {
+            if (limit <= 0) return
+            for (node in allNodes) {
+                if (!SemanticShortlist.isKeyAffordance(node) || top.any { it.index == node.index }) continue
+                if (top.size < limit) {
+                    top.add(node)
+                } else {
+                    val drop = top.indexOfLast { !SemanticShortlist.isKeyAffordance(it) }
+                    if (drop >= 0) top[drop] = node
+                }
+            }
+        }
 
         private const val DISTILL_SCHEMA = """{"type":"object","properties":{"canonical_intent":{"type":"string"},"intent_templates":{"type":"array","items":{"type":"string"}},"param_schema":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"type":{"type":"string"},"required":{"type":"boolean"},"default":{"type":"string"},"description":{"type":"string"}},"required":["name","type"]}}}}"""
 

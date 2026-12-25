@@ -32,6 +32,7 @@ import com.pixeldrive.agent.agent.skill.TrajectoryStep
 import com.pixeldrive.agent.agent.skill.UiNode
 import com.pixeldrive.agent.agent.skill.UiSnapshot
 import com.pixeldrive.agent.agent.skill.VerifiedTrajectory
+import com.pixeldrive.agent.nativecore.NativeCore
 import com.pixeldrive.agent.system.AgentOverlay
 import com.pixeldrive.agent.system.PixelDriveEditor
 import com.pixeldrive.agent.system.PixelDriveWindows
@@ -195,6 +196,8 @@ class AgentRuntime(
     private val silence = SilenceTracker(AgentSettings.quietTimeoutSeconds(ax) * 1000L)
     private val kwsCooldown = BlindAppPolicy.KwsCooldown(600L)
     private val frameGate = FrameDiffGate()
+    private var lastVisionGray: ByteArray? = null
+    private val policyEngine by lazy { CandidatePolicyEngine(ax) }
     private val main = android.os.Handler(Looper.getMainLooper())
 
     private var processJob: Job? = null
@@ -258,8 +261,8 @@ class AgentRuntime(
             if (!running) return@launch
             val started = SystemClock.elapsedRealtime()
             val ok = runCatching { router.warmAgentEngine() }.getOrDefault(false)
-            if (ok) Log.i(TAG, "NPU pre-warm ready in ${SystemClock.elapsedRealtime() - started} ms (background)")
-            else Log.i(TAG, "NPU pre-warm skipped in ${SystemClock.elapsedRealtime() - started} ms")
+            if (ok) Log.i(TAG, "NPU pre-warm ready in ${SystemClock.elapsedRealtime() - started} ms (background) nativeCoreLoaded=${NativeCore.isLoaded}")
+            else Log.i(TAG, "NPU pre-warm skipped in ${SystemClock.elapsedRealtime() - started} ms nativeCoreLoaded=${NativeCore.isLoaded}")
             if (!running) return@launch
             val embedStarted = SystemClock.elapsedRealtime()
             val embedOk = runCatching { router.warmEmbeddingEngine() }.getOrDefault(false)
@@ -313,6 +316,7 @@ class AgentRuntime(
         recentTurns.clear()
         currentGoal = ""
         currentForeground = null
+        lastVisionGray = null
         speculativeSnapshots.clear()
         cancelInFlight()
         silenceJob?.cancel()
@@ -320,6 +324,7 @@ class AgentRuntime(
         voice?.stop()
         // Free idle native model memory now, then close the engines that own it.
         runCatching { AgentModels.residency.unloadAll() }
+        runCatching { policyEngine.close() }
         runCatching { npuVision.close() }
         runCatching { router.close() }
         runCatching { voice?.close() }
@@ -1142,7 +1147,7 @@ class AgentRuntime(
 
         suspend fun executeLook(summary: String): LookOutcome {
             if (!visionAvailable()) return LookOutcome.Failed("vision unavailable")
-            val frame = awaitSettledFrame() ?: return LookOutcome.Failed("no screen frame")
+            val frame = awaitSettledFrame(maxEdge = LiteRtVisionEngine.SOM_MAX_IMAGE_EDGE) ?: return LookOutcome.Failed("no screen frame")
             val snapshot = withContext(Dispatchers.IO) { runCatching { ax.snapshot() }.getOrNull() }
             if (snapshot == null || SecurityGuardrails.isDeniedPackage(snapshot.packageName) || ax.isForegroundDenied()) {
                 frame.bitmap.recycle()
@@ -1255,9 +1260,9 @@ class AgentRuntime(
             val nodes = if (informational) emptyList() else awaitNpuNodes(NpuAgentPrompt.MAX_ELEMENTS)
             val screenSignature = screenSignatureOf(fgNow ?: lastForeground, nodes)
             if (initialScreenSig == null) initialScreenSig = screenSignature
-            val screenHash = screenSignature.hashCode().toString()
+            val screenHash = java.lang.Long.toUnsignedString(NativeCore.screenHash(fgNow ?: lastForeground, nodes), 16)
             if (steps > 0 && AgentLoopPolicy.detectScreenCycle(visitedScreenHashes, screenHash) && !switchFlipped) {
-                Log.i(TAG, "Screen-hash cycle guard stopped loop at step=$steps hash=$screenHash")
+                Log.i(TAG, "Screen-hash cycle guard stopped loop at step=$steps hash=$screenHash screenDiffUs=${NativeCore.lastScreenDiffUs}")
                 finish(token, false, "No progress on screen.", badge())
                 return
             }
@@ -1275,11 +1280,22 @@ class AgentRuntime(
             )
             val unclearSingleWord = steps == 0 && history.isEmpty() && !informational &&
                 NpuAgentPrompt.isUnclearSingleWord(text, nodes, installed)
-            val pick = if (unclearSingleWord) {
-                RouterPick.Ask("What do you mean?")
-            } else {
-                router.agentStep(
+            val canLookNow = visionAvailable() && AgentLoopPolicy.canLook(lookCount)
+            val policyDecision = if (!informational && !unclearSingleWord && policyEngine.isAvailable && nodes.isNotEmpty()) {
+                policyEngine.decide(text, lastForeground, nodes, history)
+            } else null
+            val pick = when {
+                unclearSingleWord -> RouterPick.Ask("What do you mean?")
+                policyDecision != null -> {
+                    Log.i(
+                        TAG,
+                        "policyHit=true opConf=${policyDecision.operationConfidence} targetConf=${policyDecision.targetConfidence} ms=${policyDecision.latencyMs} pick=${policyDecision.pick}",
+                    )
+                    policyDecision.pick
+                }
+                else -> router.agentStep(
                     text, lastForeground, nodes, history, installed, recentTurns.toList(), phoneState,
+                    canLook = canLookNow,
                 )
             }
             if (!unclearSingleWord && !router.lastNote.isNullOrBlank()) {
@@ -1289,7 +1305,7 @@ class AgentRuntime(
                 TAG,
                 "NPU step=${steps + 1} pick=$pick nodes=${nodes.size} error=${router.lastError()} foreground=$lastForeground" +
                     if (unclearSingleWord) " unclearSingleWord=true"
-                    else " promptChars=${router.lastPromptChars} warmReuse=${router.lastWarmReuse} textLen=${phoneState.visibleText?.length ?: 0} note=${workingNote.orEmpty()} incident=${activeIncident.orEmpty()}",
+                    else " promptChars=${router.lastPromptChars} warmReuse=${router.lastWarmReuse} standbyHit=${router.lastStandbyHit} dynFallback=${router.lastDynamicSchemaFallback} rankerUs=${NativeCore.lastRankerUs} screenDiffUs=${NativeCore.lastScreenDiffUs} nativeCore=${NativeCore.isLoaded} textLen=${phoneState.visibleText?.length ?: 0} note=${workingNote.orEmpty()} incident=${activeIncident.orEmpty()}",
             )
             if (!kotlinx.coroutines.currentCoroutineContext().isActive || !takeover.isCurrent(token)) return
             if (pick == null) {
@@ -1502,20 +1518,18 @@ class AgentRuntime(
                         resetNoProgress()
                     }
                     val preTitle = phoneState.screenTitle
-                    val preHasEdit = nodes.any { it.kind == "edit" }
                     val postTitle = if (changed) runCatching { ax.screenTitle() }.getOrNull() else preTitle
-                    val postHasEdit = postNodes.any { it.kind == "edit" }
-                    val effect = AgentLoopPolicy.formatTransitionEffect(
+                    val effect = NativeCore.transitionSummary(
                         changed = changed,
                         switchChange = switchChange,
                         repeatedTap = false,
                         beforeTitle = preTitle,
                         afterTitle = postTitle,
-                        beforeHasEdit = preHasEdit,
-                        afterHasEdit = postHasEdit,
+                        beforeNodes = nodes,
+                        afterNodes = postNodes,
                     )
                     history.add("$steps. tap [${node.index}] $tapLabel -> ok ($effect)")
-                    Log.i(TAG, "NPU tap [${node.index}] '$tapLabel' method=$tapMethod -> ok ($effect) in ${SystemClock.elapsedRealtime() - started} ms")
+                    Log.i(TAG, "NPU tap [${node.index}] '$tapLabel' method=$tapMethod screenDiffUs=${NativeCore.lastScreenDiffUs} -> ok ($effect) in ${SystemClock.elapsedRealtime() - started} ms")
                     if (isSwitchTap && AgentLoopPolicy.isToggleSatisfied(text, switchChange)) {
                         Log.i(TAG, "Auto-finished verified single toggle '$tapLabel' ($switchChange) in ${SystemClock.elapsedRealtime() - started} ms")
                         finish(token, true, "Done", badge())
@@ -1900,7 +1914,7 @@ class AgentRuntime(
             finish(token, false, "Could not find \"$target\" on this screen.", "")
             return
         }
-        val frame = awaitSettledFrame()
+        val frame = awaitSettledFrame(maxEdge = LiteRtVisionEngine.SOM_MAX_IMAGE_EDGE)
         if (frame == null) {
             finish(token, false, failureMessageForCapture(), "")
             return
@@ -2682,7 +2696,13 @@ class AgentRuntime(
         val startPackage = ax.foregroundPackage()
         for (stepIndex in 0 until MAX_VLM_STEPS) {
             if (!kotlinx.coroutines.currentCoroutineContext().isActive || !takeover.isCurrent(token)) return
-            val frame = awaitSettledFrame() ?: run {
+            val frame = awaitSettledFrame(
+                maxEdge = if (ScreenQuestionClassifier.requiresScreenshot(goal)) {
+                    LiteRtVisionEngine.DEFAULT_MAX_IMAGE_EDGE
+                } else {
+                    LiteRtVisionEngine.SOM_MAX_IMAGE_EDGE
+                },
+            ) ?: run {
                 finish(token, false, failureMessageForCapture(), "")
                 return
             }
@@ -2824,7 +2844,7 @@ class AgentRuntime(
             val reply = generated?.trim()
             Log.i(
                 TAG,
-                "VLM ${SystemClock.elapsedRealtime() - started} ms engine=Gemma4-E2B-NPU ${npuVision.backendSummary()} prompt=${prompt.length} generated=${generated?.take(100)} reply=${reply?.take(140)}",
+                "VLM ${SystemClock.elapsedRealtime() - started} ms engine=Gemma4-E2B-NPU standbyHit=${npuVision.lastVisionStandbyHit} ${npuVision.backendSummary()} prompt=${prompt.length} generated=${generated?.take(100)} reply=${reply?.take(140)}",
             )
             reply
         }
@@ -2978,7 +2998,7 @@ class AgentRuntime(
         return shot
     }
 
-    private suspend fun awaitSettledFrame(): CapturedFrame? {
+    private suspend fun awaitSettledFrame(maxEdge: Int = LiteRtVisionEngine.DEFAULT_MAX_IMAGE_EDGE): CapturedFrame? {
         suspend fun captureOnce(): Pair<Bitmap, CaptureState>? {
             val geometry = ax.currentGeometry()
             var pkg = ax.foregroundPackage()
@@ -3005,15 +3025,39 @@ class AgentRuntime(
             val pair = withContext(Dispatchers.IO) { captureOnce() } ?: return null
             val current = pair.first
             val state = pair.second
-            // On-demand accessibility screenshots are rate-limited, so take exactly one frame per step.
-            frameGate.submit(graySample(current))
-            frameGate.reset()
             val longEdge = maxOf(current.width, current.height)
-            if (longEdge <= 768) return CapturedFrame(current, state)
-            val scale = 768f / longEdge
-            val scaled = Bitmap.createScaledBitmap(current, (current.width * scale).toInt().coerceAtLeast(1),
-                (current.height * scale).toInt().coerceAtLeast(1), true)
-            current.recycle()
+            val dstW = if (longEdge <= maxEdge) current.width else (current.width * maxEdge.toFloat() / longEdge).toInt().coerceAtLeast(1)
+            val dstH = if (longEdge <= maxEdge) current.height else (current.height * maxEdge.toFloat() / longEdge).toInt().coerceAtLeast(1)
+            val prepStartNs = System.nanoTime()
+            val gray = ByteArray(NativeCore.LUMA_SIZE)
+            var nativeUsed = false
+            val scaled: Bitmap = if (NativeCore.isLoaded && current.config == Bitmap.Config.ARGB_8888) {
+                val dst = Bitmap.createBitmap(dstW, dstH, Bitmap.Config.ARGB_8888)
+                nativeUsed = NativeCore.downscaleAndLuma(current, dst, gray)
+                if (nativeUsed) {
+                    current.recycle()
+                    dst
+                } else {
+                    dst.recycle()
+                    val fallback = if (longEdge <= maxEdge) current else Bitmap.createScaledBitmap(current, dstW, dstH, true).also { current.recycle() }
+                    val fallbackGray = graySample(fallback)
+                    fallbackGray.copyInto(gray, 0, 0, minOf(gray.size, fallbackGray.size))
+                    fallback
+                }
+            } else {
+                val fallback = if (longEdge <= maxEdge) current else Bitmap.createScaledBitmap(current, dstW, dstH, true).also { current.recycle() }
+                val fallbackGray = graySample(fallback)
+                fallbackGray.copyInto(gray, 0, 0, minOf(gray.size, fallbackGray.size))
+                fallback
+            }
+            // On-demand accessibility screenshots are rate-limited, so take exactly one frame per step.
+            val prevGray = lastVisionGray
+            val mae = if (prevGray != null && prevGray.size == gray.size) NativeCore.frameDiffMae(prevGray, gray) else 0f
+            lastVisionGray = gray
+            frameGate.submit(gray)
+            frameGate.reset()
+            val prepMs = (System.nanoTime() - prepStartNs) / 1_000_000.0
+            Log.i(TAG, "vision_prep native=$nativeUsed ms=${String.format(java.util.Locale.US, "%.2f", prepMs)} mae=${String.format(java.util.Locale.US, "%.2f", mae)} src=${state.geometry.width}x${state.geometry.height} dst=${scaled.width}x${scaled.height}")
             return CapturedFrame(scaled, state)
         } finally {
             overlay.setHiddenForCapture(false)
@@ -3258,6 +3302,14 @@ class AgentRuntime(
             voice?.setExplicitVoiceSession(false)
             voice?.abandonCommandAudioFocus()
             voice?.stop()
+        }
+        if (running && router.hasRouterModel) {
+            scope.launch(Dispatchers.IO) {
+                delay(120L)
+                if (running && processJob?.isActive != true) {
+                    runCatching { router.warmStandbyConversation() }
+                }
+            }
         }
     }
 

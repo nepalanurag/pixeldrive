@@ -6,6 +6,7 @@ import kotlin.concurrent.withLock
 enum class ModelSlot(val label: String, val vlm: Boolean = false) {
     KWS("Keyword spotter"),
     EMBEDDING_GEMMA("EmbeddingGemma-300m"),
+    UI_POLICY("Laya-Android-322M"),
     NPU_AGENT("Gemma-4-E2B-NPU"),
     /** Compatibility alias only; production residency uses the single shared NPU_AGENT slot. */
     NPU_VISION("Gemma-4-E2B-Vision (shared)", vlm = true),

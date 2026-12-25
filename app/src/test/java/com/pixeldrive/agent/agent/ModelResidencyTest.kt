@@ -30,7 +30,7 @@ class ModelResidencyTest {
         ModelResidencyManager(specs, budgetMb * mb, clock, loader)
 
     @Test fun modelSlotsAreNpuAndKwsOnly() {
-        assertEquals(setOf("KWS", "EMBEDDING_GEMMA", "NPU_AGENT", "NPU_VISION"), ModelSlot.values().map { it.name }.toSet())
+        assertEquals(setOf("KWS", "EMBEDDING_GEMMA", "UI_POLICY", "NPU_AGENT", "NPU_VISION"), ModelSlot.values().map { it.name }.toSet())
         val spec = ModelSpec(ModelSlot.NPU_VISION, "x", 1)
         assertEquals(90_000L, spec.idleUnloadMs)
         assertTrue(ModelSlot.NPU_VISION.vlm)

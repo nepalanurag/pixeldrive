@@ -151,7 +151,10 @@ class LiteRtVisionEngine(private val context: Context) : AutoCloseable {
     private val templateLock = Any()
     private var warmTemplate: Conversation? = null
     private var warmTemplateKey: String? = null
+    private val standbySlot = StandbyConversationSlot<Conversation>()
     private val warmCache = WarmVisionCacheTracker()
+    @Volatile var lastVisionStandbyHit: Boolean = false
+        private set
     @Volatile private var abortRequested = false
     private val nativeLibraryDir: String = context.applicationInfo.nativeLibraryDir ?: ""
 
@@ -204,8 +207,11 @@ class LiteRtVisionEngine(private val context: Context) : AutoCloseable {
                     }
                 val generation = Gemma4SharedEngine.generation
                 val goal = TASK_LINE.find(prompt)?.groupValues?.getOrNull(1).orEmpty()
-                val marks = SetOfMarks.select(snapshot, goal)
-                val edge = maxImageEdge.coerceIn(MIN_IMAGE_EDGE, MAX_IMAGE_EDGE)
+                val isQuestion = prompt.contains("Task type: question", ignoreCase = true)
+                val marks = if (isQuestion) emptyList() else SetOfMarks.select(snapshot, goal)
+                val defaultEdge = if (marks.isNotEmpty()) SOM_MAX_IMAGE_EDGE else DEFAULT_MAX_IMAGE_EDGE
+                val edge = (if (customMaxImageEdge > 0) customMaxImageEdge else defaultEdge)
+                    .coerceIn(MIN_IMAGE_EDGE, MAX_IMAGE_EDGE)
                 val imageBytes = screenshot?.let { prepareImageJpeg(it, marks, edge) }
                 val (rawStaticSystem, rawDynamicTurn) = splitPromptForCache(prompt)
                 val staticSystem = NpuAgentPrompt.sanitizeForModel(rawStaticSystem)
@@ -218,9 +224,6 @@ class LiteRtVisionEngine(private val context: Context) : AutoCloseable {
                 }
 
                 val started = SystemClock.elapsedRealtime()
-                // Tensor G6's LiteRT NPU Compiled Model backend returns UNIMPLEMENTED on
-                // Conversation.clone() in litertlm-android 0.20.1, so skip template prefill
-                // on NPU to avoid wasting ~2 s per cold look call.
                 val npuBackend = Gemma4SharedEngine.backendName == "NPU"
                 val allowClone = maxTokens == DEFAULT_MAX_OUTPUT_TOKENS && !npuBackend
                 var cacheMode = if (npuBackend) "direct_npu" else "fallback"
@@ -228,6 +231,14 @@ class LiteRtVisionEngine(private val context: Context) : AutoCloseable {
                 var prefixTokens = -1
                 var totalTokens = -1
                 var extracted: String? = null
+                lastVisionStandbyHit = false
+
+                val dynamicFormat = when {
+                    isQuestion -> questionResponseFormat()
+                    marks.isNotEmpty() -> markedResponseFormat(marks.size)
+                    else -> responseFormat()
+                }
+                val staticFormat = responseFormat()
 
                 val cloneAttempt = if (allowClone) {
                     acquireClonedConversation(e, staticSystem, cacheKey)
@@ -256,32 +267,63 @@ class LiteRtVisionEngine(private val context: Context) : AutoCloseable {
 
                 if (extracted == null && !abortRequested) {
                     cacheMode = if (npuBackend) "direct_npu" else "fallback"
-                    val fresh = e.createConversation(
-                        ConversationConfig(
-                            systemInstruction = Contents.of(Content.Text(staticSystem)),
-                            enableResponseFormat = true,
-                            maxOutputToken = maxTokens,
-                            // Gemma 4 E2B can emit thinking blocks; disable them for screen grounding.
-                            thinkingConfig = ThinkingConfig(enableThinking = false),
-                            samplerConfig = SamplerConfig(topK = 1, topP = 1.0, temperature = 0.0),
+                    val (claimedStandby, staleStandby) = synchronized(templateLock) {
+                        standbySlot.claim(file.absolutePath, staticSystem)
+                    }
+                    if (staleStandby != null) runCatching { staleStandby.close() }
+                    val fresh = if (claimedStandby != null && maxTokens == DEFAULT_MAX_OUTPUT_TOKENS) {
+                        lastVisionStandbyHit = true
+                        claimedStandby
+                    } else {
+                        if (claimedStandby != null) runCatching { claimedStandby.close() }
+                        e.createConversation(
+                            ConversationConfig(
+                                systemInstruction = Contents.of(Content.Text(staticSystem)),
+                                enableResponseFormat = true,
+                                maxOutputToken = maxTokens,
+                                thinkingConfig = ThinkingConfig(enableThinking = false),
+                                samplerConfig = SamplerConfig(topK = 1, topP = 1.0, temperature = 0.0),
+                            )
                         )
-                    )
+                    }
                     try {
-                        val message = fresh.sendMessage(contents, responseFormat = responseFormat())
+                        val message = fresh.sendMessage(contents, responseFormat = dynamicFormat)
                         totalTokens = runCatching { fresh.getTokenCount() }.getOrDefault(-1)
                         extracted = extractText(message)
+                    } catch (schemaErr: Throwable) {
+                        runCatching { fresh.close() }
+                        Log.w(
+                            "PixelDriveVlm",
+                            "Vision dynamic schema rejected; retrying once on fresh conversation with static schema: ${schemaErr.javaClass.simpleName}: ${schemaErr.message}",
+                        )
+                        val retry = e.createConversation(
+                            ConversationConfig(
+                                systemInstruction = Contents.of(Content.Text(staticSystem)),
+                                enableResponseFormat = true,
+                                maxOutputToken = maxTokens,
+                                thinkingConfig = ThinkingConfig(enableThinking = false),
+                                samplerConfig = SamplerConfig(topK = 1, topP = 1.0, temperature = 0.0),
+                            )
+                        )
+                        try {
+                            val message = retry.sendMessage(contents, responseFormat = staticFormat)
+                            totalTokens = runCatching { retry.getTokenCount() }.getOrDefault(-1)
+                            extracted = extractText(message)
+                        } finally {
+                            runCatching { retry.close() }
+                        }
                     } finally {
                         runCatching { fresh.close() }
                     }
                 }
 
                 val rawExtracted = extracted.orEmpty()
-                val text = normalizeExtraction(rawExtracted, prompt, marks, snapshot?.packageName.orEmpty()) ?: rawExtracted
+                val text = normalizeExtraction(rawExtracted, prompt, marks, snapshot?.packageName.orEmpty(), snapshot) ?: rawExtracted
                 val totalMs = SystemClock.elapsedRealtime() - started
                 Log.i(
                     "PixelDriveVlm",
-                    "Gemma 4 E2B vision generate done in $totalMs ms visionCache=$cacheMode prefixTokens=$prefixTokens totalTokens=$totalTokens cloneMs=$cloneMs " +
-                        "maxEdge=$edge dynChars=${dynamicTurn.length} sysChars=${staticSystem.length} image=${imageBytes?.size ?: 0} ${Gemma4SharedEngine.summary()} " +
+                    "Gemma 4 E2B vision generate done in $totalMs ms visionCache=$cacheMode standbyHit=$lastVisionStandbyHit prefixTokens=$prefixTokens totalTokens=$totalTokens cloneMs=$cloneMs " +
+                        "maxEdge=$edge marks=${marks.size} dynChars=${dynamicTurn.length} sysChars=${staticSystem.length} image=${imageBytes?.size ?: 0} ${Gemma4SharedEngine.summary()} " +
                         "extracted=${rawExtracted.replace('\n', ' ').take(160)} reply=${text.replace('\n', ' ').take(160)}",
                 )
                 if (abortRequested) null else text.takeIf { it.isNotBlank() }
@@ -380,15 +422,53 @@ class LiteRtVisionEngine(private val context: Context) : AutoCloseable {
         if (old != null) runCatching { old.close() }
     }
 
+    private fun closeStandbyLocked() {
+        standbySlot.clear()?.let { runCatching { it.close() } }
+    }
+
     private fun invalidateWarmTemplate(reason: String) = synchronized(templateLock) {
         closeTemplateLocked()
+        closeStandbyLocked()
         warmCache.onReset(reason)
     }
 
+    /**
+     * Pre-creates a single standby NPU vision Conversation with [VISION_SYSTEM_PROMPT]
+     * under [BusTask.TPU_VISION]. Calls [Gemma4SharedEngine.ensureEngine] strictly outside
+     * the leaf lock so engine release hooks can never deadlock.
+     */
+    fun warmStandbyVisionConversation(): Boolean {
+        val file = modelFile() ?: return false
+        if (!AgentModels.initialized) return false
+        if (AgentModels.residency.acquire(ModelSlot.NPU_AGENT) == null) return false
+        return try {
+            AgentModels.scheduler.runExclusive(BusTask.TPU_VISION) {
+                val sys = NpuAgentPrompt.sanitizeForModel(VISION_SYSTEM_PROMPT)
+                if (synchronized(templateLock) { standbySlot.matches(file.absolutePath, sys) }) return@runExclusive true
+                val e = Gemma4SharedEngine.ensureEngine(file, nativeLibraryDir, context.cacheDir) ?: return@runExclusive false
+                val conv = e.createConversation(
+                    ConversationConfig(
+                        systemInstruction = Contents.of(Content.Text(sys)),
+                        enableResponseFormat = true,
+                        maxOutputToken = DEFAULT_MAX_OUTPUT_TOKENS,
+                        thinkingConfig = ThinkingConfig(enableThinking = false),
+                        samplerConfig = SamplerConfig(topK = 1, topP = 1.0, temperature = 0.0),
+                    )
+                )
+                val displaced = synchronized(templateLock) { standbySlot.store(file.absolutePath, sys, conv) }
+                if (displaced != null) runCatching { displaced.close() }
+                true
+            }
+        } catch (err: Throwable) {
+            Log.w("PixelDriveVlm", "Standby vision conversation pre-warm failed: ${err.javaClass.simpleName}: ${err.message}")
+            false
+        } finally {
+            AgentModels.residency.release(ModelSlot.NPU_AGENT)
+        }
+    }
+
     fun resetConversation() {
-        // The cached template stores ONLY the invariant static system instruction
-        // (zero goal, history, or image state), so keep it warm across goals.
-        // Native memory is released when the shared engine unloads or close() runs.
+        synchronized(templateLock) { closeStandbyLocked() }
     }
 
     fun abort() {
@@ -437,17 +517,38 @@ class LiteRtVisionEngine(private val context: Context) : AutoCloseable {
     }
 
     companion object {
-        /** Aligned with AgentRuntime.awaitSettledFrame() so screenshots are never double-scaled. */
+        /** Aligned with AgentRuntime.awaitSettledFrame() for raw screenshot questions. */
         const val DEFAULT_MAX_IMAGE_EDGE = 768
+        /** Smaller long edge when Set-of-Marks badges are drawn (~30% fewer vision prefill tokens). */
+        const val SOM_MAX_IMAGE_EDGE = 640
         const val MIN_IMAGE_EDGE = 256
         const val MAX_IMAGE_EDGE = 1024
         const val DEFAULT_MAX_OUTPUT_TOKENS = 192
+        const val NEAREST_NODE_SNAP_DIST = 35
 
-        /**
-         * Configurable long-edge cap for benchmarking 512 vs 640 vs 768 on Pixel 11
-         * without crowding the shared engine's `maxNumTokens = 2048` budget.
-         */
+        /** Optional override for Pixel 11 benchmarking (0 = auto: 640 SoM / 768 raw). */
+        @Volatile var customMaxImageEdge: Int = 0
         @Volatile var maxImageEdge: Int = DEFAULT_MAX_IMAGE_EDGE
+
+        val VISION_SYSTEM_PROMPT: String = staticSystemPrompt()
+
+        fun questionResponseFormat(): ResponseFormat = ResponseFormat.json(questionSchemaJson())
+
+        fun questionSchemaJson(): String =
+            """{"type":"object","properties":{"action":{"type":"string","enum":["answer","done"]},"text":{"type":"string"}},"required":["action","text"],"additionalProperties":false}"""
+
+        fun markedResponseFormat(markCount: Int): ResponseFormat = ResponseFormat.json(markedSchemaJson(markCount))
+
+        fun markedSchemaJson(markCount: Int): String {
+            val count = markCount.coerceAtLeast(0)
+            val indexProp = if (count > 0) {
+                val values = (0..count).joinToString(",")
+                """{"type":"integer","enum":[$values]}"""
+            } else {
+                """{"type":"integer"}"""
+            }
+            return """{"type":"object","properties":{"index":$indexProp,"box_2d":{"type":"array","items":{"type":"integer"},"minItems":4,"maxItems":4},"x":{"type":"integer"},"y":{"type":"integer"},"target":{"type":"string"},"text":{"type":"string"},"answer":{"type":"string"},"done":{"type":"boolean"}},"required":["index","target","done"],"additionalProperties":false}"""
+        }
 
         fun responseFormat(): ResponseFormat = ResponseFormat.json(
             """{"type":"object","properties":{"index":{"type":"integer"},"box_2d":{"type":"array","items":{"type":"integer"},"minItems":4,"maxItems":4},"x":{"type":"integer"},"y":{"type":"integer"},"target":{"type":"string"},"text":{"type":"string"},"answer":{"type":"string"},"done":{"type":"boolean"}},"required":["index","target","done"],"additionalProperties":false}"""
@@ -726,12 +827,58 @@ class LiteRtVisionEngine(private val context: Context) : AutoCloseable {
             return centerX to centerY
         }
 
+        /**
+         * When index == 0 (or omitted) returns raw normalized (x, y), snaps to the center
+         * of an interactive node containing (x, y) or within [maxDist] normalized units (0..1000).
+         */
+        internal fun snapToNearestNode(
+            x: Int,
+            y: Int,
+            snapshot: UiSnapshot?,
+            maxDist: Int = NEAREST_NODE_SNAP_DIST,
+        ): Triple<Int, Int, String>? {
+            val nodes = snapshot?.nodes ?: return null
+            var bestNode: UiNode? = null
+            var bestDistSq = Double.MAX_VALUE
+            for (n in nodes) {
+                if (n.isPassword || !(n.clickable || n.editable || n.checked != null)) continue
+                val l = n.bounds.left.coerceIn(0, 1000)
+                val t = n.bounds.top.coerceIn(0, 1000)
+                val r = n.bounds.right.coerceIn(0, 1000)
+                val b = n.bounds.bottom.coerceIn(0, 1000)
+                if (r <= l || b <= t) continue
+                val dx = when {
+                    x < l -> (l - x).toDouble()
+                    x > r -> (x - r).toDouble()
+                    else -> 0.0
+                }
+                val dy = when {
+                    y < t -> (t - y).toDouble()
+                    y > b -> (y - b).toDouble()
+                    else -> 0.0
+                }
+                val edgeDistSq = dx * dx + dy * dy
+                if (edgeDistSq <= (maxDist * maxDist).toDouble()) {
+                    val cx = n.bounds.centerX - x
+                    val cy = n.bounds.centerY - y
+                    val scoreDist = if (edgeDistSq == 0.0) (cx * cx + cy * cy).toDouble() * 0.001 else edgeDistSq
+                    if (scoreDist < bestDistSq) {
+                        bestDistSq = scoreDist
+                        bestNode = n
+                    }
+                }
+            }
+            val hit = bestNode ?: return null
+            return Triple(hit.bounds.centerX, hit.bounds.centerY, SetOfMarks.labelOf(hit))
+        }
+
         /** Convert Gemma 4 visual-grounding fields into the runtime's compact JSON action format. */
         internal fun normalizeExtraction(
             raw: String,
             prompt: String,
             marks: List<UiNode> = emptyList(),
             packageName: String = "",
+            snapshot: UiSnapshot? = null,
         ): String? {
             val trimmed = raw.trim()
             val json = AgentActionParser.extractJsonObject(trimmed) ?: run {
@@ -741,18 +888,38 @@ class LiteRtVisionEngine(private val context: Context) : AutoCloseable {
                 trimmed.substring(start, end + 1)
             }
             val o = runCatching { org.json.JSONObject(json) }.getOrNull() ?: return null
+            val rawAction = o.optString("action", "").trim().lowercase()
+            if (rawAction == "answer") {
+                val ansText = o.optString("text", "").ifBlank { o.optString("answer", "") }.trim()
+                if (ansText.isNotEmpty()) {
+                    return org.json.JSONObject().put("action", "answer").put("text", ansText.take(4096)).toString()
+                }
+            } else if (rawAction == "done") {
+                return org.json.JSONObject().put("action", "done").toString()
+            }
             val target = o.optString("target", "").ifBlank { o.optString("label", "") }.trim()
             val rawIndex = o.optInt("index", o.optInt("element", -1))
             val mark = rawIndex.takeIf { it in 1..marks.size }?.let { marks[it - 1] }
             val boxCenter = if (mark == null) box2dCenter(o) else null
             val rawX = o.optInt("x", -1)
             val rawY = o.optInt("y", -1)
-            val x = mark?.bounds?.centerX ?: boxCenter?.first ?: rawX
-            val y = mark?.bounds?.centerY ?: boxCenter?.second ?: rawY
-            val resolvedLabel = mark?.let { SetOfMarks.labelOf(it) } ?: target
+            var x = mark?.bounds?.centerX ?: boxCenter?.first ?: rawX
+            var y = mark?.bounds?.centerY ?: boxCenter?.second ?: rawY
+            var resolvedLabel = mark?.let { SetOfMarks.labelOf(it) } ?: target
             val text = o.optString("text", "").trim()
             val answer = o.optString("answer", "").trim()
             val validPoint = x in 0..1000 && y in 0..1000 && !(x == 0 && y == 0)
+            if (mark == null && validPoint && (rawIndex <= 0)) {
+                val snapped = snapToNearestNode(x, y, snapshot)
+                if (snapped != null) {
+                    x = snapped.first
+                    y = snapped.second
+                    if (resolvedLabel.isBlank()) resolvedLabel = snapped.third
+                    runCatching {
+                        Log.i("PixelDriveVlm", "snapped_node=${snapped.third.take(40)} -> ($x,$y)")
+                    }
+                }
+            }
             val explicitDone = o.optBoolean("done", false)
             val doneByTarget = !validPoint && target.lowercase() in setOf("done", "finished", "complete", "completed", "none")
             val done = explicitDone || (doneByTarget && (!o.has("done") || o.optBoolean("done", false)))
@@ -1038,15 +1205,31 @@ internal object SetOfMarks {
             color = 0xDD111111.toInt()
             style = Paint.Style.FILL
         }
-        val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = 0xE6FFFFFF.toInt()
+        val boxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
-            strokeWidth = (textSize * 0.08f).coerceAtLeast(1.2f)
+            strokeWidth = 2.5f
+        }
+        val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 2.0f
         }
         val textHeight = textPaint.descent() - textPaint.ascent()
         val pad = textSize * 0.25f
         val placed = mutableListOf<BadgeRect>()
         marks.forEachIndexed { i, node ->
+            val roleColor = when {
+                node.editable -> 0xFF22C55E.toInt()       // green: editable
+                node.checked != null -> 0xFF3B82F6.toInt() // blue: checkable/switch
+                else -> 0xFFF59E0B.toInt()                 // amber: clickable tap/other
+            }
+            val bl = node.bounds.left.coerceIn(0, 1000) / 1000f * width
+            val bt = node.bounds.top.coerceIn(0, 1000) / 1000f * height
+            val br = node.bounds.right.coerceIn(0, 1000) / 1000f * width
+            val bb = node.bounds.bottom.coerceIn(0, 1000) / 1000f * height
+            boxPaint.color = roleColor
+            borderPaint.color = roleColor
+            canvas.drawRect(bl, bt, br, bb, boxPaint)
+
             val label = "[${i + 1}]"
             val textWidth = textPaint.measureText(label)
             val badgeW = textWidth + pad * 2
