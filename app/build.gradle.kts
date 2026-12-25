@@ -53,6 +53,9 @@ android {
             keyPassword = storePassword
         }
     }
+    buildFeatures {
+        buildConfig = true
+    }
     buildTypes {
         release {
             if (releaseStore != null) signingConfig = signingConfigs.getByName("prototype")

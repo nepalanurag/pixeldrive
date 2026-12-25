@@ -225,6 +225,7 @@ class AgentRuntime(
     private val recentTurns = ArrayDeque<RecentTurn>()
     private var currentGoal: String = ""
     private var currentForeground: String? = null
+    private var currentCommandStartedMs: Long = 0L
     private val speculativeSnapshots = SpeculativeSnapshotCache()
 
     private data class PendingConfirm(
@@ -254,6 +255,7 @@ class AgentRuntime(
             "",
         )
         silence.start(SystemClock.uptimeMillis())
+        DebugTraceRecorder.init(ax)
         refreshVoiceMode(force = true)
         runCatching { ContactStore.refreshAsync(ax) }
         // Warm Gemma 4 E2B on the Tensor NPU in the background so the first complex
@@ -678,6 +680,18 @@ class AgentRuntime(
         }
         val fromVoice = pendingConfirmWasFromVoice
         pendingConfirmWasFromVoice = false
+        currentCommandStartedMs = SystemClock.elapsedRealtime()
+        val traceSource = when {
+            fromOverlay -> "overlay"
+            fromVoice -> "voice"
+            else -> "assist"
+        }
+        DebugTraceRecorder.commandStart(
+            source = traceSource,
+            text = text,
+            foregroundPkg = currentForeground,
+            screenTitle = runCatching { ax.screenTitle() }.getOrNull(),
+        )
         val token = takeover.beginAction(SystemClock.uptimeMillis())
         processJob = scope.launch {
             val started = SystemClock.elapsedRealtime()
@@ -1328,6 +1342,7 @@ class AgentRuntime(
             visitedScreenHashes.add(screenHash)
             Log.d(TAG, "NPU elements=${nodes.joinToString("; ") { "${it.index}:${it.label.replace('\n', ' ')}[${it.kind}${it.checked?.let { c -> if (c) " on" else " off" } ?: ""}]" }.take(300)}")
             overlay.setState(AgentOverlay.State.THINKING, "NPU step ${steps + 1}…", null)
+            val stepStartedMs = SystemClock.elapsedRealtime()
             val phoneState = PhoneState(
                 foregroundPackage = lastForeground,
                 keyboardVisible = runCatching { ax.keyboardVisible() }.getOrDefault(false),
@@ -1625,6 +1640,19 @@ class AgentRuntime(
                         afterNodes = postNodes,
                     )
                     history.add("$steps. tap [${node.index}] $tapLabel -> ok ($effect)")
+                    DebugTraceRecorder.step(
+                        tier = if (policyDecision != null) "LayaPolicy" else "NPU",
+                        stepIndex = steps,
+                        pick = "tap[${node.index}]",
+                        tapLabel = tapLabel,
+                        method = tapMethod,
+                        beforePkg = fgBefore,
+                        afterPkg = postPkg,
+                        beforeTitle = preTitle,
+                        afterTitle = postTitle,
+                        ms = SystemClock.elapsedRealtime() - stepStartedMs,
+                        incident = null,
+                    )
                     Log.i(TAG, "NPU tap [${node.index}] '$tapLabel' method=$tapMethod screenDiffUs=${NativeCore.lastScreenDiffUs} -> ok ($effect) in ${SystemClock.elapsedRealtime() - started} ms")
                     if (isSwitchTap && AgentLoopPolicy.isToggleSatisfied(text, switchChange, node.label)) {
                         Log.i(TAG, "Auto-finished verified toggle '$tapLabel' ($switchChange) in ${SystemClock.elapsedRealtime() - started} ms")
@@ -1770,6 +1798,19 @@ class AgentRuntime(
                     }
                     val effect = if (changed) "screen changed" else "screen unchanged"
                     history.add("$steps. type '$shown'$submitTag -> ok ($effect)")
+                    DebugTraceRecorder.step(
+                        tier = if (policyDecision != null) "LayaPolicy" else "NPU",
+                        stepIndex = steps,
+                        pick = "type '$shown'$submitTag",
+                        tapLabel = node?.label?.replace('\n', ' ')?.take(40),
+                        method = if (pick.submit) "type_submit" else "type",
+                        beforePkg = fgBefore,
+                        afterPkg = ax.foregroundPackage() ?: fgBefore,
+                        beforeTitle = phoneState.screenTitle,
+                        afterTitle = if (changed) runCatching { ax.screenTitle() }.getOrNull() else phoneState.screenTitle,
+                        ms = SystemClock.elapsedRealtime() - stepStartedMs,
+                        incident = if (changed) null else "type_unchanged",
+                    )
                     Log.i(TAG, "NPU type '$shown'$submitTag -> ok ($effect) in ${SystemClock.elapsedRealtime() - started} ms")
                     if (submitted == true && changed && AgentLoopPolicy.isSearchOnlyGoal(text)) {
                         Log.i(TAG, "Auto-finished pure search goal '$shown' in ${SystemClock.elapsedRealtime() - started} ms")
@@ -3372,6 +3413,12 @@ class AgentRuntime(
                 gate.request(request, autoSeconds)
                 val prompt = ConfirmationPolicy.prompt(request.actionLabel)
                 Log.i(TAG, "ConfirmationGate shown: ${request.kind} action='${request.actionLabel}' package=$foreground source='${request.sourceText.take(80)}'")
+                DebugTraceRecorder.confirmGate(
+                    kind = request.kind.name,
+                    actionLabel = request.actionLabel,
+                    approved = null,
+                    promptShown = prompt,
+                )
                 overlay.showConfirm(prompt, autoSeconds)
                 // The gate needs the user's voice ("yes" / "stop"), so resume listening while waiting.
                 resumeMicAfterAction("confirmation prompt")
@@ -3400,6 +3447,12 @@ class AgentRuntime(
         pendingConfirm = null
         countdownJob?.cancel()
         if (approved) gate.onConfirmTap() else gate.onCancelTap()
+        DebugTraceRecorder.confirmGate(
+            kind = pending.request.kind.name,
+            actionLabel = pending.request.actionLabel,
+            approved = approved,
+            promptShown = "",
+        )
         overlay.hideConfirm()
         overlay.setState(if (approved) AgentOverlay.State.THINKING else AgentOverlay.State.DONE,
             if (approved) "Confirmed" else "Cancelled", null)
@@ -3452,6 +3505,15 @@ class AgentRuntime(
             while (recentTurns.size > 3) recentTurns.removeFirst()
         }
         Log.i(TAG, "Finish ok=$success cancelled=$cancelled '$message' [$badge]")
+        val elapsedMs = if (currentCommandStartedMs > 0L) SystemClock.elapsedRealtime() - currentCommandStartedMs else 0L
+        currentCommandStartedMs = 0L
+        DebugTraceRecorder.commandFinish(
+            ok = success,
+            cancelled = cancelled,
+            message = message,
+            badge = badge,
+            elapsedMs = elapsedMs,
+        )
         takeover.finishAction(token)
         if (!keepFeedback) overlay.clearFeedback()
         val uiState = when {

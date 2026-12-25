@@ -1164,6 +1164,13 @@ class VoiceEngine internal constructor(
                                 "PixelDriveVoice",
                                 "WAKE_KWS miss peakRms=${String.format(java.util.Locale.ROOT, "%.4f", burstPeakRms)} tokens=[$tokStr]",
                             )
+                            DebugTraceRecorder.wakeMiss(
+                                peakRms = burstPeakRms,
+                                tokens = lastTokens.takeLast(12),
+                                mode = targetMode.name,
+                                threshold = KwsLoopPolicy.WAKE_THRESHOLD,
+                                score = KwsLoopPolicy.WAKE_SCORE,
+                            )
                             burstPeakRms = 0.0
                             lastTokens = emptyList()
                         }
@@ -1196,6 +1203,12 @@ class VoiceEngine internal constructor(
                             val wake = BlindAppPolicy.parseWakeWord(result.keyword)
                             if (wake != null) {
                                 Log.i("PixelDriveVoice", "Wake word detected: $wake")
+                                DebugTraceRecorder.wakeHit(
+                                    mode = targetMode.name,
+                                    threshold = KwsLoopPolicy.WAKE_THRESHOLD,
+                                    score = KwsLoopPolicy.WAKE_SCORE,
+                                    wakeWord = wake.name,
+                                )
                                 callback.onSpeechActivity()
                                 callback.onWakeWord(wake)
                             }
