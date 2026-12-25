@@ -230,8 +230,10 @@ class NativeAndNpuDecodingTest {
         assertEquals(12, LayaCandidateFormatter.OP_DESC.size)
         assertEquals("tap a UI element", LayaCandidateFormatter.OP_DESC[0])
         assertEquals("the goal is complete; stop", LayaCandidateFormatter.OP_DESC[11])
-        val stateJson = JSONObject(LayaCandidateFormatter.serializeState("tap ok", listOf("OPEN_APP App"), formatted))
-        assertEquals("tap ok", stateJson.getString("goal"))
+        val rawState = LayaCandidateFormatter.serializeState("tap ok/cancel", listOf("OPEN_APP App"), formatted)
+        assertTrue("Expected Python json.dumps() spaced separators", rawState.startsWith("{\"goal\": \"tap ok/cancel\", \"history\": [\"OPEN_APP App\"], \"ui\": [\"[0] Use dark theme (Switch)\", "))
+        val stateJson = JSONObject(rawState)
+        assertEquals("tap ok/cancel", stateJson.getString("goal"))
         assertEquals("[1] OK (Button)", stateJson.getJSONArray("ui").getString(1))
 
         // Verify calibratedSoftmax sums to 1.0 and temperature scales probabilities.

@@ -3,8 +3,6 @@ package com.pixeldrive.agent.agent
 import android.content.Context
 import android.os.SystemClock
 import com.pixeldrive.agent.ModelPaths
-import org.json.JSONArray
-import org.json.JSONObject
 import java.io.File
 import kotlin.math.exp
 
@@ -77,17 +75,39 @@ object LayaCandidateFormatter {
 
     fun format(nodes: List<PickNode>): List<String> = nodes.map { formatNode(it) }
 
-    /** Serializes screen state matching `src/serialization.py`: `{"goal": ..., "history": [...], "ui": ["[0] ...", ...]}`. */
+    private fun jsonQuote(s: String): String {
+        val sb = StringBuilder(s.length + 2)
+        sb.append('"')
+        for (ch in s) {
+            when (ch) {
+                '"' -> sb.append("\\\"")
+                '\\' -> sb.append("\\\\")
+                '\b' -> sb.append("\\b")
+                '\u000C' -> sb.append("\\f")
+                '\n' -> sb.append("\\n")
+                '\r' -> sb.append("\\r")
+                '\t' -> sb.append("\\t")
+                else -> if (ch.code < 0x20) {
+                    sb.append(String.format("\\u%04x", ch.code))
+                } else {
+                    sb.append(ch)
+                }
+            }
+        }
+        sb.append('"')
+        return sb.toString()
+    }
+
+    /**
+     * Serializes screen state matching `src/serialization.py` / Python `json.dumps(ensure_ascii=False)`:
+     * `{"goal": ..., "history": [...], "ui": ["[0] ...", ...]}` with spaced `": "` / `", "` separators.
+     */
     fun serializeState(goal: String, history: List<String>, formattedNodes: List<String>): String {
-        val root = JSONObject()
-        root.put("goal", goal)
-        val histArr = JSONArray()
-        for (h in history) histArr.put(h)
-        root.put("history", histArr)
-        val uiArr = JSONArray()
-        formattedNodes.forEachIndexed { i, label -> uiArr.put("[$i] $label") }
-        root.put("ui", uiArr)
-        return root.toString()
+        val histJson = history.joinToString(", ", "[", "]") { jsonQuote(it) }
+        val uiJson = formattedNodes.indices.joinToString(", ", "[", "]") { i ->
+            jsonQuote("[$i] ${formattedNodes[i]}")
+        }
+        return "{\"goal\": ${jsonQuote(goal)}, \"history\": $histJson, \"ui\": $uiJson}"
     }
 
     /** Temperature-scaled softmax over `logits[0 until count]`. */
