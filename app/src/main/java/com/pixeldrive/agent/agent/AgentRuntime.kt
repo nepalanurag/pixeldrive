@@ -174,6 +174,7 @@ class AgentRuntime(
     private val npuVision by lazy { LiteRtVisionEngine(ax) }
     private val ocrEngine by lazy { ScreenOcrEngine() }
     private val episodicMemory = EpisodicMemory(maxTurns = 4)
+    private val proceduralMemory by lazy { ProceduralMemoryStore(ax) }
     private val tier1a by lazy {
         Tier1AExecutor(
             ax,
@@ -338,6 +339,7 @@ class AgentRuntime(
         runCatching { AgentModels.residency.unloadAll() }
         runCatching { policyEngine.close() }
         runCatching { ocrEngine.close() }
+        runCatching { proceduralMemory.close() }
         runCatching { npuVision.close() }
         runCatching { router.close() }
         runCatching { voice?.close() }
@@ -736,6 +738,32 @@ class AgentRuntime(
                             Log.i(TAG, "Deictic nav tapped '${onScreenNav.label}' method=${clickRes.method} ok=$ok in $elapsed ms")
                             finish(token, ok, if (ok) "Opened ${onScreenNav.label}" else "Could not open ${onScreenNav.label}.", "Accessibility · $elapsed ms")
                             return@launch
+                        }
+                    }
+                }
+                val compoundVisual = if (instant == null) CompoundVisualGoalParser.parse(text) else null
+                if (compoundVisual != null && !compoundVisual.tapTarget.equals("display", ignoreCase = true) &&
+                    !compoundVisual.tapTarget.equals("dark theme", ignoreCase = true)
+                ) {
+                    val found = withContext(Dispatchers.Default) { ax.findNodeForAction(compoundVisual.tapTarget, preferSwitch = false) }
+                    if (found != null) {
+                        val clickRes = withContext(Dispatchers.Default) { ax.clickMatchVerified(found) }
+                        if (clickRes.verified) {
+                            val tapOk = if (clickRes.ok) {
+                                overlay.showTapRing(found.rect.exactCenterX(), found.rect.exactCenterY())
+                                true
+                            } else {
+                                val lr = clickRes.liveRect ?: found.rect
+                                dispatchTapAwait(lr.exactCenterX(), lr.exactCenterY()).also {
+                                    if (it) overlay.showTapRing(lr.exactCenterX(), lr.exactCenterY())
+                                }
+                            }
+                            if (tapOk) {
+                                delay(650L)
+                                Log.i(TAG, "Compound tap+ask tapped '${found.label}', chaining visual ask '${compoundVisual.askGoal.take(60)}'")
+                                runVisualTask(compoundVisual.askGoal, started, token)
+                                return@launch
+                            }
                         }
                     }
                 }
@@ -1410,6 +1438,13 @@ class AgentRuntime(
                     goal = text,
                 ).takeIf { it.isNotBlank() },
             )
+            if (steps > 0 && MapsNavigationDetector.isStartDirectionsGoal(text) &&
+                MapsNavigationDetector.isActiveNavigationUi(fgNow ?: lastForeground, nodes, phoneState.visibleText)
+            ) {
+                Log.i(TAG, "Detected active Maps navigation UI after Start; finishing Done")
+                finish(token, true, "Navigation started", badge())
+                return
+            }
             if (!informational && AgentLoopPolicy.isOpenSubpageSatisfied(text, phoneState.screenTitle, nodes)) {
                 Log.i(TAG, "Already on requested sub-page '${phoneState.screenTitle}' for goal='${text.take(60)}'; finishing Done (0 switch taps)")
                 finish(token, true, "Done", badge())
@@ -1554,6 +1589,14 @@ class AgentRuntime(
                     }
                     val fgBefore = ax.foregroundPackage() ?: lastForeground
                     val tapLabel = node.label.replace('\n', ' ').take(40)
+                    if (MenuControlGuard.wantsPlaceMenu(text) && MenuControlGuard.isOverflowMenuControl(node.label, node.viewId)) {
+                        steps++
+                        Log.i(TAG, "MenuControlGuard blocked overflow menu '$tapLabel' for goal='${text.take(60)}'")
+                        history.add("$steps. tap [${node.index}] $tapLabel -> blocked: overflow/options menu; pick the place Menu tab or Photos instead")
+                        openIncident("blocked overflow menu '$tapLabel'; pick the place Menu tab or Photos")
+                        if (recordNoProgress(screenSignature, "overflow_menu_blocked")) return
+                        continue
+                    }
                     if (AgentLoopPolicy.isSingleMessageDeleteGoal(text) && AgentLoopPolicy.isBulkChatWipeControl(node.label)) {
                         Log.w(TAG, "Hard-blocked bulk chat wipe control '$tapLabel' for single-message delete goal='${text.take(60)}'")
                         finish(token, false, "Deleting a specific message requires long-pressing it; I won't clear the whole chat.", badge())
@@ -1688,6 +1731,13 @@ class AgentRuntime(
                     if (isCallRisk && CallStateDetector.isActiveCallUi(postPkg, postNodes, runCatching { ax.visibleScreenText() }.getOrNull())) {
                         Log.i(TAG, "Auto-finished live call on pkg=$postPkg; pausing mic")
                         finish(token, true, "Call started", badge(), resumeMic = false)
+                        return
+                    }
+                    if (MapsNavigationDetector.isActiveNavigationUi(postPkg, postNodes, runCatching { ax.visibleScreenText() }.getOrNull()) &&
+                        (MapsNavigationDetector.isStartDirectionsGoal(text) || node.label.equals("Start", ignoreCase = true))
+                    ) {
+                        Log.i(TAG, "Auto-finished active Maps navigation after tapping '$tapLabel'")
+                        finish(token, true, "Navigation started", badge())
                         return
                     }
                     val changed = postSig != screenSignature
@@ -3686,6 +3736,23 @@ class AgentRuntime(
                     lastCommand = goal,
                     outcome = message,
                 )
+                if (!fgPkg.isNullOrBlank() && router.hasEmbeddingModel) {
+                    scope.launch(Dispatchers.IO) {
+                        runCatching {
+                            val emb = router.embedder.embed(goal)
+                            proceduralMemory.save(
+                                ProceduralTrajectory(
+                                    packageName = fgPkg,
+                                    appVersion = "",
+                                    intentTemplate = goal.take(120),
+                                    screenSignature = screenType,
+                                    steps = listOf(message.take(80)),
+                                    embedding = emb,
+                                )
+                            )
+                        }
+                    }
+                }
             }
         }
         Log.i(TAG, "Finish ok=$success cancelled=$cancelled '$message' [$badge]")

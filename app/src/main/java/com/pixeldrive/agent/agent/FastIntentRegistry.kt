@@ -70,9 +70,10 @@ object FastIntentRegistry {
         """^(?:show|open|view|see|display)\s+(?:me\s+)?(?:the\s+|my\s+)?(?:photos?|pictures?|gallery|photo\s+gallery)$"""
     )
     private val mapsDirections = Regex(
-        """^(?:(?:get|show|give(?:\s+me)?)\s+)?(?:directions|route)\s+to\s+(?:the\s+)?(.+?)(?:\s+on\s+(?:google\s+)?maps)?$""" +
-            """|^(?:navigate|drive|take\s+me)\s+to\s+(?:the\s+)?(.+?)(?:\s+on\s+(?:google\s+)?maps)?$""" +
-            """|^how\s+do\s+i\s+get\s+to\s+(?:the\s+)?(.+?)(?:\s+on\s+(?:google\s+)?maps)?$"""
+        """^(?:(?:get|show|give(?:\s+me)?|show\s+me)\s+)?(?:the\s+)?(?:(walking|driving|biking|cycling|transit)\s+)?(?:directions|route)\s+to\s+(?:the\s+)?(.+?)(?:\s+on\s+(?:google\s+)?maps)?$""" +
+            """|^(?:navigate|drive|(walk)|take\s+me)\s+to\s+(?:the\s+)?(.+?)(?:\s+on\s+(?:google\s+)?maps)?$""" +
+            """|^how\s+do\s+i\s+get\s+to\s+(?:the\s+)?(.+?)(?:\s+on\s+(?:google\s+)?maps)?$""" +
+            """|^go\s+to\s+the\s+(library|cafe|coffee\s+shop|restaurant|store|grocery\s+store|pharmacy|hospital|park|museum|airport|gym|bank|station|mall|bakery|hotel|bar|market)$"""
     )
     private val mapsSearch = Regex(
         """^(?:find|search(?:\s+for)?|look\s+up)\s+(?:the\s+)?(.+?)\s+(?:on|in)\s+(?:google\s+)?maps$""" +
@@ -242,9 +243,20 @@ object FastIntentRegistry {
 
         if (showPhotos.matches(text)) return InstantCommand.OpenApp("photos")
         mapsDirections.matchEntire(text)?.let { m ->
-            val place = (1..3).map { m.groupValues[it] }.firstOrNull { it.isNotBlank() }?.trim().orEmpty()
+            val modeWord = m.groupValues[1].ifBlank { m.groupValues[3] }.lowercase(Locale.ROOT)
+            val travelMode = when (modeWord) {
+                "walking", "walk" -> "walking"
+                "biking", "cycling" -> "bicycling"
+                "driving" -> "driving"
+                "transit" -> "transit"
+                else -> null
+            }
+            val rawPlace = listOf(m.groupValues[2], m.groupValues[4], m.groupValues[5], m.groupValues[6])
+                .firstOrNull { it.isNotBlank() }?.trim().orEmpty()
+            val place = rawPlace.replace(Regex("""(?i)\s+(?:by\s+foot|on\s+foot|walking)$"""), "").trim()
+            val finalMode = travelMode ?: if (rawPlace.contains(Regex("""(?i)\b(?:by\s+foot|on\s+foot|walking)\b"""))) "walking" else null
             if (place.isNotBlank() && !containsMultiStepConnector(place) && !DeicticResolver.isDeicticPlace(place)) {
-                return InstantCommand.NavigateMaps(place, directions = true)
+                return InstantCommand.NavigateMaps(place, directions = true, travelMode = finalMode)
             }
         }
         mapsSearch.matchEntire(text)?.let { m ->
@@ -380,11 +392,12 @@ object FastIntentRegistry {
         )
     }
 
-    fun mapsSpec(query: String, directions: Boolean = true): FastIntentSpec =
+    fun mapsSpec(query: String, directions: Boolean = true, travelMode: String? = null): FastIntentSpec =
         if (directions) {
+            val modeParam = travelMode?.takeIf { it.isNotBlank() }?.let { "&travelmode=${encodeUriPart(it)}" }.orEmpty()
             FastIntentSpec(
                 action = Intent.ACTION_VIEW,
-                dataUri = "https://www.google.com/maps/dir/?api=1&destination=${encodeUriPart(query)}",
+                dataUri = "https://www.google.com/maps/dir/?api=1&destination=${encodeUriPart(query)}$modeParam",
             )
         } else {
             FastIntentSpec(action = Intent.ACTION_VIEW, dataUri = "geo:0,0?q=${encodeUriPart(query)}")

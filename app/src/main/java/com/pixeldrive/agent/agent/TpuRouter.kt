@@ -137,6 +137,67 @@ object NodeClickPolicy {
     }
 }
 
+/** Detects active Google Maps turn-by-turn navigation so loops stop right after Start. */
+object MapsNavigationDetector {
+    private val navCueLabels = setOf(
+        "exit navigation", "stop navigation", "re-center", "recenter", "close navigation",
+    )
+    private val navTextRegex = Regex(
+        """(?i)\b(?:exit\s+navigation|stop\s+navigation|re-?center|head\s+(?:north|south|east|west)|turn\s+(?:left|right)|continue\s+straight|arrive\s+at)\b|\b\d+\s*min\s*·\s*\d+(?:\.\d+)?\s*(?:mi|km|ft|m)\b"""
+    )
+
+    fun isActiveNavigationUi(
+        packageName: String?,
+        nodes: List<PickNode>,
+        visibleText: String? = null,
+    ): Boolean {
+        val pkg = packageName.orEmpty().lowercase(java.util.Locale.ROOT)
+        if (!pkg.contains("maps")) return false
+        if (nodes.any { n -> n.label.trim().lowercase(java.util.Locale.ROOT) in navCueLabels }) return true
+        return !visibleText.isNullOrBlank() && navTextRegex.containsMatchIn(visibleText)
+    }
+
+    fun isStartDirectionsGoal(goal: String): Boolean =
+        Regex("""(?i)\b(?:start|begin|go)\b.*\b(?:directions?|nav(?:igation)?|route)\b|\bstart\s+navigation\b|\bstart\s+the\s+directions\b""").containsMatchIn(goal)
+}
+
+/** Parses compound "tap X and tell me Y" goals into tap + AskScreen/OCR stages. */
+object CompoundVisualGoalParser {
+    data class TapAndAsk(val tapTarget: String, val askGoal: String)
+
+    private val pattern = Regex(
+        """(?i)^(?:please\s+)?(?:tap|click|open|select|press)\s+(?:on\s+)?(?:the\s+)?(.+?)\s+(?:and\s+then|then|and)\s+((?:tell\s+me|read|check|describe|explain|summarize|what(?:'s|\s+is)|show\s+me)\s+.+)$"""
+    )
+
+    fun parse(raw: String): TapAndAsk? {
+        val m = pattern.matchEntire(raw.trim().trim('.', '!', '?')) ?: return null
+        val target = m.groupValues[1].trim()
+        val ask = m.groupValues[2].trim()
+        if (target.isEmpty() || ask.isEmpty()) return null
+        return TapAndAsk(target, ask)
+    }
+}
+
+/** Guards "Show me the menu" from tapping Android/Maps overflow menus ("More options"). */
+object MenuControlGuard {
+    private val placeMenuGoalRegex = Regex(
+        """(?i)\b(?:show|open|view|check|see|find|read)\s+(?:me\s+)?(?:the\s+)?(?:food\s+|drink\s+|restaurant\s+)?menu\b"""
+    )
+    private val overflowLabels = setOf(
+        "more options", "overflow menu", "overflow", "options", "open navigation drawer", "navigation drawer",
+    )
+    private val overflowViewIdRegex = Regex("""(?i)(?:overflow|more_options|menu_button|nav_drawer|toolbar_menu)""")
+
+    fun wantsPlaceMenu(goal: String): Boolean = placeMenuGoalRegex.containsMatchIn(goal)
+
+    fun isOverflowMenuControl(label: String, viewId: String? = null): Boolean {
+        val l = label.replace(Regex("\\s+"), " ").trim().lowercase(java.util.Locale.ROOT)
+        if (l in overflowLabels) return true
+        val id = viewId.orEmpty()
+        return id.isNotEmpty() && overflowViewIdRegex.containsMatchIn(id)
+    }
+}
+
 /** Detects active live voice/video call UIs so confirmed calls auto-finish cleanly. */
 object CallStateDetector {
     private val inCallPackages = setOf(
@@ -1835,7 +1896,13 @@ class TpuRouter internal constructor(
     }
 
     /** True when the Gemma 4 E2B Tensor G6 multimodal bundle is installed. */
-    val hasRouterModel: Boolean get() = resolveModel(ModelPaths.ROUTER) != null
+    val hasRouterModel: Boolean get() = resolveRouterCandidates().isNotEmpty()
+
+    fun resolveRouterCandidates(): List<File> =
+        ModelPaths.ROUTER_CANDIDATES.mapNotNull { resolveModel(it) }
+
+    fun resolvePreferredRouterModel(): File? =
+        Gemma4SharedEngine.selectPreferredModel(resolveRouterCandidates())
     val hasEmbeddingModel: Boolean get() = semanticEmbedder != null
 
     private val semanticEmbedder: LiteRtTextEmbedder? = resolveModel(ModelPaths.EMBEDDING)?.let { file ->
@@ -1942,7 +2009,7 @@ class TpuRouter internal constructor(
         canLook: Boolean = true,
         foregroundAppLabel: String? = null,
     ): RouterPick? {
-        val file = resolveModel(ModelPaths.ROUTER) ?: return null
+        val file = resolvePreferredRouterModel() ?: return null
         return withContext(Dispatchers.IO) {
             if (AgentModels.residency.acquire(ModelSlot.NPU_AGENT) == null) return@withContext null
             try {
@@ -2020,7 +2087,7 @@ class TpuRouter internal constructor(
 
     /** Gemma 4 E2B distillation request for a verified trajectory; null when unavailable. */
     suspend fun suggestSkillDistillation(goal: String, trajectory: VerifiedTrajectory): SkillDistillSuggestion? {
-        val file = resolveModel(ModelPaths.ROUTER) ?: return null
+        val file = resolvePreferredRouterModel() ?: return null
         return withContext(Dispatchers.IO) {
             if (AgentModels.residency.acquire(ModelSlot.NPU_AGENT) == null) return@withContext null
             try {
@@ -2074,7 +2141,7 @@ class TpuRouter internal constructor(
             lastPromptChars = 0
         }
         val e = try {
-            Gemma4SharedEngine.ensureEngine(file, nativeLibraryDir, cacheDir)
+            Gemma4SharedEngine.ensurePreferredEngine(resolveRouterCandidates(), nativeLibraryDir, cacheDir)
         } catch (err: Throwable) {
             synchronized(lock) {
                 closeActiveConversationLocked()
@@ -2291,7 +2358,7 @@ class TpuRouter internal constructor(
      */
     fun warmStandbyConversation(): Boolean {
         if (closed) return false
-        val file = resolveModel(ModelPaths.ROUTER) ?: return false
+        val file = resolvePreferredRouterModel() ?: return false
         if (!AgentModels.initialized) return false
         if (AgentModels.residency.acquire(ModelSlot.NPU_AGENT) == null) return false
         return try {
@@ -2302,7 +2369,7 @@ class TpuRouter internal constructor(
                     return@runExclusive true
                 }
                 // Always call ensureEngine OUTSIDE TpuRouter.lock to avoid AB-BA deadlock.
-                val e = Gemma4SharedEngine.ensureEngine(file, nativeLibraryDir, cacheDir) ?: return@runExclusive false
+                val e = Gemma4SharedEngine.ensurePreferredEngine(resolveRouterCandidates(), nativeLibraryDir, cacheDir) ?: return@runExclusive false
                 synchronized(lock) {
                     if (closed) return@runExclusive false
                     if (standbySlot.matches(file.absolutePath, sys)) return@runExclusive true
@@ -2341,7 +2408,7 @@ class TpuRouter internal constructor(
      */
     fun warmAgentEngine(): Boolean {
         if (closed) return false
-        val file = resolveModel(ModelPaths.ROUTER) ?: return false
+        val file = resolvePreferredRouterModel() ?: return false
         if (!AgentModels.initialized) return false
         if (AgentModels.residency.acquire(ModelSlot.NPU_AGENT) == null) return false
         val loaded = try {
@@ -2350,7 +2417,7 @@ class TpuRouter internal constructor(
                 if (Gemma4SharedEngine.isLoaded(file)) return@runExclusive true
                 val started = SystemClock.elapsedRealtime()
                 // Always call ensureEngine OUTSIDE TpuRouter.lock to avoid AB-BA deadlock.
-                val engine = Gemma4SharedEngine.ensureEngine(file, nativeLibraryDir, cacheDir)
+                val engine = Gemma4SharedEngine.ensurePreferredEngine(resolveRouterCandidates(), nativeLibraryDir, cacheDir)
                 if (engine == null) {
                     synchronized(lock) { lastError = Gemma4SharedEngine.lastError }
                     return@runExclusive false

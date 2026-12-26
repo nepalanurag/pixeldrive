@@ -162,8 +162,9 @@ class LiteRtVisionEngine(private val context: Context) : AutoCloseable {
         Gemma4SharedEngine.registerBeforeRelease(this) { invalidateWarmTemplate("engine_release") }
     }
 
-    fun modelFile(): File? = resolveModel(ModelPaths.NPU_VISION)
-    fun hasModel(): Boolean = modelFile() != null
+    fun routerCandidates(): List<File> = ModelPaths.ROUTER_CANDIDATES.mapNotNull { resolveModel(it) }
+    fun modelFile(): File? = Gemma4SharedEngine.selectPreferredModel(routerCandidates())
+    fun hasModel(): Boolean = routerCandidates().isNotEmpty()
 
     private fun resolveModel(relativePath: String): File? {
         val candidates = listOfNotNull(
@@ -201,7 +202,7 @@ class LiteRtVisionEngine(private val context: Context) : AutoCloseable {
                     if (AgentModels.residency.acquire(ModelSlot.NPU_AGENT) == null) return@synchronized null
                     acquired = true
                 }
-                val e = Gemma4SharedEngine.ensureEngine(file, nativeLibraryDir, context.cacheDir)
+                val e = Gemma4SharedEngine.ensurePreferredEngine(routerCandidates(), nativeLibraryDir, context.cacheDir)
                     ?: run {
                         invalidateWarmTemplate("engine_unavailable")
                         return@synchronized null
@@ -449,7 +450,7 @@ class LiteRtVisionEngine(private val context: Context) : AutoCloseable {
             AgentModels.scheduler.runExclusive(BusTask.TPU_VISION) {
                 val sys = NpuAgentPrompt.sanitizeForModel(VISION_SYSTEM_PROMPT)
                 if (synchronized(templateLock) { standbySlot.matches(file.absolutePath, sys) }) return@runExclusive true
-                val e = Gemma4SharedEngine.ensureEngine(file, nativeLibraryDir, context.cacheDir) ?: return@runExclusive false
+                val e = Gemma4SharedEngine.ensurePreferredEngine(routerCandidates(), nativeLibraryDir, context.cacheDir) ?: return@runExclusive false
                 val conv = e.createConversation(
                     ConversationConfig(
                         systemInstruction = Contents.of(Content.Text(sys)),

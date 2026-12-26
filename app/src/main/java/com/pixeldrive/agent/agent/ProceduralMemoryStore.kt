@@ -1,0 +1,258 @@
+package com.pixeldrive.agent.agent
+
+import android.content.ContentValues
+import android.content.Context
+import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteOpenHelper
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.Locale
+import kotlin.math.sqrt
+
+/**
+ * Pure-JVM 256-dim Matryoshka (MRL) vector helper for EmbeddingGemma-300M.
+ * Truncates full embeddings to [dim], L2-normalizes, and packs/unpacks compact SQLite BLOBs.
+ */
+object MatryoshkaVector {
+    const val DEFAULT_DIM = 256
+
+    fun truncateAndNormalize(vec: FloatArray, dim: Int = DEFAULT_DIM): FloatArray {
+        if (vec.isEmpty() || dim <= 0) return FloatArray(0)
+        val n = minOf(vec.size, dim)
+        var sumSq = 0.0
+        for (i in 0 until n) sumSq += vec[i].toDouble() * vec[i].toDouble()
+        val norm = sqrt(sumSq).toFloat()
+        val out = FloatArray(n)
+        if (norm > 1e-8f) {
+            for (i in 0 until n) out[i] = vec[i] / norm
+        }
+        return out
+    }
+
+    fun cosine(a: FloatArray, b: FloatArray): Float {
+        val n = minOf(a.size, b.size)
+        if (n == 0) return 0f
+        var dot = 0f
+        var na = 0f
+        var nb = 0f
+        for (i in 0 until n) {
+            dot += a[i] * b[i]
+            na += a[i] * a[i]
+            nb += b[i] * b[i]
+        }
+        val denom = sqrt(na * nb)
+        return if (denom > 1e-8f) (dot / denom).coerceIn(-1f, 1f) else 0f
+    }
+
+    fun toBytes(vec: FloatArray): ByteArray {
+        val buf = ByteBuffer.allocate(vec.size * 4).order(ByteOrder.LITTLE_ENDIAN)
+        for (v in vec) buf.putFloat(v)
+        return buf.array()
+    }
+
+    fun fromBytes(bytes: ByteArray): FloatArray {
+        if (bytes.size % 4 != 0) return FloatArray(0)
+        val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        return FloatArray(bytes.size / 4) { buf.getFloat() }
+    }
+}
+
+/** Parameterized procedural memory entry persisted with FTS5 + 256-dim MRL embedding. */
+data class ProceduralTrajectory(
+    val id: Long = 0L,
+    val packageName: String,
+    val appVersion: String,
+    val intentTemplate: String,
+    val screenSignature: String,
+    val steps: List<String>,
+    val userSlots: Map<String, String> = emptyMap(),
+    val tip: String? = null,
+    val embedding: FloatArray = FloatArray(0),
+    val successes: Int = 1,
+    val failures: Int = 0,
+    val updatedAt: Long = System.currentTimeMillis(),
+) {
+    /** True when repeated drift failures demoted this trajectory below automatic replay trust. */
+    fun isDrifted(): Boolean = failures >= 2 && failures >= successes
+}
+
+/** Pure-JVM slot substitution + hybrid FTS/lexical + cosine ranker. */
+object ProceduralRetriever {
+    fun substituteSlots(template: String, slots: Map<String, String>): String {
+        var out = template
+        for ((k, v) in slots) {
+            out = out.replace("{$k}", v)
+        }
+        return out
+    }
+
+    fun templateize(text: String, slotValue: String, slotName: String): String {
+        if (slotValue.isBlank()) return text
+        return text.replace(slotValue, "{$slotName}", ignoreCase = true)
+    }
+
+    private fun tokenOverlap(query: String, candidate: String): Float {
+        val q = query.lowercase(Locale.ROOT).split(Regex("\\W+")).filter { it.length >= 2 }.toSet()
+        val c = candidate.lowercase(Locale.ROOT).split(Regex("\\W+")).filter { it.length >= 2 }.toSet()
+        if (q.isEmpty() || c.isEmpty()) return 0f
+        return q.intersect(c).size.toFloat() / q.size.toFloat()
+    }
+
+    /**
+     * Ranks non-drifted trajectories matching [packageName] using hybrid score:
+     * `0.40 * lexical/FTS5 + 0.60 * MRL cosine`. Returns top hit when score >= [minScore].
+     */
+    fun bestMatch(
+        query: String,
+        queryEmbedding: FloatArray,
+        packageName: String?,
+        candidates: List<ProceduralTrajectory>,
+        minScore: Float = 0.62f,
+    ): ProceduralTrajectory? {
+        val qMrl = MatryoshkaVector.truncateAndNormalize(queryEmbedding)
+        return candidates
+            .filterNot { it.isDrifted() }
+            .filter { packageName.isNullOrBlank() || it.packageName.equals(packageName, ignoreCase = true) }
+            .map { traj ->
+                val lex = tokenOverlap(query, traj.intentTemplate)
+                val cos = if (qMrl.isNotEmpty() && traj.embedding.isNotEmpty()) {
+                    MatryoshkaVector.cosine(qMrl, traj.embedding).coerceAtLeast(0f)
+                } else 0f
+                val score = if (qMrl.isNotEmpty() && traj.embedding.isNotEmpty()) {
+                    0.40f * lex + 0.60f * cos
+                } else lex
+                traj to score
+            }
+            .filter { it.second >= minScore }
+            .maxByOrNull { it.second }
+            ?.first
+    }
+}
+
+/**
+ * Persistent SQLite procedural memory store combining FTS5 text indexing with
+ * compact 256-dim L2-normalized Matryoshka BLOBs from EmbeddingGemma-300M.
+ */
+class ProceduralMemoryStore(context: Context) :
+    SQLiteOpenHelper(context, DB_NAME, null, DB_VERSION) {
+
+    override fun onCreate(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS trajectories (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                package_name TEXT NOT NULL,
+                app_version TEXT NOT NULL,
+                intent_template TEXT NOT NULL,
+                screen_signature TEXT NOT NULL,
+                steps_blob TEXT NOT NULL,
+                user_slots TEXT NOT NULL,
+                tip TEXT,
+                embedding BLOB,
+                successes INTEGER NOT NULL DEFAULT 1,
+                failures INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+        db.execSQL(
+            """
+            CREATE VIRTUAL TABLE IF NOT EXISTS trajectories_fts USING fts5(
+                intent_template, tip, content='trajectories', content_rowid='id'
+            )
+            """.trimIndent()
+        )
+    }
+
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        db.execSQL("DROP TABLE IF EXISTS trajectories_fts")
+        db.execSQL("DROP TABLE IF EXISTS trajectories")
+        onCreate(db)
+    }
+
+    fun save(traj: ProceduralTrajectory): Long {
+        val mrl = MatryoshkaVector.truncateAndNormalize(traj.embedding)
+        val cv = ContentValues().apply {
+            put("package_name", traj.packageName)
+            put("app_version", traj.appVersion)
+            put("intent_template", traj.intentTemplate)
+            put("screen_signature", traj.screenSignature)
+            put("steps_blob", traj.steps.joinToString("\n"))
+            put("user_slots", traj.userSlots.entries.joinToString("||") { "${it.key}=${it.value}" })
+            put("tip", traj.tip)
+            put("embedding", if (mrl.isNotEmpty()) MatryoshkaVector.toBytes(mrl) else null)
+            put("successes", traj.successes)
+            put("failures", traj.failures)
+            put("updated_at", traj.updatedAt)
+        }
+        val db = writableDatabase
+        val id = db.insert("trajectories", null, cv)
+        if (id > 0) {
+            db.execSQL(
+                "INSERT INTO trajectories_fts(rowid, intent_template, tip) VALUES (?, ?, ?)",
+                arrayOf<Any?>(id, traj.intentTemplate, traj.tip.orEmpty()),
+            )
+        }
+        return id
+    }
+
+    fun recordFailure(id: Long) {
+        writableDatabase.execSQL(
+            "UPDATE trajectories SET failures = failures + 1, updated_at = ? WHERE id = ?",
+            arrayOf<Any>(System.currentTimeMillis(), id),
+        )
+    }
+
+    fun recordSuccess(id: Long) {
+        writableDatabase.execSQL(
+            "UPDATE trajectories SET successes = successes + 1, updated_at = ? WHERE id = ?",
+            arrayOf<Any>(System.currentTimeMillis(), id),
+        )
+    }
+
+    fun findBest(query: String, queryEmbedding: FloatArray, packageName: String?): ProceduralTrajectory? {
+        val list = mutableListOf<ProceduralTrajectory>()
+        val db = readableDatabase
+        val cursor = if (!packageName.isNullOrBlank()) {
+            db.rawQuery(
+                "SELECT id, package_name, app_version, intent_template, screen_signature, steps_blob, user_slots, tip, embedding, successes, failures, updated_at FROM trajectories WHERE package_name = ? LIMIT 500",
+                arrayOf(packageName),
+            )
+        } else {
+            db.rawQuery(
+                "SELECT id, package_name, app_version, intent_template, screen_signature, steps_blob, user_slots, tip, embedding, successes, failures, updated_at FROM trajectories LIMIT 500",
+                null,
+            )
+        }
+        cursor.use { c ->
+            while (c.moveToNext()) {
+                val slots = c.getString(6).split("||").mapNotNull { kv ->
+                    val idx = kv.indexOf('=')
+                    if (idx > 0) kv.substring(0, idx) to kv.substring(idx + 1) else null
+                }.toMap()
+                list.add(
+                    ProceduralTrajectory(
+                        id = c.getLong(0),
+                        packageName = c.getString(1),
+                        appVersion = c.getString(2),
+                        intentTemplate = c.getString(3),
+                        screenSignature = c.getString(4),
+                        steps = c.getString(5).lines().filter { it.isNotBlank() },
+                        userSlots = slots,
+                        tip = c.getString(7)?.takeIf { it.isNotBlank() },
+                        embedding = c.getBlob(8)?.let { MatryoshkaVector.fromBytes(it) } ?: FloatArray(0),
+                        successes = c.getInt(9),
+                        failures = c.getInt(10),
+                        updatedAt = c.getLong(11),
+                    )
+                )
+            }
+        }
+        return ProceduralRetriever.bestMatch(query, queryEmbedding, packageName, list)
+    }
+
+    companion object {
+        const val DB_NAME = "pixeldrive_procedural.db"
+        const val DB_VERSION = 1
+    }
+}

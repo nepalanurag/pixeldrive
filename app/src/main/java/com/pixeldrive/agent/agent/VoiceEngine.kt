@@ -198,6 +198,9 @@ class VoiceEngine internal constructor(
     private var partialCommit: Runnable? = null
     private var fastPartialCommit: Runnable? = null
     private val fastPartialTracker = FastPartialCommitPolicy.Tracker()
+    private val turnEndpoint = TurnEndpointStateMachine()
+    private val audioRing = AudioRingBuffer()
+    private val sileroVad by lazy { context?.let { SileroVadGate(it) } }
     private val muteState = MusicMuteStateMachine()
     private val pausedMediaTokens = mutableSetOf<MediaSession.Token>()
     private var speakerBleedCheck: Runnable? = null
@@ -584,6 +587,24 @@ class VoiceEngine internal constructor(
                 val pipeEnergySeen = commandPipe?.speechEnergySeen == true
                 val musicActive = isMusicActive()
                 cancelPartialCommit()
+                cancelFastPartialCommit()
+                if (SttAudioSourcePolicy.isTimeoutError(error) &&
+                    SttPartialResultPolicy.shouldCommitOnTimeout(pipeFinalDelivered, lastPartialText)
+                ) {
+                    val chosen = TranscriptReranker.rerank(listOf(lastPartialText.trim()), activeBiasing)
+                    if (chosen.isNotEmpty() && MediaSpeechGuard.isValidUtterance(chosen)) {
+                        pipeFinalDelivered = true
+                        pipeTimeoutStreak = 0
+                        lastPartialText = ""
+                        stopCommandPipe()
+                        Log.i("PixelDriveVoice", "System STT -> ${chosen.take(120)} (timeout partial commit, error=$error)")
+                        muteState.markCommand(chosen)
+                        callback.onSpeechActivity()
+                        callback.onTranscript(chosen)
+                        scheduleSystemRestart(generation, 60L)
+                        return
+                    }
+                }
                 if (SttAudioSourcePolicy.shouldFallbackOnError(error, usingPipe, audioSourceFallbackTried)) {
                     audioSourceFallbackTried = true
                     pipeTimeoutStreak = 0
@@ -668,6 +689,8 @@ class VoiceEngine internal constructor(
                     callback.onSpeechActivity()
                     if (!finalPartial) callback.onPartialTranscript(text)
                     val changed = fastPartialTracker.onPartial(text, SystemClock.uptimeMillis())
+                    turnEndpoint.onSpeechFrame(SystemClock.uptimeMillis())
+                    turnEndpoint.onPartial(text, SystemClock.uptimeMillis())
                     if (changed) {
                         cancelFastPartialCommit()
                         if (FastPartialCommitPolicy.isEligible(text)) {
@@ -751,9 +774,30 @@ class VoiceEngine internal constructor(
                     usingAudioSourcePipe, pipeFinalDelivered, lastPartialText,
                 )
             ) return@Runnable
+            val chosen = TranscriptReranker.rerank(listOf(lastPartialText.trim()), activeBiasing)
+            val decision = turnEndpoint.evaluatePause(SystemClock.uptimeMillis(), chosen, smartTurnScore = null)
+            if (decision == TurnEndpointStateMachine.Decision.HOLD_LISTENING &&
+                TurnEndpointStateMachine.isLikelyIncomplete(chosen)
+            ) {
+                Log.d("PixelDriveVoice", "Holding mid-sentence pause open for '${chosen.take(60)}'")
+                partialCommit = null
+                main.postDelayed({
+                    if (token == listenerToken && loopGeneration == generation && mode == Mode.COMMAND && !paused && !pipeFinalDelivered) {
+                        pipeFinalDelivered = true
+                        val held = TranscriptReranker.rerank(listOf(lastPartialText.trim()), activeBiasing)
+                        stopCommandPipe()
+                        if (held.isNotEmpty() && MediaSpeechGuard.isValidUtterance(held)) {
+                            Log.i("PixelDriveVoice", "System STT -> ${held.take(120)} (max-silence fallback)")
+                            muteState.markCommand(held)
+                            callback.onTranscript(held)
+                        }
+                        scheduleSystemRestart(generation, 60L)
+                    }
+                }, TurnEndpointStateMachine.DEFAULT_MAX_SILENCE_MS)
+                return@Runnable
+            }
             pipeFinalDelivered = true
             pipeTimeoutStreak = 0
-            val chosen = TranscriptReranker.rerank(listOf(lastPartialText.trim()), activeBiasing)
             stopCommandPipe()
             Log.i(
                 "PixelDriveVoice",
@@ -810,6 +854,7 @@ class VoiceEngine internal constructor(
         cancelPartialCommit()
         cancelFastPartialCommit()
         fastPartialTracker.reset()
+        turnEndpoint.reset()
         pipeFinalDelivered = false
         lastPartialText = ""
     }
@@ -966,6 +1011,7 @@ class VoiceEngine internal constructor(
     fun stop() {
         stopLoop()
         abandonCommandAudioFocus()
+        runCatching { sileroVad?.close() }
         paused = false
         mode = Mode.NONE
     }
@@ -1417,6 +1463,12 @@ object SttPartialResultPolicy {
         alreadyDelivered: Boolean,
         lastPartial: String,
     ): Boolean = usingPipe && !alreadyDelivered && lastPartial.isNotBlank()
+
+    /** Never drop a valid partial transcript when SpeechRecognizer times out after a pause. */
+    fun shouldCommitOnTimeout(
+        alreadyDelivered: Boolean,
+        lastPartial: String,
+    ): Boolean = !alreadyDelivered && lastPartial.isNotBlank()
 }
 
 /** Pure policy for the API 33+ EXTRA_AUDIO_SOURCE pipe and its one-time fallback. */

@@ -31,8 +31,26 @@ internal object Gemma4SharedEngine {
     private val beforeReleaseHooks = mutableListOf<Pair<Any, () -> Unit>>()
     private var engine: Engine? = null
     private var loadedPath: String? = null
+    private val failedPaths = mutableSetOf<String>()
 
-    /** Monotonically increasing counter incremented on every engine load or release. */
+    /** Returns true if [file] previously failed to load during this process lifetime. */
+    fun hasFailed(file: File): Boolean = synchronized(lock) { file.absolutePath in failedPaths }
+
+    /** Clears recorded load failures (useful for tests or manual retries). */
+    fun clearFailures() = synchronized(lock) { failedPaths.clear() }
+
+    /** Returns the highest-priority candidate file that exists, is non-empty, and has not failed. */
+    fun selectPreferredModel(candidates: List<File>): File? = synchronized(lock) {
+        candidates.firstOrNull { it.isFile && it.length() > 0L && it.absolutePath !in failedPaths }
+            ?: candidates.firstOrNull { it.isFile && it.length() > 0L }
+    }
+
+    /** Human-friendly active model name (`E4B` / `E2B` / filename). */
+    val activeModelName: String? get() = loadedPath?.let { File(it).name }
+
+    /**
+     * Monotonically increasing counter incremented on every engine load or release.
+     */
     @Volatile var generation: Long = 0L
         private set
     @Volatile var backendName: String? = null
@@ -67,6 +85,31 @@ internal object Gemma4SharedEngine {
     fun ensureEngine(file: File, nativeLibraryDir: String, cacheDir: File): Engine? = synchronized(lock) {
         val existing = engine
         if (existing != null && loadedPath == file.absolutePath) return existing
+        val fallback = if (file.absolutePath in failedPaths) null else tryInitLocked(file, nativeLibraryDir, cacheDir)
+        return fallback
+    }
+
+    /**
+     * Tries each candidate bundle in preference order (e.g., E4B first, E2B second).
+     * Any candidate that fails to initialize is recorded in [failedPaths] so subsequent
+     * steps immediately reuse the working fallback without retrying a broken bundle.
+     */
+    fun ensurePreferredEngine(candidates: List<File>, nativeLibraryDir: String, cacheDir: File): Engine? = synchronized(lock) {
+        val existing = engine
+        if (existing != null && loadedPath != null && candidates.any { it.absolutePath == loadedPath }) {
+            return existing
+        }
+        val ordered = candidates.filter { it.isFile && it.length() > 0L && it.absolutePath !in failedPaths }
+        for (file in ordered) {
+            val loaded = tryInitLocked(file, nativeLibraryDir, cacheDir)
+            if (loaded != null) return loaded
+            failedPaths.add(file.absolutePath)
+            Log.w(TAG, "Marking ${file.name} as failed for this session; falling back to next candidate if available")
+        }
+        return null
+    }
+
+    private fun tryInitLocked(file: File, nativeLibraryDir: String, cacheDir: File): Engine? {
         releaseLocked()
         val cache = File(cacheDir, CACHE_SUBDIR).apply { mkdirs() }
         val libDir = nativeLibraryDir.trim()
@@ -79,6 +122,7 @@ internal object Gemma4SharedEngine {
             maxNumImages = MAX_NUM_IMAGES,
             cacheDir = cache.absolutePath,
         )
+        val modelTag = if (file.name.contains("E4B", ignoreCase = true)) "E4B" else "E2B"
 
         // Preferred path: text decoder and vision encoder both on the Tensor G6 NPU.
         var candidate: Engine? = null
@@ -97,7 +141,7 @@ internal object Gemma4SharedEngine {
             bindReleaseHookLocked()
             Log.i(
                 TAG,
-                "LiteRT-LM Gemma 4 E2B ready backend=NPU visionBackend=NPU visionBackendFallback=false " +
+                "LiteRT-LM Gemma 4 $modelTag ready backend=NPU visionBackend=NPU visionBackendFallback=false " +
                     "model=${file.name} nativeLibraryDir=${libDir.ifBlank { "(default)" }} initMs=$initMs",
             )
             return candidate
@@ -106,7 +150,7 @@ internal object Gemma4SharedEngine {
             runCatching { candidate?.close() }
             Log.w(
                 TAG,
-                "LiteRT-LM Gemma 4 E2B init failed backend=NPU visionBackend=NPU model=${file.name} " +
+                "LiteRT-LM Gemma 4 $modelTag init failed backend=NPU visionBackend=NPU model=${file.name} " +
                     "after ${SystemClock.elapsedRealtime() - started} ms; retrying visionBackend=GPU with text backend=NPU: " +
                     "${e.javaClass.simpleName}: ${e.message}",
             )
@@ -127,7 +171,7 @@ internal object Gemma4SharedEngine {
             bindReleaseHookLocked()
             Log.i(
                 TAG,
-                "LiteRT-LM Gemma 4 E2B ready backend=NPU visionBackend=GPU visionBackendFallback=true " +
+                "LiteRT-LM Gemma 4 $modelTag ready backend=NPU visionBackend=GPU visionBackendFallback=true " +
                     "model=${file.name} nativeLibraryDir=${libDir.ifBlank { "(default)" }} initMs=$initMs",
             )
             return candidate
@@ -140,7 +184,7 @@ internal object Gemma4SharedEngine {
             lastError = "${e.javaClass.simpleName}: ${e.message}"
             Log.e(
                 TAG,
-                "LiteRT-LM Gemma 4 E2B init failed backend=NPU visionBackend=GPU model=${file.name} " +
+                "LiteRT-LM Gemma 4 $modelTag init failed backend=NPU visionBackend=GPU model=${file.name} " +
                     "initMs=$initMs (text decoder must stay NPU; no CPU fallback): " +
                     "${e.javaClass.simpleName}: ${e.message}; " +
                     "NPU vision attempt: ${npuError.javaClass.simpleName}: ${npuError.message}",

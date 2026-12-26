@@ -125,12 +125,21 @@ object AgentModels {
 /** Model file locations in app-internal storage (see scripts/download_models.sh). */
 object ModelPaths {
     const val EMBEDDING = "models/embeddinggemma-300m.litertlm"
-    /** Unified Gemma 4 E2B multimodal screen agent on the Tensor G6 NPU. */
-    const val ROUTER = "models/gemma-4-E2B-it_Google_Tensor_G6.litertlm"
+    /** Preferred Gemma 4 E4B multimodal Tensor G6 bundle (falls back cleanly to E2B if absent or fails). */
+    const val ROUTER_E4B = "models/Gemma4-E4B-IT_Tensor_G6.litertlm"
+    /** Verified Gemma 4 E2B multimodal screen agent on the Tensor G6 NPU. */
+    const val ROUTER_E2B = "models/gemma-4-E2B-it_Google_Tensor_G6.litertlm"
+    /** Default alias kept for existing residency specs and compatibility. */
+    const val ROUTER = ROUTER_E2B
+    /** Opt-in flag: E4B loaded on NPU (2.8s init) but regressed to 6.8-9.6s/text & 23.9s/vision on LiteRT-LM 0.20.1 without MTP. */
+    @Volatile var preferE4B: Boolean = false
+    /** Ordered preference list: verified fast E2B by default; E4B first when opted in. */
+    val ROUTER_CANDIDATES: List<String>
+        get() = if (preferE4B) listOf(ROUTER_E4B, ROUTER_E2B) else listOf(ROUTER_E2B, ROUTER_E4B)
     /** Optional Laya-Android 322M accessibility-tree typed-decision policy. */
     const val UI_POLICY = "models/laya_android.tflite"
     /** Compact LTOK v1 Metaspace+BPE tokenizer matching ByunByun/laya-android. */
     const val UI_POLICY_TOKENIZER = "models/laya_tokenizer.bin"
-    /** Compatibility alias: vision reuses the same resident Gemma 4 E2B engine. */
+    /** Compatibility alias: vision reuses the same resident Gemma 4 engine. */
     const val NPU_VISION = ROUTER
 }
