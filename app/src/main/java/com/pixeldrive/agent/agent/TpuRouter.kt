@@ -137,6 +137,98 @@ object NodeClickPolicy {
     }
 }
 
+/**
+ * Dia-style editable focus priority:
+ * 1) Focused EditText
+ * 2) EditText nearest to the last tap point
+ * 3) Remaining editable nodes in top-to-bottom reading order.
+ */
+object FocusInputRanker {
+    data class EditableCandidate(
+        val index: Int,
+        val isFocused: Boolean,
+        val centerX: Int,
+        val centerY: Int,
+        val top: Int,
+        val left: Int,
+    )
+
+    fun pickBest(
+        candidates: List<EditableCandidate>,
+        lastTapX: Int? = null,
+        lastTapY: Int? = null,
+    ): EditableCandidate? {
+        if (candidates.isEmpty()) return null
+        candidates.firstOrNull { it.isFocused }?.let { return it }
+        if (lastTapX != null && lastTapY != null) {
+            return candidates.minByOrNull { c ->
+                val dx = (c.centerX - lastTapX).toLong()
+                val dy = (c.centerY - lastTapY).toLong()
+                dx * dx + dy * dy
+            }
+        }
+        return candidates.sortedWith(compareBy<EditableCandidate> { it.top }.thenBy { it.left }).firstOrNull()
+    }
+}
+
+/** Parses deterministic in-app search macros ("search for X", "open Y and search for X"). */
+object SearchInAppMacro {
+    data class Spec(val query: String)
+
+    private val searchInAppRegex = Regex(
+        """(?i)^(?:please\s+)?(?:search(?:\s+for)?|look\s+up|find)\s+(.+?)(?:\s+(?:here|in\s+app|in\s+this\s+app))?$"""
+    )
+
+    fun parse(raw: String): Spec? {
+        val t = raw.trim().trim('.', '!', '?')
+        if (t.isEmpty() || t.contains("google maps", ignoreCase = true) || t.contains("on maps", ignoreCase = true)) return null
+        if (t.contains(" and ", ignoreCase = true) || t.contains(" then ", ignoreCase = true)) return null
+        val m = searchInAppRegex.matchEntire(t) ?: return null
+        val q = m.groupValues[1].trim()
+        if (q.isEmpty() || q.length > 80 || DeicticResolver.isDeicticPlace(q) || MenuControlGuard.wantsPlaceMenu(t)) return null
+        return Spec(q)
+    }
+}
+
+/**
+ * OpenPhoneUse-style per-app dynamic tip injector (`addTips`). Appends concise,
+ * app-specific guidance once per package per run instead of bloating the global prompt.
+ */
+object AppTipsProvider {
+    private const val MAPS_TIP =
+        "Maps: Prefer place Menu tab/chip over Overflow menu; stop immediately once active nav (Exit navigation/ETA bar) appears."
+    private const val CHAT_TIP =
+        "Chat: If the contact is visible, tap their row; otherwise tap Search or New chat. Verify the open chat header matches before composing."
+
+    fun tipForPackage(packageName: String?): String? {
+        val pkg = packageName.orEmpty().lowercase(java.util.Locale.ROOT)
+        return when {
+            pkg.contains("maps") -> MAPS_TIP
+            pkg == "com.whatsapp" || pkg == "com.google.android.apps.messaging" || pkg == "org.thoughtcrime.securesms" -> CHAT_TIP
+            else -> null
+        }
+    }
+
+    class Tracker {
+        private val shown = mutableSetOf<String>()
+        fun consume(packageName: String?): String? {
+            val pkg = packageName?.trim()?.lowercase(java.util.Locale.ROOT)?.takeIf { it.isNotEmpty() } ?: return null
+            val tip = tipForPackage(pkg) ?: return null
+            return if (shown.add(pkg)) tip else null
+        }
+        fun reset() = shown.clear()
+    }
+}
+
+/** Pure-JVM 2-identical-read stability predicate preventing taps during UI transitions. */
+object ScreenStabilityPolicy {
+    const val POLL_MS = 100L
+    const val MAX_WAIT_MS = 500L
+
+    fun isStable(previousSignature: String?, currentSignature: String): Boolean =
+        previousSignature != null && previousSignature.isNotEmpty() && previousSignature == currentSignature
+}
+
 /** Detects active Google Maps turn-by-turn navigation so loops stop right after Start. */
 object MapsNavigationDetector {
     private val navCueLabels = setOf(
@@ -403,6 +495,7 @@ data class PhoneState(
     val workingNote: String? = null,
     val incident: String? = null,
     val activeContext: String? = null,
+    val appTip: String? = null,
 )
 
 /**
@@ -1315,6 +1408,8 @@ object NpuAgentPrompt {
         if (!incident.isNullOrEmpty()) sb.append("Incident: ").append(incident).append('\n')
         val activeCtx = state.activeContext?.replace(Regex("\\s+"), " ")?.trim()?.let { sanitizeForModel(it, 600) }
         if (!activeCtx.isNullOrEmpty()) sb.append("ActiveContext: ").append(activeCtx).append('\n')
+        val tip = state.appTip?.replace(Regex("\\s+"), " ")?.trim()?.let { sanitizeForModel(it, 200) }
+        if (!tip.isNullOrEmpty()) sb.append("Tip: ").append(tip).append('\n')
         sb.append("Keyboard: ").append(if (state.keyboardVisible) "visible" else "hidden").append('\n')
         val focused = state.focusedElement?.replace(Regex("\\s+"), " ")?.trim()?.let { sanitizeForModel(it, 60) }
             ?.takeIf { it.isNotEmpty() } ?: "none"

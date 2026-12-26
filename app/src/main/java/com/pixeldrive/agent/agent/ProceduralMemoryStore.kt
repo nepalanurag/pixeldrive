@@ -74,6 +74,11 @@ data class ProceduralTrajectory(
 ) {
     /** True when repeated drift failures demoted this trajectory below automatic replay trust. */
     fun isDrifted(): Boolean = failures >= 2 && failures >= successes
+
+    /** True when this trajectory contains concrete, executable replay steps (not just "Done"). */
+    fun hasReplayableSteps(): Boolean = steps.any {
+        it.startsWith("tap:") || it.startsWith("type:") || it.startsWith("open_app:")
+    }
 }
 
 /** Pure-JVM slot substitution + hybrid FTS/lexical + cosine ranker. */

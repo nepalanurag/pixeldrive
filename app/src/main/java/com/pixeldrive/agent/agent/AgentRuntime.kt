@@ -175,6 +175,8 @@ class AgentRuntime(
     private val ocrEngine by lazy { ScreenOcrEngine() }
     private val episodicMemory = EpisodicMemory(maxTurns = 4)
     private val proceduralMemory by lazy { ProceduralMemoryStore(ax) }
+    private var lastTapPoint: Pair<Int, Int>? = null
+    private val lastExecutedSteps = mutableListOf<String>()
     private val tier1a by lazy {
         Tier1AExecutor(
             ax,
@@ -676,6 +678,8 @@ class AgentRuntime(
         }
         cancelInFlight()
         pauseMicForAction()
+        lastExecutedSteps.clear()
+        lastTapPoint = null
         voice?.noteSubmittedCommand(text)
         overlay.clearAnswer()
         overlay.showTranscript(text)
@@ -799,10 +803,11 @@ class AgentRuntime(
                         if (targetPkg != null) {
                             val deadline = SystemClock.elapsedRealtime() + 1800
                             while (ax.foregroundPackage() != targetPkg && SystemClock.elapsedRealtime() < deadline) delay(80)
-                            // Give cold-starting apps a beat to replace splash/placeholder nodes.
-                            delay(350)
+                            awaitStableScreen(targetPkg)
                         }
                         val rest = compound.rest
+                        val searchSpec = SearchInAppMacro.parse(rest)
+                        if (searchSpec != null && executeSearchInAppMacro(searchSpec.query, started, token)) return@launch
                         if (tryAccessibilityTapFastPath(rest, ax.foregroundPackage(), started, token)) return@launch
                         if (router.hasRouterModel) {
                             runRouter(text, ax.foregroundPackage(), started, token, PreOpened(compound.app, pre.startedApp))
@@ -1107,6 +1112,13 @@ class AgentRuntime(
         val confirmations = ConfirmationTracker()
         val trajectory = mutableListOf<TrajectoryStep>()
         val startPackage = foreground ?: ax.foregroundPackage()
+        val tipTracker = AppTipsProvider.Tracker()
+        // Check persistent ProceduralMemoryStore before waking the NPU router so
+        // verified, non-drifted trajectories replay deterministically in 1-2 steps.
+        if (!informational && !startPackage.isNullOrBlank() && router.hasEmbeddingModel && preOpened == null) {
+            val replayed = tryReplayProceduralMemory(text, startPackage, started, token)
+            if (replayed) return
+        }
         var lastForeground = foreground
         var steps = 0
         var lookCount = 0
@@ -1437,6 +1449,7 @@ class AgentRuntime(
                     currentApp = NpuAgentPrompt.humanAppName(lastForeground),
                     goal = text,
                 ).takeIf { it.isNotBlank() },
+                appTip = tipTracker.consume(fgNow ?: lastForeground),
             )
             if (steps > 0 && MapsNavigationDetector.isStartDirectionsGoal(text) &&
                 MapsNavigationDetector.isActiveNavigationUi(fgNow ?: lastForeground, nodes, phoneState.visibleText)
@@ -1716,6 +1729,8 @@ class AgentRuntime(
                     lastScrollDir = null
                     anyTapSucceeded = true
                     lastSucceededTapLabel = node.label
+                    lastTapPoint = CoordinateMapper.toPixels(node.bounds.centerX, node.bounds.centerY, ax.currentGeometry())?.let { it.x to it.y }
+                    lastExecutedSteps.add("tap:${node.label.replace('\n', ' ').trim().take(48)}")
                     tappedElementKeys.add(elementKey)
                     val (postSig, postNodes) = if (isSwitchTap) {
                         afterSwitchNodes(node, screenSignature)
@@ -1883,17 +1898,26 @@ class AgentRuntime(
                         Log.i(TAG, "NPU type focus [${node.index}] method=$focusMethod ok=$focusOk")
                         delay(120)
                     }
-                    var ok = withContext(Dispatchers.Default) { ax.accessibilityType(typedText) }
+                    var ok = withContext(Dispatchers.Default) {
+                        ax.accessibilityType(typedText, lastTapPoint?.first, lastTapPoint?.second)
+                    }
                     if (!ok) ok = typeText(typedText)
                     if (!ok) {
                         delay(120)
-                        ok = withContext(Dispatchers.Default) { ax.accessibilityType(typedText) } || typeText(typedText)
+                        ok = withContext(Dispatchers.Default) {
+                            ax.accessibilityType(typedText, lastTapPoint?.first, lastTapPoint?.second)
+                        } || typeText(typedText)
                     }
                     var submitted: Boolean? = null
                     if (ok && pick.submit) {
                         delay(120)
-                        submitted = withContext(Dispatchers.Default) { ax.accessibilityImeEnter() } || typeKey("enter")
+                        submitted = withContext(Dispatchers.Default) {
+                            ax.accessibilitySubmitSearch(lastTapPoint?.first, lastTapPoint?.second)
+                        } || typeKey("enter")
                         if (submitted == true) delay(950)
+                    }
+                    if (ok) {
+                        lastExecutedSteps.add("type:${typedText.take(48)}${if (pick.submit) "|submit" else ""}")
                     }
                     steps++
                     val shown = typedText.replace('\n', ' ').take(32)
@@ -2170,6 +2194,174 @@ class AgentRuntime(
             delay(160)
         }
         return null
+    }
+
+    /**
+     * Fast 2-identical-read screen-stability check (poll every 100 ms, max ~500 ms)
+     * so PixelDrive stops tapping stale nodes mid-transition.
+     */
+    private suspend fun awaitStableScreen(expectedPkg: String? = null) {
+        val start = SystemClock.elapsedRealtime()
+        var prevSig: String? = null
+        while (SystemClock.elapsedRealtime() - start < ScreenStabilityPolicy.MAX_WAIT_MS) {
+            val fg = ax.foregroundPackage()
+            val nodes = withContext(Dispatchers.Default) {
+                runCatching { ax.interactiveNodes(NpuAgentPrompt.MAX_ELEMENTS) }.getOrDefault(emptyList())
+            }
+            if ((expectedPkg == null || fg == expectedPkg) && nodes.isNotEmpty()) {
+                val sig = screenSignatureOf(fg, nodes)
+                if (ScreenStabilityPolicy.isStable(prevSig, sig)) return
+                prevSig = sig
+            }
+            delay(ScreenStabilityPolicy.POLL_MS)
+        }
+    }
+
+    private suspend fun recordProceduralFailure(id: Long) {
+        withContext(Dispatchers.IO) { runCatching { proceduralMemory.recordFailure(id) } }
+    }
+
+    /**
+     * Replays a verified, non-drifted procedural trajectory from SQLite before waking the NPU.
+     * Verifies screen transition after each step; calls [ProceduralMemoryStore.recordFailure] on
+     * any drift and falls back cleanly to the normal NPU loop.
+     */
+    private suspend fun tryReplayProceduralMemory(
+        goal: String,
+        packageName: String,
+        started: Long,
+        token: Long,
+    ): Boolean {
+        if (ax.isForegroundDenied() || SecurityGuardrails.isDeniedPackage(packageName)) return false
+        val traj = withContext(Dispatchers.IO) {
+            runCatching {
+                val emb = router.embedder.embed(goal)
+                proceduralMemory.findBest(goal, emb, packageName)
+            }.getOrNull()
+        } ?: return false
+        if (!traj.hasReplayableSteps() || traj.isDrifted()) return false
+        // Never replay trajectories containing actions gated by ConfirmationPolicy; let the normal loop handle gating.
+        if (traj.steps.any { s ->
+                s.startsWith("tap:") && ConfirmationPolicy.detectUi(s.removePrefix("tap:").trim(), null, packageName) != null
+            }
+        ) {
+            Log.i(TAG, "ProceduralMemory skip id=${traj.id}: contains gated action")
+            return false
+        }
+        Log.i(TAG, "ProceduralMemory hit id=${traj.id} template='${traj.intentTemplate.take(40)}' steps=${traj.steps.size}")
+        val beforeNodes = withContext(Dispatchers.Default) {
+            runCatching { ax.interactiveNodes(NpuAgentPrompt.MAX_ELEMENTS) }.getOrDefault(emptyList())
+        }
+        var lastSig = screenSignatureOf(packageName, beforeNodes)
+        var replayedAny = false
+        for (rawStep in traj.steps) {
+            val fgNow = ax.foregroundPackage()
+            if (ax.isForegroundDenied() || SecurityGuardrails.isDeniedPackage(fgNow)) return false
+            val step = ProceduralRetriever.substituteSlots(rawStep, traj.userSlots)
+            when {
+                step.startsWith("tap:") -> {
+                    val label = step.removePrefix("tap:").trim()
+                    if (ConfirmationPolicy.detectUi(label, null, fgNow) != null) return false
+                    val match = withContext(Dispatchers.Default) { ax.findNodeForAction(label, preferSwitch = false) }
+                    if (match == null) {
+                        recordProceduralFailure(traj.id)
+                        Log.w(TAG, "ProceduralMemory drift on id=${traj.id}: tap target '$label' missing; falling back to NPU")
+                        return false
+                    }
+                    val res = withContext(Dispatchers.Default) { ax.clickMatchVerified(match) }
+                    if (!res.verified || (!res.ok && res.liveRect == null)) {
+                        recordProceduralFailure(traj.id)
+                        return false
+                    }
+                    val ok = if (res.ok) true else {
+                        val lr = res.liveRect ?: match.rect
+                        dispatchTapAwait(lr.exactCenterX(), lr.exactCenterY())
+                    }
+                    if (!ok) {
+                        recordProceduralFailure(traj.id)
+                        return false
+                    }
+                    replayedAny = true
+                    delay(260L)
+                }
+                step.startsWith("type:") -> {
+                    val body = step.removePrefix("type:")
+                    val doSubmit = body.endsWith("|submit")
+                    val textVal = body.removeSuffix("|submit")
+                    var ok = withContext(Dispatchers.Default) { ax.accessibilityType(textVal, lastTapPoint?.first, lastTapPoint?.second) }
+                    if (!ok) ok = typeText(textVal)
+                    if (!ok) {
+                        recordProceduralFailure(traj.id)
+                        return false
+                    }
+                    if (doSubmit) {
+                        delay(100L)
+                        withContext(Dispatchers.Default) { ax.accessibilitySubmitSearch(lastTapPoint?.first, lastTapPoint?.second) } || typeKey("enter")
+                        delay(500L)
+                    }
+                    replayedAny = true
+                }
+                else -> {
+                    recordProceduralFailure(traj.id)
+                    return false
+                }
+            }
+            val afterNodes = withContext(Dispatchers.Default) {
+                runCatching { ax.interactiveNodes(NpuAgentPrompt.MAX_ELEMENTS) }.getOrDefault(emptyList())
+            }
+            val afterSig = screenSignatureOf(ax.foregroundPackage(), afterNodes)
+            if (afterSig == lastSig && traj.steps.size > 1) {
+                recordProceduralFailure(traj.id)
+                Log.w(TAG, "ProceduralMemory drift on id=${traj.id}: screen unchanged after '$step'; falling back to NPU")
+                return false
+            }
+            lastSig = afterSig
+        }
+        if (replayedAny) {
+            withContext(Dispatchers.IO) { runCatching { proceduralMemory.recordSuccess(traj.id) } }
+            val elapsed = SystemClock.elapsedRealtime() - started
+            finish(token, true, "Done", "Memory · $elapsed ms")
+            return true
+        }
+        return false
+    }
+
+    /**
+     * Compound deterministic SearchInApp macro:
+     * tap search bar -> type text -> verify text landed in EditText -> IME Enter / Search action.
+     */
+    private suspend fun executeSearchInAppMacro(query: String, started: Long, token: Long): Boolean {
+        if (ax.isForegroundDenied() || SecurityGuardrails.isDeniedPackage(ax.foregroundPackage())) return false
+        val searchRect = withContext(Dispatchers.Default) {
+            ax.findEditableRect(lastTapPoint?.first, lastTapPoint?.second) ?: ax.findSearchControlRect()
+        } ?: return false
+        val sx = searchRect.exactCenterX()
+        val sy = searchRect.exactCenterY()
+        lastTapPoint = sx.toInt() to sy.toInt()
+        overlay.showTapRing(sx, sy)
+        dispatchTapAwait(sx, sy)
+        delay(220L)
+        var typed = withContext(Dispatchers.Default) {
+            ax.accessibilityType(query, lastTapPoint?.first, lastTapPoint?.second)
+        }
+        if (!typed) typed = typeText(query)
+        if (!typed) return false
+        delay(120L)
+        val landed = withContext(Dispatchers.Default) {
+            ax.editableText(lastTapPoint?.first, lastTapPoint?.second)
+        }
+        if (landed != null && !landed.contains(query, ignoreCase = true)) {
+            Log.w(TAG, "SearchInApp macro text verification missed (got='${landed.take(32)}')")
+            return false
+        }
+        val submitted = withContext(Dispatchers.Default) {
+            ax.accessibilitySubmitSearch(lastTapPoint?.first, lastTapPoint?.second)
+        } || typeKey("enter")
+        val elapsed = SystemClock.elapsedRealtime() - started
+        Log.i(TAG, "SearchInApp macro '$query' submitted=$submitted in $elapsed ms")
+        lastExecutedSteps.add("type:$query|submit")
+        finish(token, submitted, if (submitted) "Searching for $query" else "Typed $query", "Macro · $elapsed ms")
+        return true
     }
 
     /** Wait briefly for the accessibility tree to settle after a screen transition. */
@@ -3746,7 +3938,7 @@ class AgentRuntime(
                                     appVersion = "",
                                     intentTemplate = goal.take(120),
                                     screenSignature = screenType,
-                                    steps = listOf(message.take(80)),
+                                    steps = lastExecutedSteps.toList().ifEmpty { listOf(message.take(80)) },
                                     embedding = emb,
                                 )
                             )

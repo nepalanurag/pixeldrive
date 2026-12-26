@@ -775,27 +775,8 @@ class VoiceEngine internal constructor(
                 )
             ) return@Runnable
             val chosen = TranscriptReranker.rerank(listOf(lastPartialText.trim()), activeBiasing)
-            val decision = turnEndpoint.evaluatePause(SystemClock.uptimeMillis(), chosen, smartTurnScore = null)
-            if (decision == TurnEndpointStateMachine.Decision.HOLD_LISTENING &&
-                TurnEndpointStateMachine.isLikelyIncomplete(chosen)
-            ) {
-                Log.d("PixelDriveVoice", "Holding mid-sentence pause open for '${chosen.take(60)}'")
-                partialCommit = null
-                main.postDelayed({
-                    if (token == listenerToken && loopGeneration == generation && mode == Mode.COMMAND && !paused && !pipeFinalDelivered) {
-                        pipeFinalDelivered = true
-                        val held = TranscriptReranker.rerank(listOf(lastPartialText.trim()), activeBiasing)
-                        stopCommandPipe()
-                        if (held.isNotEmpty() && MediaSpeechGuard.isValidUtterance(held)) {
-                            Log.i("PixelDriveVoice", "System STT -> ${held.take(120)} (max-silence fallback)")
-                            muteState.markCommand(held)
-                            callback.onTranscript(held)
-                        }
-                        scheduleSystemRestart(generation, 60L)
-                    }
-                }, TurnEndpointStateMachine.DEFAULT_MAX_SILENCE_MS)
-                return@Runnable
-            }
+            // onEndOfSpeech has already fired (SpeechRecognizer closed speech); commit immediately
+            // without adding a dead 2-second stall.
             pipeFinalDelivered = true
             pipeTimeoutStreak = 0
             stopCommandPipe()

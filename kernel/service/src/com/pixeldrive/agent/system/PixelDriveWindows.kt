@@ -34,6 +34,7 @@ import com.pixeldrive.agent.agent.TriggerConditions
 import com.pixeldrive.agent.agent.UiNode
 import com.pixeldrive.agent.agent.UiSnapshot
 import com.pixeldrive.agent.agent.CustomAccessibilityActionPolicy
+import com.pixeldrive.agent.agent.FocusInputRanker
 import com.pixeldrive.agent.agent.ListNavigation
 import com.pixeldrive.agent.agent.TweetClickPolicy
 import com.pixeldrive.agent.agent.NormalizedRect
@@ -968,7 +969,7 @@ class PixelDriveWindows : AccessibilityService() {
         return null
     }
 
-    private fun findEditableNode(): AccessibilityNodeInfo? {
+    private fun findEditableNode(lastTapX: Int? = null, lastTapY: Int? = null): AccessibilityNodeInfo? {
         val (_, root, _) = focusedRootInfo() ?: return null
         val geometry = currentGeometry()
         fun usable(n: AccessibilityNodeInfo): Boolean {
@@ -977,20 +978,46 @@ class PixelDriveWindows : AccessibilityService() {
             return !r.isEmpty && r.width() <= geometry.width && r.height() <= geometry.height
         }
         val focused = runCatching { root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }.getOrNull()
-        if (focused != null && usable(focused)) return focused
+        val found = mutableListOf<AccessibilityNodeInfo>()
+        val candidates = mutableListOf<FocusInputRanker.EditableCandidate>()
         val queue = ArrayDeque<AccessibilityNodeInfo>()
         queue.add(root)
         var visited = 0
         while (queue.isNotEmpty() && visited < 500) {
             val n = queue.removeFirst()
             visited++
-            if (usable(n)) return n
+            if (usable(n)) {
+                val r = rectOf(n)
+                val idx = found.size
+                found.add(n)
+                candidates.add(
+                    FocusInputRanker.EditableCandidate(
+                        index = idx,
+                        isFocused = n.isFocused || (focused != null && n == focused),
+                        centerX = r.centerX(),
+                        centerY = r.centerY(),
+                        top = r.top,
+                        left = r.left,
+                    )
+                )
+            }
             for (i in 0 until minOf(n.childCount, 40)) n.getChild(i)?.let { queue.add(it) }
         }
-        return null
+        if (found.isEmpty()) {
+            return if (focused != null && usable(focused)) focused else null
+        }
+        val best = FocusInputRanker.pickBest(candidates, lastTapX, lastTapY) ?: return found.first()
+        return found[best.index]
     }
 
-    fun findEditableRect(): Rect? = findEditableNode()?.let { rectOf(it).takeIf { r -> !r.isEmpty } }
+    fun findEditableRect(lastTapX: Int? = null, lastTapY: Int? = null): Rect? =
+        findEditableNode(lastTapX, lastTapY)?.let { rectOf(it).takeIf { r -> !r.isEmpty } }
+
+    /** Reads the current non-sensitive text inside the highest-ranked editable field. */
+    fun editableText(lastTapX: Int? = null, lastTapY: Int? = null): String? {
+        val node = findEditableNode(lastTapX, lastTapY) ?: return null
+        return node.text?.toString()
+    }
 
     /** Clears text directly on the focused/first editable field via ACTION_SET_TEXT. */
     fun accessibilityClearText(): Boolean {
@@ -1003,10 +1030,10 @@ class PixelDriveWindows : AccessibilityService() {
         }.getOrDefault(false)
     }
 
-    /** Sets text directly on the focused/first editable field. No IME or AI needed. */
-    fun accessibilityType(text: String): Boolean {
+    /** Sets text directly on the focus-ranked editable field (focused -> nearest last tap -> reading order). */
+    fun accessibilityType(text: String, lastTapX: Int? = null, lastTapY: Int? = null): Boolean {
         if (text.isEmpty() || text.length > 4096) return false
-        val node = findEditableNode() ?: return false
+        val node = findEditableNode(lastTapX, lastTapY) ?: return false
         runCatching { node.performAction(AccessibilityNodeInfo.ACTION_FOCUS) }
         return runCatching {
             node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
@@ -1098,18 +1125,18 @@ class PixelDriveWindows : AccessibilityService() {
         findSearchControlNode()?.performAction(AccessibilityNodeInfo.ACTION_CLICK) ?: false
     }.getOrDefault(false)
 
-    /** Triggers IME Search/Enter directly on the focused editable field without clicking unrelated search icons. */
-    fun accessibilityImeEnter(): Boolean {
-        val node = findEditableNode() ?: return false
+    /** Triggers IME Search/Enter directly on the focus-ranked editable field without hunting keyboard buttons. */
+    fun accessibilityImeEnter(lastTapX: Int? = null, lastTapY: Int? = null): Boolean {
+        val node = findEditableNode(lastTapX, lastTapY) ?: return false
         return runCatching {
             node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
         }.getOrDefault(false)
     }
 
-    /** Submit a search: tap an explicit Search button, else send IME enter on the focused field. */
-    fun accessibilitySubmitSearch(): Boolean {
-        if (clickSearchControl()) return true
-        return accessibilityImeEnter()
+    /** Submit a search: prefer explicit ACTION_IME_ENTER on the ranked EditText, else tap Search button. */
+    fun accessibilitySubmitSearch(lastTapX: Int? = null, lastTapY: Int? = null): Boolean {
+        if (accessibilityImeEnter(lastTapX, lastTapY)) return true
+        return clickSearchControl()
     }
 
     private fun findCheckableDescendant(node: AccessibilityNodeInfo, geometry: ScreenGeometry): AccessibilityNodeInfo? {
