@@ -1410,6 +1410,11 @@ class AgentRuntime(
                     goal = text,
                 ).takeIf { it.isNotBlank() },
             )
+            if (!informational && AgentLoopPolicy.isOpenSubpageSatisfied(text, phoneState.screenTitle, nodes)) {
+                Log.i(TAG, "Already on requested sub-page '${phoneState.screenTitle}' for goal='${text.take(60)}'; finishing Done (0 switch taps)")
+                finish(token, true, "Done", badge())
+                return
+            }
             if (steps > 0 && history.any { it.contains(" type ") } &&
                 AgentLoopPolicy.isNoSearchResultsText(phoneState.visibleText)
             ) {
@@ -1574,6 +1579,11 @@ class AgentRuntime(
                     }
                     var isSwitchTap = false
                     val openTwoTarget = AgentLoopPolicy.shouldOpenTwoTargetRow(text, node.kind, node.checked)
+                    if (openTwoTarget && AgentLoopPolicy.isSubpageMainToggle(text, phoneState.screenTitle, node.kind, node.checked, node.label)) {
+                        Log.i(TAG, "Blocked sub-page main toggle '$tapLabel' on '${phoneState.screenTitle}' for open-only goal='${text.take(60)}'; finishing Done")
+                        finish(token, true, "Done", badge())
+                        return
+                    }
                     if (AgentLoopPolicy.isSwitchNode(node.kind, node.checked) && !openTwoTarget) {
                         isSwitchTap = true
                         val plausible = SwitchTargetGuard.isPlausible(
@@ -2274,6 +2284,15 @@ class AgentRuntime(
                 }
                 val cx = match.rect.exactCenterX()
                 val cy = match.rect.exactCenterY()
+                val curTitleForOpen = if (match.checkable && !intent.preferSwitch) runCatching { ax.screenTitle() }.getOrNull() else null
+                if (match.checkable && !intent.preferSwitch &&
+                    AgentLoopPolicy.isSubpageMainToggle(goal, curTitleForOpen, "switch", match.checked, match.label)
+                ) {
+                    val elapsed = SystemClock.elapsedRealtime() - started
+                    Log.i(TAG, "Accessibility blocked sub-page main toggle '${match.label}' on '$curTitleForOpen' for open-only goal='${goal.take(60)}'; finishing Done")
+                    finish(token, true, "Done", "Accessibility · $elapsed ms")
+                    return true
+                }
                 val openTwoTarget = match.checkable && !intent.preferSwitch && AgentLoopPolicy.wantsOpenNavigation(goal)
                 val clickRes = if (openTwoTarget) {
                     val g = ax.currentGeometry()

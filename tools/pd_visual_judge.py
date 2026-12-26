@@ -220,10 +220,18 @@ def run_case(tid: str, cmd: str, setup_cmd: str = None, wait_s: float = 1.5, tim
         step_evts = [e for e in trace_slice if e.get("event") == "step"]
         after_titles = " | ".join(str(e.get("afterTitle") or "") for e in step_evts)
         step_methods = " | ".join(str(e.get("method") or "") for e in step_evts)
+        tap_labels = [str(e.get("tapLabel") or "").lower() for e in step_evts]
         night_after, _, _ = adb("shell", "cmd uimode night")
+        early_exit_ok = "already on requested sub-page 'dark theme'" in logs.lower()
+        if any("use dark theme" in lbl or "switch widget" in lbl for lbl in tap_labels):
+            issues.append("SETTINGS_TAPPED_USE_DARK_THEME")
+        if re.search(r"tap\s+\[\d+\]\s+'?(?:use dark theme|switch widget)", logs, re.IGNORECASE):
+            issues.append("SETTINGS_TAPPED_USE_DARK_THEME")
+        if "off->on" in logs or "on->off" in logs:
+            issues.append("SETTINGS_MIDRUN_FLIP")
         if "brightness" in after_titles.lower() and "dark theme" not in after_titles.lower():
             issues.append("SETTINGS_STAYED_ON_DISPLAY")
-        if "dark theme" not in after_titles.lower() and "dark theme" not in after_state.lower():
+        if not early_exit_ok and "dark theme" not in after_titles.lower() and "dark theme" not in after_state.lower():
             issues.append("SETTINGS_DARK_THEME_SUBPAGE_NOT_OPENED")
         if "night mode: no" in night_after.lower() and "row_" not in step_methods:
             issues.append("SETTINGS_TOGGLED_INSTEAD_OF_OPEN")

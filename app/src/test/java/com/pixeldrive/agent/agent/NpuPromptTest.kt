@@ -667,6 +667,20 @@ class NpuPromptTest {
         assertFalse(AgentLoopPolicy.isOpenSubpageSatisfied("find Display and open Dark theme", "Dark theme", "Brightness", "Brightness"))
         assertFalse(AgentLoopPolicy.isOpenSubpageSatisfied("toggle Dark theme", "Dark theme", "Brightness", "Dark theme"))
 
+        // Early-exit snapshot check when already on Dark theme sub-page with Use dark theme ON.
+        val darkThemeNodes = listOf(
+            PickNode(5, "Use dark theme", "switch", checked = true, bounds = NormalizedRect(100, 300, 900, 380)),
+            PickNode(6, "Standard", "switch", checked = true, bounds = NormalizedRect(100, 440, 900, 540)),
+        )
+        assertTrue(AgentLoopPolicy.isOpenSubpageSatisfied("Find Display and open Dark theme", "Dark theme", darkThemeNodes))
+        assertTrue(AgentLoopPolicy.isOpenSubpageSatisfied("open Dark theme", "Dark theme", darkThemeNodes))
+        assertFalse(AgentLoopPolicy.isOpenSubpageSatisfied("Find Display and open Dark theme", "Brightness", darkThemeNodes))
+        assertFalse(AgentLoopPolicy.isOpenSubpageSatisfied("toggle Dark theme", "Dark theme", darkThemeNodes))
+        assertFalse(AgentLoopPolicy.isOpenSubpageSatisfied("turn off Dark theme", "Dark theme", darkThemeNodes))
+        assertTrue(AgentLoopPolicy.isSubpageMainToggle("Find Display and open Dark theme", "Dark theme", "switch", true, "Use dark theme"))
+        assertTrue(AgentLoopPolicy.isSubpageMainToggle("open Dark theme", "Dark theme", "switch", true, "switch widget"))
+        assertFalse(AgentLoopPolicy.isSubpageMainToggle("turn off Dark theme", "Dark theme", "switch", true, "Use dark theme"))
+
         assertTrue(AgentLoopPolicy.allowsRepeatedTap("volume up"))
         assertTrue(AgentLoopPolicy.allowsRepeatedTap("take a photo again"))
         assertFalse(AgentLoopPolicy.allowsRepeatedTap("click picture"))

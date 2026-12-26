@@ -758,6 +758,56 @@ object AgentLoopPolicy {
     fun shouldOpenTwoTargetRow(goal: String, nodeKind: String, nodeChecked: Boolean?): Boolean =
         isSwitchNode(nodeKind, nodeChecked) && wantsOpenNavigation(goal)
 
+    private fun extractOpenSubpageTarget(goal: String): String? {
+        if (!wantsOpenNavigation(goal)) return null
+        val targetPhrase = finalClause(goal)
+            .replace(Regex("(?i)^(?:open|go\\s+to|show|view|enter|navigate\\s+to|bring\\s+up|head\\s+to)\\s+(?:the\\s+)?"), "")
+            .replace(Regex("(?i)\\s+(?:settings|page|menu|screen)$"), "")
+            .trim()
+        return targetPhrase.takeIf { it.isNotEmpty() }
+    }
+
+    /**
+     * True when a non-toggle "open <target>" goal is ALREADY on the requested sub-page
+     * (e.g. `screenTitle == "Dark theme"` with `"Use dark theme"` visible), so the agent
+     * exits immediately with 0 switch taps instead of toggling it off and back on.
+     */
+    fun isOpenSubpageSatisfied(
+        goal: String,
+        screenTitle: String?,
+        nodes: List<PickNode>,
+    ): Boolean {
+        val target = extractOpenSubpageTarget(goal) ?: return false
+        val title = screenTitle?.replace(Regex("\\s+"), " ")?.trim().orEmpty()
+        if (title.isEmpty() || !NodeClickPolicy.labelMatches(title, target)) return false
+        val exactTitle = AccessibilityMatchPolicy.normalize(title) == AccessibilityMatchPolicy.normalize(target)
+        val hasUseToggle = nodes.any { n ->
+            isSwitchNode(n.kind, n.checked) &&
+                n.label.trim().lowercase(java.util.Locale.ROOT).startsWith("use ") &&
+                NodeClickPolicy.labelMatches(n.label, target)
+        }
+        return exactTitle || hasUseToggle
+    }
+
+    /**
+     * True when tapping [nodeLabel] would flip the main toggle switch on a sub-page
+     * that a non-toggle "open <target>" goal is already displaying.
+     */
+    fun isSubpageMainToggle(
+        goal: String,
+        screenTitle: String?,
+        nodeKind: String,
+        nodeChecked: Boolean?,
+        nodeLabel: String,
+    ): Boolean {
+        if (!isSwitchNode(nodeKind, nodeChecked)) return false
+        val target = extractOpenSubpageTarget(goal) ?: return false
+        val title = screenTitle?.trim().orEmpty()
+        if (title.isEmpty() || !NodeClickPolicy.labelMatches(title, target)) return false
+        val l = nodeLabel.replace(Regex("\\s+"), " ").trim().lowercase(java.util.Locale.ROOT)
+        return (l.startsWith("use ") && NodeClickPolicy.labelMatches(l, target)) || l == "switch widget"
+    }
+
     /**
      * True when opening a two-target row navigated to a new screen whose title matches
      * the requested open target (so the agent stops instead of wandering into sub-switches).
@@ -768,12 +818,8 @@ object AgentLoopPolicy {
         beforeTitle: String?,
         afterTitle: String?,
     ): Boolean {
-        if (!wantsOpenNavigation(goal) || afterTitle.isNullOrBlank()) return false
-        if (afterTitle.equals(beforeTitle, ignoreCase = true)) return false
-        val targetPhrase = finalClause(goal)
-            .replace(Regex("(?i)^(?:open|go\\s+to|show|view|enter|navigate\\s+to|bring\\s+up|head\\s+to)\\s+(?:the\\s+)?"), "")
-            .trim()
-        if (targetPhrase.isEmpty()) return false
+        val targetPhrase = extractOpenSubpageTarget(goal) ?: return false
+        if (afterTitle.isNullOrBlank() || afterTitle.equals(beforeTitle, ignoreCase = true)) return false
         return NodeClickPolicy.labelMatches(afterTitle, tappedLabel) &&
             NodeClickPolicy.labelMatches(afterTitle, targetPhrase)
     }
