@@ -243,13 +243,13 @@ object FastIntentRegistry {
         if (showPhotos.matches(text)) return InstantCommand.OpenApp("photos")
         mapsDirections.matchEntire(text)?.let { m ->
             val place = (1..3).map { m.groupValues[it] }.firstOrNull { it.isNotBlank() }?.trim().orEmpty()
-            if (place.isNotBlank() && !containsMultiStepConnector(place)) {
+            if (place.isNotBlank() && !containsMultiStepConnector(place) && !DeicticResolver.isDeicticPlace(place)) {
                 return InstantCommand.NavigateMaps(place, directions = true)
             }
         }
         mapsSearch.matchEntire(text)?.let { m ->
             val place = (1..3).map { m.groupValues[it] }.firstOrNull { it.isNotBlank() }?.trim().orEmpty()
-            if (place.isNotBlank() && !containsMultiStepConnector(place)) {
+            if (place.isNotBlank() && !containsMultiStepConnector(place) && !DeicticResolver.isDeicticPlace(place)) {
                 return InstantCommand.NavigateMaps(place, directions = false)
             }
         }

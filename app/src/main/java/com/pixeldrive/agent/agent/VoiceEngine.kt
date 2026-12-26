@@ -12,6 +12,8 @@ import android.media.AudioManager
 import android.media.AudioPlaybackConfiguration
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.session.MediaSession
+import com.pixeldrive.agent.system.PixelDriveNotificationListener
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -194,6 +196,11 @@ class VoiceEngine internal constructor(
     @Volatile private var pipeFinalDelivered = false
     @Volatile private var lastPartialText = ""
     private var partialCommit: Runnable? = null
+    private var fastPartialCommit: Runnable? = null
+    private val fastPartialTracker = FastPartialCommitPolicy.Tracker()
+    private val muteState = MusicMuteStateMachine()
+    private val pausedMediaTokens = mutableSetOf<MediaSession.Token>()
+    private var speakerBleedCheck: Runnable? = null
     @Volatile private var lastReportedMediaActive = false
     @Volatile private var explicitVoiceSession = false
     private var audioFocusRequest: AudioFocusRequest? = null
@@ -263,12 +270,17 @@ class VoiceEngine internal constructor(
 
     private fun isMusicActive(): Boolean = isSpeakerMediaActive()
 
-    /** Request transient audio focus so playing video pauses/ducks while capturing the user's command. */
+    /** Notify VoiceEngine of the submitted command so pause/stop/mute skip auto-resume/unmute. */
+    fun noteSubmittedCommand(text: String) {
+        muteState.markCommand(text)
+    }
+
+    /** Request exclusive transient audio focus + MediaController pause + TikTok speaker-bleed mute fallback. */
     fun requestCommandAudioFocus(): Boolean {
         val am = audioManager ?: return false
         if (audioFocusHeld) return true
         val ok = if (sdkInt >= Build.VERSION_CODES.O) {
-            val req = audioFocusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+            val req = audioFocusRequest ?: AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE)
                 .setAudioAttributes(
                     AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_ASSISTANT)
@@ -284,17 +296,73 @@ class VoiceEngine internal constructor(
         } else {
             @Suppress("DEPRECATION")
             runCatching {
-                am.requestAudioFocus(null, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT) ==
+                am.requestAudioFocus(null, AudioManager.STREAM_MUSIC, AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_EXCLUSIVE) ==
                     AudioManager.AUDIOFOCUS_REQUEST_GRANTED
             }.getOrDefault(false)
         }
         audioFocusHeld = ok
-        Log.i("PixelDriveVoice", "AudioFocus transient requested granted=$ok")
+        val paused = context?.let { ctx ->
+            runCatching { PixelDriveNotificationListener.pauseActivePlayingMedia(ctx) }.getOrDefault(emptyList())
+        }.orEmpty()
+        if (paused.isNotEmpty()) {
+            synchronized(pausedMediaTokens) { pausedMediaTokens.addAll(paused) }
+        }
+        scheduleSpeakerBleedMuteCheck()
+        Log.i("PixelDriveVoice", "AudioFocus exclusive requested granted=$ok pausedSessions=${paused.size}")
         return ok
     }
 
-    /** Abandon transient audio focus immediately after final transcript, cancel, or silence timeout. */
+    private fun scheduleSpeakerBleedMuteCheck() {
+        cancelSpeakerBleedMuteCheck()
+        val check = Runnable {
+            speakerBleedCheck = null
+            if (mode != Mode.COMMAND || paused) return@Runnable
+            val am = audioManager ?: return@Runnable
+            if (!isSpeakerMediaActive()) return@Runnable
+            val alreadyMuted = runCatching { am.isStreamMute(AudioManager.STREAM_MUSIC) }.getOrDefault(false)
+            if (muteState.enterCommandMute(alreadyMuted)) {
+                runCatching { am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_MUTE, 0) }
+                Log.i("PixelDriveVoice", "TikTok/Reels fallback: temporarily muted STREAM_MUSIC during COMMAND")
+            }
+        }
+        speakerBleedCheck = check
+        if (main.isMainThread()) main.postDelayed(check, 120L)
+        else main.post { main.postDelayed(check, 120L) }
+    }
+
+    private fun cancelSpeakerBleedMuteCheck() {
+        val pending = speakerBleedCheck ?: return
+        speakerBleedCheck = null
+        if (main.isMainThread()) main.removeCallbacks(pending)
+        else main.post { main.removeCallbacks(pending) }
+    }
+
+    private fun restoreMusicAndMediaAfterCommand() {
+        cancelSpeakerBleedMuteCheck()
+        val am = audioManager
+        if (am != null && muteState.exitCommandUnmute()) {
+            runCatching { am.adjustStreamVolume(AudioManager.STREAM_MUSIC, AudioManager.ADJUST_UNMUTE, 0) }
+            Log.i("PixelDriveVoice", "Restored STREAM_MUSIC volume after COMMAND")
+        }
+        val toResume = synchronized(pausedMediaTokens) {
+            if (pausedMediaTokens.isEmpty()) emptySet()
+            else {
+                val copy = pausedMediaTokens.toSet()
+                pausedMediaTokens.clear()
+                copy
+            }
+        }
+        if (toResume.isNotEmpty() && !muteState.lastCommandWasPauseOrStop) {
+            context?.let { ctx ->
+                runCatching { PixelDriveNotificationListener.resumeMediaSessions(ctx, toResume) }
+            }
+        }
+        muteState.resetCommandFlags()
+    }
+
+    /** Abandon transient audio focus, restore temporary music mute, and selectively resume paused media. */
     fun abandonCommandAudioFocus() {
+        restoreMusicAndMediaAfterCommand()
         if (!audioFocusHeld) return
         audioFocusHeld = false
         val am = audioManager ?: return
@@ -304,7 +372,7 @@ class VoiceEngine internal constructor(
             @Suppress("DEPRECATION")
             runCatching { am.abandonAudioFocus(null) }
         }
-        Log.i("PixelDriveVoice", "AudioFocus transient abandoned")
+        Log.i("PixelDriveVoice", "AudioFocus exclusive abandoned")
     }
 
     private fun hasMicPermission(): Boolean = micPermission()
@@ -599,6 +667,13 @@ class VoiceEngine internal constructor(
                     lastPartialText = text
                     callback.onSpeechActivity()
                     if (!finalPartial) callback.onPartialTranscript(text)
+                    val changed = fastPartialTracker.onPartial(text, SystemClock.uptimeMillis())
+                    if (changed) {
+                        cancelFastPartialCommit()
+                        if (FastPartialCommitPolicy.isEligible(text)) {
+                            scheduleFastPartialCommit(generation, token, text)
+                        }
+                    }
                 }
                 if (SttPartialResultPolicy.shouldCommit(
                         usingPipe,
@@ -608,6 +683,7 @@ class VoiceEngine internal constructor(
                     )
                 ) {
                     cancelPartialCommit()
+                    cancelFastPartialCommit()
                     pipeFinalDelivered = true
                     pipeTimeoutStreak = 0
                     val chosen = TranscriptReranker.rerank(candidates, activeBiasing)
@@ -694,6 +770,35 @@ class VoiceEngine internal constructor(
         main.postDelayed(commit, SttPartialResultPolicy.END_OF_SPEECH_FALLBACK_MS)
     }
 
+    private fun scheduleFastPartialCommit(generation: Long, token: Long, expectedText: String) {
+        val commit = Runnable {
+            fastPartialCommit = null
+            if (token != listenerToken || loopGeneration != generation || mode != Mode.COMMAND || paused) return@Runnable
+            if (pipeFinalDelivered) return@Runnable
+            if (!fastPartialTracker.matchesCurrent(expectedText)) return@Runnable
+            pipeFinalDelivered = true
+            pipeTimeoutStreak = 0
+            cancelPartialCommit()
+            val chosen = expectedText.trim()
+            stopCommandPipe()
+            Log.i("PixelDriveVoice", "System STT -> ${chosen.take(60)} (fast partial early commit)")
+            callback.onSpeechActivity()
+            muteState.markCommand(chosen)
+            callback.onTranscript(chosen)
+            scheduleSystemRestart(generation, 60L)
+        }
+        fastPartialCommit = commit
+        if (main.isMainThread()) main.postDelayed(commit, FastPartialCommitPolicy.STABLE_MS)
+        else main.post { main.postDelayed(commit, FastPartialCommitPolicy.STABLE_MS) }
+    }
+
+    private fun cancelFastPartialCommit() {
+        val pending = fastPartialCommit ?: return
+        fastPartialCommit = null
+        if (main.isMainThread()) main.removeCallbacks(pending)
+        else main.post { main.removeCallbacks(pending) }
+    }
+
     private fun cancelPartialCommit() {
         val pending = partialCommit ?: return
         partialCommit = null
@@ -703,6 +808,8 @@ class VoiceEngine internal constructor(
 
     private fun resetUtteranceState() {
         cancelPartialCommit()
+        cancelFastPartialCommit()
+        fastPartialTracker.reset()
         pipeFinalDelivered = false
         lastPartialText = ""
     }
@@ -865,6 +972,9 @@ class VoiceEngine internal constructor(
 
     private fun stopLoop() {
         ++loopGeneration
+        cancelFastPartialCommit()
+        cancelSpeakerBleedMuteCheck()
+        restoreMusicAndMediaAfterCommand()
         job?.cancel()
         job = null
         stopCommandPipe()
@@ -1689,5 +1799,98 @@ object AmbientChatterGate {
             if (norm.length >= 4 && Regex("""\b${Regex.escape(norm)}\b""").containsMatchIn(cleaned)) return false
         }
         return true
+    }
+}
+
+/**
+ * Pure-JVM policy for early-committing unambiguous single-shot voice commands
+ * when a partial transcript stays unchanged for [STABLE_MS] ms.
+ */
+object FastPartialCommitPolicy {
+    const val STABLE_MS = 400L
+
+    private val eligibleCommands = setOf(
+        "scroll down",
+        "scroll up",
+        "go back",
+        "go home",
+        "pause",
+        "stop",
+        "mute",
+        "unmute",
+        "next",
+    )
+
+    fun normalize(raw: String): String = raw.lowercase(Locale.ROOT)
+        .replace(Regex("[.!?,'\"]+"), "")
+        .replace(Regex("\\s+"), " ")
+        .trim()
+
+    fun isEligible(raw: String): Boolean = normalize(raw) in eligibleCommands
+
+    class Tracker(private val stableMs: Long = STABLE_MS) {
+        private var currentNorm: String = ""
+        private var sinceMs: Long = 0L
+
+        /** Records a partial transcript. Returns true when the normalized text changed. */
+        fun onPartial(raw: String, nowMs: Long): Boolean {
+            val norm = normalize(raw)
+            if (norm == currentNorm) return false
+            currentNorm = norm
+            sinceMs = nowMs
+            return true
+        }
+
+        fun matchesCurrent(raw: String): Boolean =
+            currentNorm.isNotEmpty() && normalize(raw) == currentNorm
+
+        fun isReadyToCommit(nowMs: Long): Boolean =
+            currentNorm in eligibleCommands && (nowMs - sinceMs) >= stableMs
+
+        fun reset() {
+            currentNorm = ""
+            sinceMs = 0L
+        }
+    }
+}
+
+/**
+ * Pure-JVM state machine guarding temporary STREAM_MUSIC mute during Mode.COMMAND
+ * so PixelDrive never unmutes a phone the user already had muted and skips unmute/resume
+ * when the spoken command itself was mute / pause / stop.
+ */
+class MusicMuteStateMachine {
+    var mutedMusicForCommand: Boolean = false
+        private set
+    var lastCommandWasMute: Boolean = false
+        private set
+    var lastCommandWasPauseOrStop: Boolean = false
+        private set
+
+    fun enterCommandMute(alreadyMuted: Boolean): Boolean {
+        if (mutedMusicForCommand || alreadyMuted) return false
+        mutedMusicForCommand = true
+        return true
+    }
+
+    fun markCommand(raw: String) {
+        val norm = FastPartialCommitPolicy.normalize(raw)
+        if (norm == "mute" || norm.startsWith("mute ")) {
+            lastCommandWasMute = true
+        }
+        if (norm == "pause" || norm.startsWith("pause ") || norm == "stop" || norm.startsWith("stop ")) {
+            lastCommandWasPauseOrStop = true
+        }
+    }
+
+    fun exitCommandUnmute(): Boolean {
+        val shouldUnmute = mutedMusicForCommand && !lastCommandWasMute
+        mutedMusicForCommand = false
+        return shouldUnmute
+    }
+
+    fun resetCommandFlags() {
+        lastCommandWasMute = false
+        lastCommandWasPauseOrStop = false
     }
 }

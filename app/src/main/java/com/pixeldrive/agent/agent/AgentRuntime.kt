@@ -172,6 +172,8 @@ class AgentRuntime(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val router by lazy { TpuRouter(ax) }
     private val npuVision by lazy { LiteRtVisionEngine(ax) }
+    private val ocrEngine by lazy { ScreenOcrEngine() }
+    private val episodicMemory = EpisodicMemory(maxTurns = 4)
     private val tier1a by lazy {
         Tier1AExecutor(
             ax,
@@ -323,6 +325,7 @@ class AgentRuntime(
         voice?.setExplicitVoiceSession(false)
         voice?.abandonCommandAudioFocus()
         recentTurns.clear()
+        episodicMemory.clear()
         currentGoal = ""
         currentForeground = null
         lastVisionGray = null
@@ -334,6 +337,7 @@ class AgentRuntime(
         // Free idle native model memory now, then close the engines that own it.
         runCatching { AgentModels.residency.unloadAll() }
         runCatching { policyEngine.close() }
+        runCatching { ocrEngine.close() }
         runCatching { npuVision.close() }
         runCatching { router.close() }
         runCatching { voice?.close() }
@@ -670,6 +674,7 @@ class AgentRuntime(
         }
         cancelInFlight()
         pauseMicForAction()
+        voice?.noteSubmittedCommand(text)
         overlay.clearAnswer()
         overlay.showTranscript(text)
         currentGoal = text
@@ -710,6 +715,30 @@ class AgentRuntime(
                     storedStore?.cached() ?: withContext(Dispatchers.IO) { storedStore?.all() ?: emptyList() }
                 }.getOrDefault(emptyList())
                 val instant = CommandParser.parse(text, storedIntents, contacts)
+                if (instant == null && DeicticResolver.isDeicticNavigation(text)) {
+                    val onScreenNav = withContext(Dispatchers.Default) {
+                        ax.findNodeForAction("Directions", preferSwitch = false)
+                            ?: ax.findNodeForAction("Start", preferSwitch = false)
+                    }
+                    if (onScreenNav != null) {
+                        val clickRes = withContext(Dispatchers.Default) { ax.clickMatchVerified(onScreenNav) }
+                        if (clickRes.verified) {
+                            val ok = if (clickRes.ok) {
+                                overlay.showTapRing(onScreenNav.rect.exactCenterX(), onScreenNav.rect.exactCenterY())
+                                true
+                            } else {
+                                val lr = clickRes.liveRect ?: onScreenNav.rect
+                                dispatchTapAwait(lr.exactCenterX(), lr.exactCenterY()).also {
+                                    if (it) overlay.showTapRing(lr.exactCenterX(), lr.exactCenterY())
+                                }
+                            }
+                            val elapsed = SystemClock.elapsedRealtime() - started
+                            Log.i(TAG, "Deictic nav tapped '${onScreenNav.label}' method=${clickRes.method} ok=$ok in $elapsed ms")
+                            finish(token, ok, if (ok) "Opened ${onScreenNav.label}" else "Could not open ${onScreenNav.label}.", "Accessibility · $elapsed ms")
+                            return@launch
+                        }
+                    }
+                }
                 val uiGoal = AccessibilityGoalParser.parse(text)
                 val listNavSynonym = uiGoal == AccessibilityGoal.Next ||
                     uiGoal == AccessibilityGoal.Previous || uiGoal == AccessibilityGoal.FirstItem ||
@@ -1376,6 +1405,10 @@ class AgentRuntime(
                 visibleText = if (informational) null else runCatching { ax.visibleScreenText() }.getOrNull()?.takeIf { it.isNotEmpty() },
                 workingNote = workingNote,
                 incident = activeIncident,
+                activeContext = episodicMemory.formatBlock(
+                    currentApp = NpuAgentPrompt.humanAppName(lastForeground),
+                    goal = text,
+                ).takeIf { it.isNotBlank() },
             )
             if (steps > 0 && history.any { it.contains(" type ") } &&
                 AgentLoopPolicy.isNoSearchResultsText(phoneState.visibleText)
@@ -2975,12 +3008,16 @@ class AgentRuntime(
         val startPackage = ax.foregroundPackage()
         for (stepIndex in 0 until MAX_VLM_STEPS) {
             if (!kotlinx.coroutines.currentCoroutineContext().isActive || !takeover.isCurrent(token)) return
+            val isAskScreen = ScreenQuestionClassifier.requiresScreenshot(goal)
+            val targetEdge = if (isAskScreen) {
+                LiteRtVisionEngine.ASK_SCREEN_CROPPED_MAX_EDGE
+            } else {
+                LiteRtVisionEngine.SOM_MAX_IMAGE_EDGE
+            }
             val frame = awaitSettledFrame(
-                maxEdge = if (ScreenQuestionClassifier.requiresScreenshot(goal)) {
-                    LiteRtVisionEngine.DEFAULT_MAX_IMAGE_EDGE
-                } else {
-                    LiteRtVisionEngine.SOM_MAX_IMAGE_EDGE
-                },
+                maxEdge = targetEdge,
+                autoCropLetterbox = isAskScreen,
+                extractOcr = isAskScreen,
             ) ?: run {
                 finish(token, false, failureMessageForCapture(), "")
                 return
@@ -2992,7 +3029,19 @@ class AgentRuntime(
                 return
             }
             val summary = vlmSummaries.mapIndexed { i, s -> "${i + 1}. ${s.replace('\n', ' ').take(400)}" }.joinToString("\n")
-            val raw = callVision(goal, summary, snapshot, frame.bitmap, guide = false)
+            val raw = callVision(
+                goal,
+                summary,
+                snapshot,
+                frame.bitmap,
+                guide = false,
+                ocrText = frame.ocrText,
+                activeContext = episodicMemory.formatBlock(
+                    currentApp = NpuAgentPrompt.humanAppName(snapshot.packageName),
+                    goal = goal,
+                ).takeIf { it.isNotBlank() },
+                forceMaxEdge = targetEdge,
+            )
             frame.bitmap.recycle()
             if (!kotlinx.coroutines.currentCoroutineContext().isActive || !takeover.isCurrent(token)) return
             val action = AgentActionParser.parse(raw ?: "")
@@ -3112,18 +3161,28 @@ class AgentRuntime(
         screenshot: Bitmap,
         guide: Boolean = false,
         maxTokens: Int = 192,
+        ocrText: String? = null,
+        activeContext: String? = null,
+        forceMaxEdge: Int = 0,
     ): String? {
         return withContext(Dispatchers.IO) {
             val started = SystemClock.elapsedRealtime()
             if (!npuVisionSelected()) return@withContext null
-            val prompt = LiteRtVisionEngine.buildPrompt(goal, summary, snapshot, guide)
+            val prompt = LiteRtVisionEngine.buildPrompt(
+                goal,
+                summary,
+                snapshot,
+                guide,
+                ocrText = ocrText,
+                activeContext = activeContext,
+            )
             val generated = AgentModels.scheduler.runExclusive(BusTask.TPU_VISION) {
-                npuVision.generate(prompt, screenshot, maxTokens, snapshot)
+                npuVision.generate(prompt, screenshot, maxTokens, snapshot, forceMaxEdge = forceMaxEdge)
             }
             val reply = generated?.trim()
             Log.i(
                 TAG,
-                "VLM ${SystemClock.elapsedRealtime() - started} ms engine=Gemma4-E2B-NPU standbyHit=${npuVision.lastVisionStandbyHit} ${npuVision.backendSummary()} prompt=${prompt.length} generated=${generated?.take(100)} reply=${reply?.take(140)}",
+                "VLM ${SystemClock.elapsedRealtime() - started} ms engine=Gemma4-E2B-NPU standbyHit=${npuVision.lastVisionStandbyHit} ocrChars=${ocrText?.length ?: 0} ${npuVision.backendSummary()} prompt=${prompt.length} generated=${generated?.take(100)} reply=${reply?.take(140)}",
             )
             reply
         }
@@ -3255,7 +3314,7 @@ class AgentRuntime(
         else -> action.toString()
     }
 
-    private data class CapturedFrame(val bitmap: Bitmap, val state: CaptureState)
+    private data class CapturedFrame(val bitmap: Bitmap, val state: CaptureState, val ocrText: String? = null)
 
     // ---- Frame gate / capture ---------------------------------------------
 
@@ -3277,7 +3336,11 @@ class AgentRuntime(
         return shot
     }
 
-    private suspend fun awaitSettledFrame(maxEdge: Int = LiteRtVisionEngine.DEFAULT_MAX_IMAGE_EDGE): CapturedFrame? {
+    private suspend fun awaitSettledFrame(
+        maxEdge: Int = LiteRtVisionEngine.DEFAULT_MAX_IMAGE_EDGE,
+        autoCropLetterbox: Boolean = false,
+        extractOcr: Boolean = false,
+    ): CapturedFrame? {
         suspend fun captureOnce(): Pair<Bitmap, CaptureState>? {
             val geometry = ax.currentGeometry()
             var pkg = ax.foregroundPackage()
@@ -3302,8 +3365,22 @@ class AgentRuntime(
         try {
             delay(40)
             val pair = withContext(Dispatchers.IO) { captureOnce() } ?: return null
-            val current = pair.first
+            val rawCaptured = pair.first
             val state = pair.second
+            val current = if (autoCropLetterbox) {
+                val cropped = withContext(Dispatchers.Default) { LetterboxCropper.cropBitmap(rawCaptured) }
+                if (cropped !== rawCaptured) {
+                    Log.i(TAG, "Letterbox auto-crop: ${rawCaptured.width}x${rawCaptured.height} -> ${cropped.width}x${cropped.height}")
+                    rawCaptured.recycle()
+                }
+                cropped
+            } else rawCaptured
+            val ocrText = if (extractOcr) {
+                val ocrStart = SystemClock.elapsedRealtime()
+                val textOut = runCatching { ocrEngine.extractText(current) }.getOrDefault("")
+                Log.i(TAG, "MLKit OCR extracted ${textOut.length} chars on ${current.width}x${current.height} in ${SystemClock.elapsedRealtime() - ocrStart} ms")
+                textOut.takeIf { it.isNotBlank() }
+            } else null
             val longEdge = maxOf(current.width, current.height)
             val dstW = if (longEdge <= maxEdge) current.width else (current.width * maxEdge.toFloat() / longEdge).toInt().coerceAtLeast(1)
             val dstH = if (longEdge <= maxEdge) current.height else (current.height * maxEdge.toFloat() / longEdge).toInt().coerceAtLeast(1)
@@ -3337,7 +3414,7 @@ class AgentRuntime(
             frameGate.reset()
             val prepMs = (System.nanoTime() - prepStartNs) / 1_000_000.0
             Log.i(TAG, "vision_prep native=$nativeUsed ms=${String.format(java.util.Locale.US, "%.2f", prepMs)} mae=${String.format(java.util.Locale.US, "%.2f", mae)} src=${state.geometry.width}x${state.geometry.height} dst=${scaled.width}x${scaled.height}")
-            return CapturedFrame(scaled, state)
+            return CapturedFrame(scaled, state, ocrText)
         } finally {
             overlay.setHiddenForCapture(false)
         }
@@ -3576,6 +3653,21 @@ class AgentRuntime(
                 message.replace(Regex("\\s+"), " ").trim().take(80)
             recentTurns.addLast(RecentTurn(goal.take(160), ax.foregroundPackage() ?: currentForeground, outcome))
             while (recentTurns.size > 3) recentTurns.removeFirst()
+            if (success) {
+                val fgPkg = ax.foregroundPackage() ?: currentForeground
+                val title = runCatching { ax.screenTitle() }.getOrNull()
+                val tabs = runCatching { DeicticResolver.extractVisibleTabs(ax.interactiveNodes(24)) }.getOrDefault(emptyList())
+                val appLabel = NpuAgentPrompt.humanAppName(fgPkg)
+                val screenType = DeicticResolver.inferScreenType(fgPkg, title, tabs)
+                episodicMemory.recordSuccess(
+                    app = appLabel,
+                    screenType = screenType,
+                    entityTitle = title,
+                    visibleTabs = tabs,
+                    lastCommand = goal,
+                    outcome = message,
+                )
+            }
         }
         Log.i(TAG, "Finish ok=$success cancelled=$cancelled '$message' [$badge]")
         val elapsedMs = if (currentCommandStartedMs > 0L) SystemClock.elapsedRealtime() - currentCommandStartedMs else 0L

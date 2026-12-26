@@ -341,6 +341,7 @@ data class PhoneState(
     val visibleText: String? = null,
     val workingNote: String? = null,
     val incident: String? = null,
+    val activeContext: String? = null,
 )
 
 /**
@@ -1155,7 +1156,7 @@ object NpuAgentPrompt {
         append("Given Goal, App, Screen, Text, Note, Incident, Keyboard/Focused, Elements, and History, pick ONE action (optional \"note\"<=60 chars remembers progress):\n")
         append("{\"action\":\"tap\",\"index\":3,\"label\":\"<exact label>\"} {\"action\":\"type\",\"index\":2,\"text\":\"<words>\",\"submit\":true} {\"action\":\"scroll\",\"direction\":\"down\"} {\"action\":\"open_app\",\"app\":\"<app>\"} {\"action\":\"back\"} {\"action\":\"home\"} {\"action\":\"look\"} {\"action\":\"done\",\"text\":\"Done\"} {\"action\":\"ask\",\"text\":\"What do you mean?\"} {\"action\":\"answer\",\"text\":\"Paris\"}\n")
         append("Output minimal zero-whitespace JSON with \"action\" first; omit default/empty fields (no submit:false, no empty note).\n")
-        append("Decide in this order: (1) COMPLETION CHECK FIRST: if History achieved Goal (dismissed, opened, flipped, scrolled) or screen/Text satisfies Goal (compose box ready; answered by Text), emit {\"action\":\"done\",\"text\":\"Done\"} (or answer) immediately; never explore tabs or repeat a succeeded tap (shutter/capture, like, save, or a switch that already flipped (switch off->on or switch on->off)), even if the screen stayed the same: emit done and never tap that switch again. (2) use ask only for ambiguous/gibberish goals. Unclear Goal \"blorp\" -> {\"action\":\"ask\",\"text\":\"What do you mean?\"}. (3) for unnamed visual items (\"that video\", \"this photo\") missing from Elements/Text, choose {\"action\":\"look\"} to see the screenshot. (4) otherwise act immediately with tap, type (\"submit\":true for search; NEVER copy Text unless asked), scroll, open_app, back, or home: on Home, if an app/setting is missing, emit open_app (app name, never package name) instead of look. tap needs Elements index+label. Tags show kind/zone (top/mid/bot, edge=clipped). Never tap an unrelated switch on the wrong Screen. Never tap Clear chat, Clear all, or Export chat for a single-message delete. Read Text before look; use look when Elements are empty/unlabeled (element/View/ImageView) or visual (videos, photos, icons, feed cards, menus). Never guess random buttons. Use answer for direct questions. Fix Incident instead of repeating screen unchanged or already tapped. Never invent an index. Example: {\"action\":\"tap\",\"index\":10,\"label\":\"Display & touch\"}.")
+        append("Decide in this order: (1) COMPLETION CHECK FIRST: if History achieved Goal (dismissed, opened, flipped, scrolled) or screen/Text satisfies Goal (compose box ready; answered by Text), emit {\"action\":\"done\",\"text\":\"Done\"} (or answer) immediately; never explore tabs or repeat a succeeded tap (shutter/capture, like, save, or a switch that already flipped (switch off->on or switch on->off)), even if the screen stayed the same: emit done and never tap that switch again. (2) use ask only for ambiguous/gibberish goals. Unclear Goal \"blorp\" -> {\"action\":\"ask\",\"text\":\"What do you mean?\"}. (3) for unnamed visual items (\"that video\", \"this photo\") missing from Elements/Text, choose {\"action\":\"look\"} for a screenshot. (4) act via tap, type (\"submit\":true for search; NEVER copy Text), scroll, open_app (name, never package; on Home if missing), back, or home. Deictic (\"this\",\"here\",\"menu\",\"reviews\"): act on current entity tabs (Directions/Menu/Photos/Reviews), never search \"this\". tap needs Elements index+label (top/mid/bot, edge=clipped). Never tap an unrelated switch or Clear chat/all/Export chat for single-message delete. Read Text before look; use look when Elements are empty/unlabeled (element/View/ImageView) or visual (videos, photos, icons, feed cards, menus). Never guess random buttons. Use answer for direct questions. Fix Incident instead of repeating screen unchanged/tapped. Never invent an index. Example: {\"action\":\"tap\",\"index\":10,\"label\":\"Display & touch\"}.")
     }
 
     private val knownAppNames = mapOf(
@@ -1205,6 +1206,8 @@ object NpuAgentPrompt {
         if (!note.isNullOrEmpty()) sb.append("Note: ").append(note).append('\n')
         val incident = state.incident?.replace(Regex("\\s+"), " ")?.trim()?.let { sanitizeForModel(it, MAX_INCIDENT_CHARS) }
         if (!incident.isNullOrEmpty()) sb.append("Incident: ").append(incident).append('\n')
+        val activeCtx = state.activeContext?.replace(Regex("\\s+"), " ")?.trim()?.let { sanitizeForModel(it, 600) }
+        if (!activeCtx.isNullOrEmpty()) sb.append("ActiveContext: ").append(activeCtx).append('\n')
         sb.append("Keyboard: ").append(if (state.keyboardVisible) "visible" else "hidden").append('\n')
         val focused = state.focusedElement?.replace(Regex("\\s+"), " ")?.trim()?.let { sanitizeForModel(it, 60) }
             ?.takeIf { it.isNotEmpty() } ?: "none"

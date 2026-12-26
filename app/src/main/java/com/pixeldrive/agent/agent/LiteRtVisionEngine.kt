@@ -190,6 +190,7 @@ class LiteRtVisionEngine(private val context: Context) : AutoCloseable {
         screenshot: Bitmap?,
         maxTokens: Int = DEFAULT_MAX_OUTPUT_TOKENS,
         snapshot: UiSnapshot? = null,
+        forceMaxEdge: Int = 0,
     ): String? {
         val file = modelFile() ?: return null
         abortRequested = false
@@ -210,8 +211,11 @@ class LiteRtVisionEngine(private val context: Context) : AutoCloseable {
                 val isQuestion = prompt.contains("Task type: question", ignoreCase = true)
                 val marks = if (isQuestion) emptyList() else SetOfMarks.select(snapshot, goal)
                 val defaultEdge = if (marks.isNotEmpty()) SOM_MAX_IMAGE_EDGE else DEFAULT_MAX_IMAGE_EDGE
-                val edge = (if (customMaxImageEdge > 0) customMaxImageEdge else defaultEdge)
-                    .coerceIn(MIN_IMAGE_EDGE, MAX_IMAGE_EDGE)
+                val edge = (when {
+                    forceMaxEdge > 0 -> forceMaxEdge
+                    customMaxImageEdge > 0 -> customMaxImageEdge
+                    else -> defaultEdge
+                }).coerceIn(MIN_IMAGE_EDGE, MAX_IMAGE_EDGE)
                 val imageBytes = screenshot?.let { prepareImageJpeg(it, marks, edge) }
                 val (rawStaticSystem, rawDynamicTurn) = splitPromptForCache(prompt)
                 val staticSystem = NpuAgentPrompt.sanitizeForModel(rawStaticSystem)
@@ -520,6 +524,8 @@ class LiteRtVisionEngine(private val context: Context) : AutoCloseable {
     companion object {
         /** Aligned with AgentRuntime.awaitSettledFrame() for raw screenshot questions. */
         const val DEFAULT_MAX_IMAGE_EDGE = 768
+        /** High-res edge for cropped AskScreen captures (menus, receipts, dense boards). */
+        const val ASK_SCREEN_CROPPED_MAX_EDGE = 1024
         /** Smaller long edge when Set-of-Marks badges are drawn (~30% fewer vision prefill tokens). */
         const val SOM_MAX_IMAGE_EDGE = 640
         const val MIN_IMAGE_EDGE = 256
@@ -566,6 +572,7 @@ class LiteRtVisionEngine(private val context: Context) : AutoCloseable {
             append("x, y (0..1000 fallback), target (short label), text (for type tasks), ")
             append("answer (short answer or clarifying question), done (true only if already complete).\n")
             append("For question tasks answer in answer; for guide tasks locate without tapping.\n")
+            append("If ActiveContext is set and the Task uses deictic wording (\"this\", \"here\", \"menu\", \"reviews\", \"board\"), ground on the current entity's tabs/buttons or OCR Text rather than suggesting a new search.\n")
             append("STOP RULE: If an unnamed visual item (\"that video\", \"this photo\") is ambiguous or no element matches, do NOT tap unrelated icons/apps; return index 0, target \"ask\", answer \"Which one do you mean?\".")
         }
 
@@ -646,6 +653,8 @@ class LiteRtVisionEngine(private val context: Context) : AutoCloseable {
             snapshot: UiSnapshot?,
             guide: Boolean,
             marks: List<UiNode> = SetOfMarks.select(snapshot),
+            ocrText: String? = null,
+            activeContext: String? = null,
         ): String = buildString {
             val g = goal.trim().replaceFirstChar { it.uppercase() }
             val taskType = classifyTaskType(g, guide)
@@ -664,6 +673,8 @@ class LiteRtVisionEngine(private val context: Context) : AutoCloseable {
                 append("STOP RULE (highest priority): If the Task refers to an unnamed visual item (for example \"that video\", \"this photo\", \"that one\") and multiple candidates or no clear item matches the Task, do NOT tap any unrelated icon, app, or folder. Set index 0, x 0, y 0, box_2d [0,0,0,0], target:\"ask\", and answer:\"Which one do you mean?\".\n")
             }
             append("\nTask: ").append(g.take(400)).append("\n")
+            if (!activeContext.isNullOrBlank()) append("ActiveContext: ").append(activeContext.trim().take(600)).append('\n')
+            if (!ocrText.isNullOrBlank()) append("OCR Text (high-res):\n").append(ocrText.trim().take(1200)).append('\n')
             if (summary.isNotBlank()) append("History: ").append(summary.trim().take(500)).append('\n')
             if (marks.isNotEmpty()) {
                 append("\nElements (numbered Set-of-Marks badges):\n")

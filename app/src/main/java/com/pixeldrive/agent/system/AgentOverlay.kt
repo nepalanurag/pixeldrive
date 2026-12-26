@@ -448,7 +448,7 @@ class AgentOverlay(private val ax: Context, private val attachToWindow: Boolean 
             confirmVisible = true
             confirmPrompt.text = if (countdownSeconds != null) "$prompt (${countdownSeconds}s)" else prompt
             confirmRow.visibility = View.VISIBLE
-            setState(State.CONFIRM)
+            setState(State.CONFIRM, "Waiting for approval", "")
             confirmPrompt.setTextColor(Color.WHITE)
         }
     }

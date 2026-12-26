@@ -119,6 +119,8 @@ dependencies {
     // sherpa-onnx: 6 MB keyword spotter for hands-free TikTok/Reels/Shorts control.
     // Build-time binary fetched by scripts/download_deps.sh; runtime stays 100% offline.
     implementation(files(sherpaOnnxAar))
+    // Bundled offline Latin OCR model for dense menu boards / photo viewers (no network permissions).
+    implementation("com.google.mlkit:text-recognition:16.0.1")
     androidTestImplementation("androidx.test:runner:1.7.0")
     androidTestImplementation("androidx.test.ext:junit:1.3.0")
     testImplementation("junit:junit:4.13.2")
