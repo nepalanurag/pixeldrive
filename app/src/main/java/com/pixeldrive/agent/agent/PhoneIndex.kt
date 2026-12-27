@@ -1121,9 +1121,13 @@ object ListNavigation {
                 val clippedTop = if (it.bounds.top < 160) 1 else 0
                 clippedTop
             }.thenBy {
-                val area = (it.bounds.right - it.bounds.left).coerceAtLeast(0) *
-                    (it.bounds.bottom - it.bounds.top).coerceAtLeast(0)
-                if (area >= 20_000) 0 else 1
+                val height = (it.bounds.bottom - it.bounds.top).coerceAtLeast(0)
+                val area = (it.bounds.right - it.bounds.left).coerceAtLeast(0) * height
+                when {
+                    height >= 120 && area >= 60_000 -> 0
+                    area >= 20_000 -> 1
+                    else -> 2
+                }
             }
                 .thenBy { it.bounds.top }
                 .thenBy { it.bounds.left }
@@ -1232,16 +1236,25 @@ object ListNavigation {
     fun pickFirst(nodes: List<PickNode>, allowMedia: Boolean = false): PickNode? {
         val nonChromeLabel = nodes.filter { it.kind == "tap" && it.label.isNotBlank() && !isChromeLabel(it.label) }
         if (nonChromeLabel.isEmpty()) return null
-        val inViewport = nonChromeLabel.filterNot { isChromeBand(it) }
+        val nonActionOrProfile = nonChromeLabel.filterNot {
+            isFeedActionLabel(it.label, it.viewId) || isAuthorProfileLink(it)
+        }.ifEmpty { nonChromeLabel }
+        val inViewport = nonActionOrProfile.filterNot { isChromeBand(it) }
         val nonFeatured = inViewport.filterNot { isFeaturedOrMemoryLabel(it.label) }
         val nonAd = nonFeatured.filterNot { isAdOrPromoted(it.label, it.context) }
         val nonMedia = if (allowMedia) nonAd else nonAd.filterNot { isMediaOnlyNode(it.label, it.viewId) }
-        val pool = nonMedia.ifEmpty { nonAd.ifEmpty { nonFeatured.ifEmpty { inViewport.ifEmpty { nonChromeLabel } } } }
+        val pool = nonMedia.ifEmpty { nonAd.ifEmpty { nonFeatured.ifEmpty { inViewport.ifEmpty { nonActionOrProfile } } } }
         return pool.sortedWith(
             compareBy<PickNode> {
-                val area = (it.bounds.right - it.bounds.left).coerceAtLeast(0) *
-                    (it.bounds.bottom - it.bounds.top).coerceAtLeast(0)
-                if (area >= 20_000) 0 else 1
+                if (it.bounds.top < 160) 1 else 0
+            }.thenBy {
+                val height = (it.bounds.bottom - it.bounds.top).coerceAtLeast(0)
+                val area = (it.bounds.right - it.bounds.left).coerceAtLeast(0) * height
+                when {
+                    height >= 120 && area >= 60_000 -> 0
+                    area >= 20_000 -> 1
+                    else -> 2
+                }
             }
                 .thenBy { it.bounds.top }
                 .thenBy { it.bounds.left }

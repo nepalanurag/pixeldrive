@@ -198,7 +198,7 @@ object AppTipsProvider {
     private const val MAPS_TIP =
         "Maps: Prefer place Menu tab/chip over Overflow menu; stop immediately once active nav (Exit navigation/ETA bar) appears."
     private const val CHAT_TIP =
-        "Chat: If the contact is visible, tap their row; otherwise tap Search or New chat; once focused, type directly instead of tapping again. Verify chat header before composing."
+        "Chat: If the contact is visible, tap their row; otherwise tap Search or New chat (never New contact/group); once focused, type directly. Verify chat header before composing."
     private const val TWITTER_TIP =
         "Twitter: Tap tweet text body to open a post, not the author avatar/handle. Dismiss popups with Back."
     private const val TIKTOK_TIP =
@@ -912,9 +912,25 @@ object AgentLoopPolicy {
     fun isNoSearchResultsText(visibleText: String?): Boolean =
         !visibleText.isNullOrBlank() && noSearchResultsRegex.containsMatchIn(visibleText)
 
+    private val createContactOrGroupControlRegex = Regex(
+        """(?i)^(?:new\s+(?:contact|group|community|event|broadcast)|add\s+(?:a\s+)?contact|create\s+(?:a\s+)?(?:contact|group|community))$"""
+    )
+    private val sendOrMessageGoalRegex = Regex(
+        """(?i)\b(?:send|message|text|dm|whatsapp|reply|chat)\b"""
+    )
+    private val explicitCreateContactOrGroupGoalRegex = Regex(
+        """(?i)\b(?:new|add|create|save)\s+(?:a\s+)?(?:contact|group|community|event)\b"""
+    )
+
     fun isFeedOrContentGoal(goal: String): Boolean = feedContentGoalRegex.containsMatchIn(goal)
 
     fun isAccountOrAuthControl(label: String): Boolean = accountAuthControlRegex.containsMatchIn(label)
+
+    fun isCreateContactOrGroupControl(label: String): Boolean =
+        createContactOrGroupControlRegex.matches(label.replace(Regex("\\s+"), " ").trim())
+
+    fun isSendOrMessageGoal(goal: String): Boolean =
+        sendOrMessageGoalRegex.containsMatchIn(goal) && !explicitCreateContactOrGroupGoalRegex.containsMatchIn(goal)
 
     /** True when the model punted a clear actionable request while a Search / New chat button is visible. */
     fun shouldRejectActionableAsk(goal: String, askText: String, nodes: List<PickNode>): Boolean {
@@ -1084,7 +1100,13 @@ object AgentLoopPolicy {
         if (node.kind != "edit") return false
         val focused = focusedElement?.trim().orEmpty()
         if (focused.isNotEmpty() && NodeClickPolicy.labelMatches(focused, node.label)) return true
-        return keyboardVisible && alreadyTappedElement
+        if (!keyboardVisible) return false
+        if (alreadyTappedElement) return true
+        return node.label.contains("search", ignoreCase = true) && (
+            focused.isEmpty() ||
+                focused.equals("EditText", ignoreCase = true) ||
+                focused.contains("search", ignoreCase = true)
+            )
     }
 
     /** Concise <=100-char recovery hint instructing the model to type instead of re-tapping a focused edit field. */

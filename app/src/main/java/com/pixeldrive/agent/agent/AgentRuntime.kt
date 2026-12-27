@@ -1678,6 +1678,14 @@ class AgentRuntime(
                         if (recordNoProgress(screenSignature, "auth_chrome_blocked")) return
                         continue
                     }
+                    if (AgentLoopPolicy.isSendOrMessageGoal(text) && AgentLoopPolicy.isCreateContactOrGroupControl(node.label)) {
+                        steps++
+                        Log.i(TAG, "Create-contact/group guard blocked tap '$tapLabel' for messaging goal='${text.take(60)}'")
+                        history.add("$steps. tap [${node.index}] $tapLabel -> blocked: do not create a new contact/group; tap Search to find an existing contact")
+                        openIncident("blocked '$tapLabel'; tap Search in Elements to find an existing contact")
+                        if (recordNoProgress(screenSignature, "create_contact_blocked")) return
+                        continue
+                    }
                     val elementKey = AgentLoopPolicy.tapElementKey(fgBefore, node.label, node.bounds.centerX, node.bounds.centerY)
                     val alreadyTappedElement = elementKey in tappedElementKeys
                     if (AgentLoopPolicy.isAlreadyFocusedEditTap(node, phoneState.focusedElement, phoneState.keyboardVisible, alreadyTappedElement)) {

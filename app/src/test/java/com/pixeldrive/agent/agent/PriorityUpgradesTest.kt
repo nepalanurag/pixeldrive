@@ -387,6 +387,15 @@ class PriorityUpgradesTest {
                 alreadyTappedElement = true,
             )
         )
+        // Visible keyboard on a relocated search EditText -> true even on first tap when focus is generic/null.
+        assertTrue(
+            AgentLoopPolicy.isAlreadyFocusedEditTap(
+                node = PickNode(index = 4, label = "Search...", kind = "edit"),
+                focusedElement = "EditText",
+                keyboardVisible = true,
+                alreadyTappedElement = false,
+            )
+        )
         // First tap on unfocused edit with keyboard hidden -> false.
         assertFalse(
             AgentLoopPolicy.isAlreadyFocusedEditTap(
@@ -412,6 +421,58 @@ class PriorityUpgradesTest {
         assertTrue(hint.contains("[2]"))
     }
 
+    @Test fun listNavigationPickFirstSkipsAuthorLinksFeedActionsAndClippedTopCards() {
+        val nodes = listOf(
+            PickNode(
+                index = 1,
+                label = "@mrpete",
+                kind = "tap",
+                bounds = NormalizedRect(20, 200, 300, 260),
+                viewId = "com.twitter.android:id/user_name",
+            ),
+            PickNode(
+                index = 2,
+                label = "Like 42",
+                kind = "tap",
+                bounds = NormalizedRect(20, 260, 220, 320),
+                viewId = "com.twitter.android:id/inline_like",
+            ),
+            PickNode(
+                index = 3,
+                label = "Clipped top post",
+                kind = "tap",
+                bounds = NormalizedRect(20, 120, 980, 340),
+            ),
+            PickNode(
+                index = 4,
+                label = "Full visible first post body",
+                kind = "tap",
+                bounds = NormalizedRect(20, 240, 980, 560),
+            ),
+        )
+        val picked = ListNavigation.pickFirst(nodes)
+        assertNotNull(picked)
+        assertEquals(4, picked!!.index)
+
+        // Wide thin author display-name row (area >= 20k, height < 120) must lose to a full post card.
+        val twitterNodes = listOf(
+            PickNode(
+                index = 1,
+                label = "cloe | DOOMSDAY SPOILERS",
+                kind = "tap",
+                bounds = NormalizedRect(120, 195, 840, 240),
+            ),
+            PickNode(
+                index = 2,
+                label = "keep ur movies coming !! pls reply w your birthday and fav movie",
+                kind = "tap",
+                bounds = NormalizedRect(20, 245, 980, 760),
+            ),
+        )
+        assertEquals(2, ListNavigation.pickPost(twitterNodes)?.index)
+        assertEquals(2, ListNavigation.pickFirst(twitterNodes)?.index)
+    }
+
     @Test fun youtubeSearchDeepLinkMatchesCrossAppQueryButNotPlainInAppSearch() {
         val installed = setOf("com.google.android.youtube")
         val jump = DeepLinkRetriever.matchDirectJump("search YouTube for lofi hip hop", installed)
@@ -421,5 +482,14 @@ class PriorityUpgradesTest {
 
         // Generic in-app search without a target app must not hijack AccessibilityGoal.Search.
         assertNull(DeepLinkRetriever.matchDirectJump("search for lofi hip hop", installed))
+    }
+
+    @Test fun createContactOrGroupGuardBlocksMessagingDetoursOnly() {
+        assertTrue(AgentLoopPolicy.isSendOrMessageGoal("open WhatsApp and send hello to TestContactQA"))
+        assertFalse(AgentLoopPolicy.isSendOrMessageGoal("open WhatsApp and add a new contact"))
+        assertTrue(AgentLoopPolicy.isCreateContactOrGroupControl("New contact"))
+        assertTrue(AgentLoopPolicy.isCreateContactOrGroupControl("New group"))
+        assertFalse(AgentLoopPolicy.isCreateContactOrGroupControl("New chat"))
+        assertFalse(AgentLoopPolicy.isCreateContactOrGroupControl("Search"))
     }
 }

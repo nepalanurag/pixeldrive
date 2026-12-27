@@ -166,6 +166,10 @@ def run_case(tid: str, cmd: str, setup_cmd: str = None, wait_s: float = 1.5, tim
     adb("logcat", "-c")
     adb("shell", f"input tap {PILL_X} {PILL_Y}")
     time.sleep(0.75)
+    ime_out, _, _ = adb("shell", "dumpsys input_method | grep -m 1 'mInputShown='")
+    if "mInputShown=true" not in ime_out:
+        adb("shell", f"input tap {PILL_X} {PILL_Y}")
+        time.sleep(0.75)
     adb("shell", f"input text {escape_adb_input(cmd)}")
     time.sleep(0.55)
 
