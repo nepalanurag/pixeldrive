@@ -61,6 +61,7 @@ class SkillStore private constructor(context: Context) :
     }
 
     override fun save(skill: Skill) {
+        if (skill.taintedByRecovery) return
         val db = writableDatabase
         db.beginTransaction()
         try {
@@ -75,6 +76,7 @@ class SkillStore private constructor(context: Context) :
 
     /** Atomic patch for self-healing: steps k..n and compiled_version_code update together. */
     override fun update(skill: Skill) {
+        if (skill.taintedByRecovery) return
         val db = writableDatabase
         db.beginTransaction()
         try {

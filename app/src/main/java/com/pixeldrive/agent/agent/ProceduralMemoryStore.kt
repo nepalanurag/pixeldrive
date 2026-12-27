@@ -71,6 +71,8 @@ data class ProceduralTrajectory(
     val successes: Int = 1,
     val failures: Int = 0,
     val updatedAt: Long = System.currentTimeMillis(),
+    val chromeHash: String = "",
+    val taintedByRecovery: Boolean = false,
 ) {
     /** True when repeated drift failures demoted this trajectory below automatic replay trust. */
     fun isDrifted(): Boolean = failures >= 2 && failures >= successes
@@ -156,7 +158,8 @@ class ProceduralMemoryStore(context: Context) :
                 embedding BLOB,
                 successes INTEGER NOT NULL DEFAULT 1,
                 failures INTEGER NOT NULL DEFAULT 0,
-                updated_at INTEGER NOT NULL
+                updated_at INTEGER NOT NULL,
+                chrome_hash TEXT NOT NULL DEFAULT ''
             )
             """.trimIndent()
         )
@@ -170,12 +173,23 @@ class ProceduralMemoryStore(context: Context) :
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) {
+            runCatching {
+                db.execSQL("ALTER TABLE trajectories ADD COLUMN chrome_hash TEXT NOT NULL DEFAULT ''")
+            }.onFailure {
+                db.execSQL("DROP TABLE IF EXISTS trajectories_fts")
+                db.execSQL("DROP TABLE IF EXISTS trajectories")
+                onCreate(db)
+            }
+            return
+        }
         db.execSQL("DROP TABLE IF EXISTS trajectories_fts")
         db.execSQL("DROP TABLE IF EXISTS trajectories")
         onCreate(db)
     }
 
     fun save(traj: ProceduralTrajectory): Long {
+        if (traj.taintedByRecovery) return -1L
         val mrl = MatryoshkaVector.truncateAndNormalize(traj.embedding)
         val cv = ContentValues().apply {
             put("package_name", traj.packageName)
@@ -189,6 +203,7 @@ class ProceduralMemoryStore(context: Context) :
             put("successes", traj.successes)
             put("failures", traj.failures)
             put("updated_at", traj.updatedAt)
+            put("chrome_hash", traj.chromeHash)
         }
         val db = writableDatabase
         val id = db.insert("trajectories", null, cv)
@@ -220,12 +235,12 @@ class ProceduralMemoryStore(context: Context) :
         val db = readableDatabase
         val cursor = if (!packageName.isNullOrBlank()) {
             db.rawQuery(
-                "SELECT id, package_name, app_version, intent_template, screen_signature, steps_blob, user_slots, tip, embedding, successes, failures, updated_at FROM trajectories WHERE package_name = ? LIMIT 500",
+                "SELECT id, package_name, app_version, intent_template, screen_signature, steps_blob, user_slots, tip, embedding, successes, failures, updated_at, chrome_hash FROM trajectories WHERE package_name = ? LIMIT 500",
                 arrayOf(packageName),
             )
         } else {
             db.rawQuery(
-                "SELECT id, package_name, app_version, intent_template, screen_signature, steps_blob, user_slots, tip, embedding, successes, failures, updated_at FROM trajectories LIMIT 500",
+                "SELECT id, package_name, app_version, intent_template, screen_signature, steps_blob, user_slots, tip, embedding, successes, failures, updated_at, chrome_hash FROM trajectories LIMIT 500",
                 null,
             )
         }
@@ -249,6 +264,7 @@ class ProceduralMemoryStore(context: Context) :
                         successes = c.getInt(9),
                         failures = c.getInt(10),
                         updatedAt = c.getLong(11),
+                        chromeHash = if (c.columnCount > 12) c.getString(12).orEmpty() else "",
                     )
                 )
             }
@@ -258,6 +274,6 @@ class ProceduralMemoryStore(context: Context) :
 
     companion object {
         const val DB_NAME = "pixeldrive_procedural.db"
-        const val DB_VERSION = 1
+        const val DB_VERSION = 2
     }
 }

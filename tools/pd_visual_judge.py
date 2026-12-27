@@ -272,6 +272,11 @@ def run_case(tid: str, cmd: str, setup_cmd: str = None, wait_s: float = 1.5, tim
     elif tid == "5.2":
         if "Guide" not in logs or "Here is Battery." in logs:
             issues.append("GUIDE_LABEL_MISS")
+    elif tid in ("6.1", "6.2"):
+        if "DeepLink jump" not in logs or "Finish ok=true" not in logs:
+            issues.append("DEEPLINK_JUMP_MISS")
+        if "youtube" not in after_act.lower():
+            issues.append("YOUTUBE_NOT_FOREGROUND")
 
     verdict = "PASS" if not issues else "FAIL: " + ", ".join(issues)
     header = f"[{tid}] {verdict} | {cmd} | {wall_s}s"
@@ -299,6 +304,7 @@ def run_case(tid: str, cmd: str, setup_cmd: str = None, wait_s: float = 1.5, tim
 
 
 def main():
+    extended = "--extended" in sys.argv
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     for old in OUT_DIR.glob("*.png"):
         old.unlink()
@@ -321,6 +327,11 @@ def main():
         ("4.4", "email TestContactQA about test", None, 0.5, 16.0, True),
         ("5.2", "Where is Battery", "am start -f 0x10008000 -a android.settings.SETTINGS", 2.5, 20.0, False),
     ]
+    if extended:
+        cases.extend([
+            ("6.1", "open my YouTube subscriptions", None, 0.8, 16.0, True),
+            ("6.2", "search YouTube for lofi hip hop", None, 0.8, 16.0, True),
+        ])
 
     results = []
     for tid, cmd, setup_cmd, wait_s, timeout_s, gh in cases:

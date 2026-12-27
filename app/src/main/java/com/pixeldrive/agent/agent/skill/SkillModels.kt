@@ -209,6 +209,7 @@ data class Skill(
     val healCount: Int = 0,
     val lastUsedAt: Long = 0L,
     val createdAt: Long = 0L,
+    val taintedByRecovery: Boolean = false,
 ) {
     val successRate: Double get() = if (useCount == 0) 1.0 else successCount.toDouble() / useCount
     fun embedding(): FloatArray = EmbeddingCodec.decodeFp16(embeddingFp16)
@@ -244,6 +245,7 @@ data class VerifiedTrajectory(
     val paramSchema: List<ParamSlot> = emptyList(),
     val canonicalIntent: String? = null,
     val intentTemplates: List<String> = emptyList(),
+    val taintedByRecovery: Boolean = false,
 )
 
 /** JSON codec used by SQLite (no screenshots, no audio, bounded strings only). */
@@ -260,6 +262,7 @@ object SkillCodec {
         root.put("heal_count", skill.healCount)
         root.put("last_used_at", skill.lastUsedAt)
         root.put("created_at", skill.createdAt)
+        root.put("tainted_by_recovery", skill.taintedByRecovery)
         root.put("embedding_fp16", java.util.Base64.getEncoder().encodeToString(skill.embeddingFp16))
         root.put("param_schema", JSONArray().apply {
             for (p in skill.paramSchema) put(JSONObject().put("name", p.name).put("type", p.type.name)
@@ -301,6 +304,7 @@ object SkillCodec {
             healCount = root.optInt("heal_count", 0),
             lastUsedAt = root.optLong("last_used_at", 0),
             createdAt = root.optLong("created_at", 0),
+            taintedByRecovery = root.optBoolean("tainted_by_recovery", false),
         )
     }
 

@@ -28,3 +28,9 @@ docs/verify/
 
 # Build-time binary dependencies (downloaded by scripts/download_deps.sh)
 /app/libs/sherpa-onnx-*.aar
+
+# Offline eval traces and custom NPU model training outputs
+eval_suite/recorded/
+tools/train_npu_agent/data/
+tools/train_npu_agent/out/
+*.gguf

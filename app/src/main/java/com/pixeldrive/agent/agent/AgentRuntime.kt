@@ -177,6 +177,8 @@ class AgentRuntime(
     private val proceduralMemory by lazy { ProceduralMemoryStore(ax) }
     private var lastTapPoint: Pair<Int, Int>? = null
     private val lastExecutedSteps = mutableListOf<String>()
+    @Volatile private var currentGoalTaintedByRecovery = false
+    @Volatile private var currentGoalChromeHash = ""
     private val tier1a by lazy {
         Tier1AExecutor(
             ax,
@@ -677,9 +679,12 @@ class AgentRuntime(
             return
         }
         cancelInFlight()
+        Gemma4SharedEngine.clearAbort()
         pauseMicForAction()
         lastExecutedSteps.clear()
         lastTapPoint = null
+        currentGoalTaintedByRecovery = false
+        currentGoalChromeHash = runCatching { ax.computeChromeHash() }.getOrDefault("")
         voice?.noteSubmittedCommand(text)
         overlay.clearAnswer()
         overlay.showTranscript(text)
@@ -779,6 +784,38 @@ class AgentRuntime(
                     uiGoal is AccessibilityGoal.OpenPost || uiGoal is AccessibilityGoal.FeedAction
                 val cameraFastPath = uiGoal is AccessibilityGoal.Camera || uiGoal is AccessibilityGoal.CameraSequence ||
                     (uiGoal == AccessibilityGoal.ShowLastPhoto && isCameraForeground(foreground))
+                // Verified read-only deep-link jump (GUI-Hopper RRF over installed apps):
+                // runs BEFORE generic AccessibilityGoal.Search so cross-app commands like
+                // "search YouTube for lofi hip hop" jump directly to YouTube instead of
+                // typing into the Pixel Launcher Home search bar.
+                if (!cameraFastPath && !listNavSynonym && (instant == null || instant is InstantCommand.OpenApp)) {
+                    val installedPkgs = runCatching { PhoneIndex.get(ax).apps.map { it.packageName }.toSet() }.getOrDefault(emptySet())
+                    val deepJump = DeepLinkRetriever.matchDirectJump(text, installedPkgs)
+                    if (deepJump != null) {
+                        val shortcutLaunched = runCatching {
+                            tier1a.tryLaunchAppShortcut(deepJump.packageName, text)
+                        }.getOrDefault(false)
+                        if (shortcutLaunched) {
+                            val elapsed = SystemClock.elapsedRealtime() - started
+                            Log.i(TAG, "LauncherShortcut jump '${deepJump.label}' -> ${deepJump.packageName} in $elapsed ms")
+                            finish(token, true, deepJump.label, "Shortcut · $elapsed ms")
+                            return@launch
+                        }
+                        val launched = runCatching {
+                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(deepJump.resolvedUri))
+                                .setPackage(deepJump.packageName)
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            ax.startActivity(intent)
+                            true
+                        }.getOrDefault(false)
+                        if (launched) {
+                            val elapsed = SystemClock.elapsedRealtime() - started
+                            Log.i(TAG, "DeepLink jump '${deepJump.label}' -> ${deepJump.packageName} uri='${deepJump.resolvedUri.take(80)}' in $elapsed ms")
+                            finish(token, true, deepJump.label, "DeepLink · $elapsed ms")
+                            return@launch
+                        }
+                    }
+                }
                 // Accessibility-tree fast path runs BEFORE the NPU agent:
                 // <50 ms, zero AI, zero screenshots. Tier 1A instant commands keep priority,
                 // except list navigation, camera open+capture, and Camera thumbnail preview.
@@ -860,6 +897,7 @@ class AgentRuntime(
                         }
                     }
                 }
+
                 // Failed instant OpenApp commands fall through to the NPU accessibility agent.
                 // The typing overlay can briefly hold focus. Wait for the app underneath
                 // instead of treating the command as having no foreground app. Instant
@@ -1113,6 +1151,7 @@ class AgentRuntime(
         val trajectory = mutableListOf<TrajectoryStep>()
         val startPackage = foreground ?: ax.foregroundPackage()
         val tipTracker = AppTipsProvider.Tracker()
+        val actionLoopTracker = ActionStateLoopTracker()
         // Check persistent ProceduralMemoryStore before waking the NPU router so
         // verified, non-drifted trajectories replay deterministically in 1-2 steps.
         if (!informational && !startPackage.isNullOrBlank() && router.hasEmbeddingModel && preOpened == null) {
@@ -1226,6 +1265,19 @@ class AgentRuntime(
                     val ok = dispatchTapAwait(pt.x.toFloat(), pt.y.toFloat())
                     Log.i(TAG, "Tap [${target.index}] '${target.label.take(40)}' method=text_band_tap ($sx,$sy) ok=$ok")
                     return ok to "text_band_tap"
+                }
+            }
+            // Anti-occlusion Target Highlight HUD: render 3 dp hollow rect (250 ms) -> hide -> wait 1 VSYNC (16 ms) -> tap.
+            val preGeometry = ax.currentGeometry()
+            val preHighlightRect = CoordinateMapper.toPixels(target.bounds.left, target.bounds.top, preGeometry)?.let { tl ->
+                CoordinateMapper.toPixels(target.bounds.right, target.bounds.bottom, preGeometry)?.let { br ->
+                    RectF(tl.x.toFloat(), tl.y.toFloat(), br.x.toFloat(), br.y.toFloat())
+                }
+            }
+            if (preHighlightRect != null && preHighlightRect.width() > 4f && preHighlightRect.height() > 4f) {
+                overlay.showTargetHighlightAndWaitClear(preHighlightRect)
+                if (Gemma4SharedEngine.isAbortRequested() || !takeover.isCurrent(token)) {
+                    return false to "aborted"
                 }
             }
             var result = withContext(Dispatchers.Default) { ax.clickNodeVerified(target) }
@@ -1428,6 +1480,9 @@ class AgentRuntime(
             val screenSignature = screenSignatureOf(fgNow ?: lastForeground, nodes)
             if (initialScreenSig == null) initialScreenSig = screenSignature
             val screenHash = java.lang.Long.toUnsignedString(NativeCore.screenHash(fgNow ?: lastForeground, nodes), 16)
+            val chromeHash = runCatching { ax.computeChromeHash() }.getOrDefault("").ifEmpty { screenHash }
+            currentGoalChromeHash = chromeHash
+            actionLoopTracker.onChromeTransition(chromeHash)
             if (steps > 0 && AgentLoopPolicy.detectScreenCycle(visitedScreenHashes, screenHash) && !switchFlipped) {
                 Log.i(TAG, "Screen-hash cycle guard stopped loop at step=$steps hash=$screenHash screenDiffUs=${NativeCore.lastScreenDiffUs}")
                 finish(token, false, "No progress on screen.", badge())
@@ -1449,7 +1504,7 @@ class AgentRuntime(
                     currentApp = NpuAgentPrompt.humanAppName(lastForeground),
                     goal = text,
                 ).takeIf { it.isNotBlank() },
-                appTip = tipTracker.consume(fgNow ?: lastForeground),
+                appTip = if (actionLoopTracker.shouldSuppressMemoryAndTips()) null else tipTracker.consume(fgNow ?: lastForeground),
             )
             if (steps > 0 && MapsNavigationDetector.isStartDirectionsGoal(text) &&
                 MapsNavigationDetector.isActiveNavigationUi(fgNow ?: lastForeground, nodes, phoneState.visibleText)
@@ -1624,7 +1679,17 @@ class AgentRuntime(
                         continue
                     }
                     val elementKey = AgentLoopPolicy.tapElementKey(fgBefore, node.label, node.bounds.centerX, node.bounds.centerY)
-                    if (!allowRepeats && elementKey in tappedElementKeys) {
+                    val alreadyTappedElement = elementKey in tappedElementKeys
+                    if (AgentLoopPolicy.isAlreadyFocusedEditTap(node, phoneState.focusedElement, phoneState.keyboardVisible, alreadyTappedElement)) {
+                        steps++
+                        val hint = AgentLoopPolicy.alreadyFocusedEditHint(node)
+                        Log.i(TAG, "Focused-edit tap guard nudged type for [${node.index}] '$tapLabel' (focused='${phoneState.focusedElement.orEmpty()}' kb=${phoneState.keyboardVisible})")
+                        history.add("$steps. tap [${node.index}] $tapLabel -> skipped: already focused; use type action directly")
+                        openIncident(hint)
+                        if (recordNoProgress(screenSignature, "already_focused_edit")) return
+                        continue
+                    }
+                    if (!allowRepeats && alreadyTappedElement) {
                         Log.i(TAG, "Same-element tap lock blocked repeat tap [$tapLabel] pkg='$fgBefore' (anyTapSucceeded=$anyTapSucceeded switchFlipped=$switchFlipped lastTap='${lastSucceededTapLabel.orEmpty()}')")
                         if (AgentLoopPolicy.repeatTapShouldSucceed(text, lastSucceededTapLabel, anyTapSucceeded, switchFlipped)) {
                             finish(token, true, "Done", badge())
@@ -1787,6 +1852,35 @@ class AgentRuntime(
                         ms = SystemClock.elapsedRealtime() - stepStartedMs,
                         incident = null,
                     )
+                    DebugTraceRecorder.trainingStep(
+                        goal = text,
+                        stepIndex = steps,
+                        foregroundPkg = fgBefore,
+                        screenTitle = preTitle,
+                        keyboardVisible = phoneState.keyboardVisible,
+                        focusedElement = phoneState.focusedElement,
+                        visibleText = phoneState.visibleText,
+                        nodes = nodes,
+                        history = history.dropLast(1),
+                        actionJson = JSONObject().put("action", "tap").put("index", node.index).put("label", tapLabel).toString(),
+                        ok = true,
+                        screenChanged = changed || switchChange != null,
+                        afterPkg = postPkg,
+                        afterTitle = postTitle,
+                        ms = SystemClock.elapsedRealtime() - stepStartedMs,
+                    )
+                    val tapLoop = actionLoopTracker.record(
+                        chromeHash = chromeHash,
+                        actionType = "tap",
+                        targetSignature = "${node.index}:$tapLabel",
+                        stateDelta = changed || switchChange != null,
+                    )
+                    if (actionLoopTracker.taintedByRecovery) currentGoalTaintedByRecovery = true
+                    if (tapLoop.verdict == ActionStateLoopTracker.Verdict.STOP) {
+                        Log.i(TAG, "LS_CLOSE tripped on repeated tap: ${tapLoop.hint}")
+                        finish(token, false, "Could not make progress on this screen.", badge())
+                        return
+                    }
                     Log.i(TAG, "NPU tap [${node.index}] '$tapLabel' method=$tapMethod screenDiffUs=${NativeCore.lastScreenDiffUs} -> ok ($effect) in ${SystemClock.elapsedRealtime() - started} ms")
                     if (isSwitchTap && AgentLoopPolicy.isToggleSatisfied(text, switchChange, node.label)) {
                         Log.i(TAG, "Auto-finished verified toggle '$tapLabel' ($switchChange) in ${SystemClock.elapsedRealtime() - started} ms")
@@ -1946,6 +2040,8 @@ class AgentRuntime(
                     }
                     val effect = if (changed) "screen changed" else "screen unchanged"
                     history.add("$steps. type '$shown'$submitTag -> ok ($effect)")
+                    val postTypePkg = ax.foregroundPackage() ?: fgBefore
+                    val postTypeTitle = if (changed) runCatching { ax.screenTitle() }.getOrNull() else phoneState.screenTitle
                     DebugTraceRecorder.step(
                         tier = if (policyDecision != null) "LayaPolicy" else "NPU",
                         stepIndex = steps,
@@ -1953,12 +2049,36 @@ class AgentRuntime(
                         tapLabel = node?.label?.replace('\n', ' ')?.take(40),
                         method = if (pick.submit) "type_submit" else "type",
                         beforePkg = fgBefore,
-                        afterPkg = ax.foregroundPackage() ?: fgBefore,
+                        afterPkg = postTypePkg,
                         beforeTitle = phoneState.screenTitle,
-                        afterTitle = if (changed) runCatching { ax.screenTitle() }.getOrNull() else phoneState.screenTitle,
+                        afterTitle = postTypeTitle,
                         ms = SystemClock.elapsedRealtime() - stepStartedMs,
                         incident = if (changed) null else "type_unchanged",
                     )
+                    DebugTraceRecorder.trainingStep(
+                        goal = text,
+                        stepIndex = steps,
+                        foregroundPkg = fgBefore,
+                        screenTitle = phoneState.screenTitle,
+                        keyboardVisible = phoneState.keyboardVisible,
+                        focusedElement = phoneState.focusedElement,
+                        visibleText = phoneState.visibleText,
+                        nodes = nodes,
+                        history = history.dropLast(1),
+                        actionJson = JSONObject().put("action", "type").put("text", typedText).apply { if (pick.submit) put("submit", true) }.toString(),
+                        ok = true,
+                        screenChanged = changed,
+                        afterPkg = postTypePkg,
+                        afterTitle = postTypeTitle,
+                        ms = SystemClock.elapsedRealtime() - stepStartedMs,
+                    )
+                    val typeLoop = actionLoopTracker.record(chromeHash, "type", shown, changed)
+                    if (actionLoopTracker.taintedByRecovery) currentGoalTaintedByRecovery = true
+                    if (typeLoop.verdict == ActionStateLoopTracker.Verdict.STOP) {
+                        Log.i(TAG, "ActionStateLoopTracker stopped repeated unchanged type: ${typeLoop.hint}")
+                        finish(token, false, "Could not make progress on this screen.", badge())
+                        return
+                    }
                     Log.i(TAG, "NPU type '$shown'$submitTag -> ok ($effect) in ${SystemClock.elapsedRealtime() - started} ms")
                     if (submitted == true && changed && AgentLoopPolicy.isSearchOnlyGoal(text)) {
                         Log.i(TAG, "Auto-finished pure search goal '$shown' in ${SystemClock.elapsedRealtime() - started} ms")
@@ -1999,9 +2119,17 @@ class AgentRuntime(
                         anyVerifiedSideEffect = true
                         resetNoProgress()
                     } else {
-                        openIncident("scroll ${pick.direction} left screen unchanged")
+                        val scrollLoop = actionLoopTracker.record(chromeHash, "scroll", pick.direction, false)
+                        if (actionLoopTracker.taintedByRecovery) currentGoalTaintedByRecovery = true
+                        openIncident(scrollLoop.hint ?: "scroll ${pick.direction} left screen unchanged")
+                        if (scrollLoop.verdict == ActionStateLoopTracker.Verdict.STOP) {
+                            Log.i(TAG, "ActionStateLoopTracker stopped unchanged scroll: ${scrollLoop.hint}")
+                            finish(token, false, "Couldn't scroll any further on this screen.", badge())
+                            return
+                        }
                         if (recordNoProgress(screenSignature, "scroll_unchanged")) return
                     }
+                    if (changed) actionLoopTracker.record(chromeHash, "scroll", pick.direction, true)
                     val effect = if (changed) "screen changed" else "screen unchanged"
                     history.add("$steps. scroll ${pick.direction} -> ok ($effect)")
                     Log.i(TAG, "NPU scroll ${pick.direction} -> ok ($effect) in ${SystemClock.elapsedRealtime() - started} ms")
@@ -2248,41 +2376,64 @@ class AgentRuntime(
             Log.i(TAG, "ProceduralMemory skip id=${traj.id}: contains gated action")
             return false
         }
+        val startChromeHash = runCatching { ax.computeChromeHash() }.getOrDefault("")
+        if (traj.chromeHash.isNotEmpty() && startChromeHash.isNotEmpty() && traj.chromeHash != startChromeHash) {
+            Log.i(TAG, "ProceduralMemory skip id=${traj.id}: chromeHash mismatch (${traj.chromeHash} != $startChromeHash)")
+            return false
+        }
         Log.i(TAG, "ProceduralMemory hit id=${traj.id} template='${traj.intentTemplate.take(40)}' steps=${traj.steps.size}")
         val beforeNodes = withContext(Dispatchers.Default) {
             runCatching { ax.interactiveNodes(NpuAgentPrompt.MAX_ELEMENTS) }.getOrDefault(emptyList())
         }
-        var lastSig = screenSignatureOf(packageName, beforeNodes)
+        var lastChromeHash = startChromeHash
+        var lastNodeKeys = beforeNodes.map { "${it.kind}|${ChromeFingerprint.normalizeLabel(it.label)}|${it.checked}" }.toSet()
         var replayedAny = false
         for (rawStep in traj.steps) {
             val fgNow = ax.foregroundPackage()
             if (ax.isForegroundDenied() || SecurityGuardrails.isDeniedPackage(fgNow)) return false
             val step = ProceduralRetriever.substituteSlots(rawStep, traj.userSlots)
+            var targetStateMutated = false
             when {
                 step.startsWith("tap:") -> {
                     val label = step.removePrefix("tap:").trim()
                     if (ConfirmationPolicy.detectUi(label, null, fgNow) != null) return false
-                    val match = withContext(Dispatchers.Default) { ax.findNodeForAction(label, preferSwitch = false) }
-                    if (match == null) {
-                        recordProceduralFailure(traj.id)
-                        Log.w(TAG, "ProceduralMemory drift on id=${traj.id}: tap target '$label' missing; falling back to NPU")
-                        return false
+                    val actTreeMatch = withContext(Dispatchers.Default) {
+                        ax.findActTreeTarget(ActTreeCachePolicy.CachedTarget(label = label))
                     }
-                    val res = withContext(Dispatchers.Default) { ax.clickMatchVerified(match) }
-                    if (!res.verified || (!res.ok && res.liveRect == null)) {
-                        recordProceduralFailure(traj.id)
-                        return false
-                    }
-                    val ok = if (res.ok) true else {
-                        val lr = res.liveRect ?: match.rect
-                        dispatchTapAwait(lr.exactCenterX(), lr.exactCenterY())
+                    val ok = if (actTreeMatch != null) {
+                        val (targetNode, rect) = actTreeMatch
+                        val preChecked = targetNode.isChecked
+                        val clicked = withContext(Dispatchers.Default) {
+                            runCatching { targetNode.performAction(AccessibilityNodeInfo.ACTION_CLICK) }.getOrDefault(false)
+                        }
+                        if (clicked) {
+                            targetStateMutated = runCatching { targetNode.refresh(); targetNode.isChecked != preChecked }.getOrDefault(false)
+                            true
+                        } else {
+                            dispatchTapAwait(rect.exactCenterX(), rect.exactCenterY())
+                        }
+                    } else {
+                        val match = withContext(Dispatchers.Default) { ax.findNodeForAction(label, preferSwitch = false) }
+                        if (match == null) {
+                            recordProceduralFailure(traj.id)
+                            Log.w(TAG, "ProceduralMemory drift on id=${traj.id}: tap target '$label' missing; falling back to NPU")
+                            return false
+                        }
+                        val res = withContext(Dispatchers.Default) { ax.clickMatchVerified(match) }
+                        if (!res.verified || (!res.ok && res.liveRect == null)) {
+                            recordProceduralFailure(traj.id)
+                            return false
+                        }
+                        if (res.ok) true else {
+                            val lr = res.liveRect ?: match.rect
+                            dispatchTapAwait(lr.exactCenterX(), lr.exactCenterY())
+                        }
                     }
                     if (!ok) {
                         recordProceduralFailure(traj.id)
                         return false
                     }
                     replayedAny = true
-                    delay(260L)
                 }
                 step.startsWith("type:") -> {
                     val body = step.removePrefix("type:")
@@ -2294,10 +2445,10 @@ class AgentRuntime(
                         recordProceduralFailure(traj.id)
                         return false
                     }
+                    targetStateMutated = true
                     if (doSubmit) {
                         delay(100L)
                         withContext(Dispatchers.Default) { ax.accessibilitySubmitSearch(lastTapPoint?.first, lastTapPoint?.second) } || typeKey("enter")
-                        delay(500L)
                     }
                     replayedAny = true
                 }
@@ -2306,16 +2457,30 @@ class AgentRuntime(
                     return false
                 }
             }
-            val afterNodes = withContext(Dispatchers.Default) {
-                runCatching { ax.interactiveNodes(NpuAgentPrompt.MAX_ELEMENTS) }.getOrDefault(emptyList())
+            // Verify post-replay state within 400 ms (chromeHash change, target state mutation, or >= 15% node delta).
+            val verifyDeadline = SystemClock.elapsedRealtime() + ActTreeCachePolicy.POST_REPLAY_TIMEOUT_MS
+            var verified = false
+            var afterChrome = lastChromeHash
+            var afterKeys = lastNodeKeys
+            while (SystemClock.elapsedRealtime() < verifyDeadline) {
+                delay(100L)
+                afterChrome = runCatching { ax.computeChromeHash() }.getOrDefault("")
+                val afterNodes = withContext(Dispatchers.Default) {
+                    runCatching { ax.interactiveNodes(NpuAgentPrompt.MAX_ELEMENTS) }.getOrDefault(emptyList())
+                }
+                afterKeys = afterNodes.map { "${it.kind}|${ChromeFingerprint.normalizeLabel(it.label)}|${it.checked}" }.toSet()
+                if (ActTreeCachePolicy.postReplayVerified(lastChromeHash, afterChrome, targetStateMutated, lastNodeKeys, afterKeys)) {
+                    verified = true
+                    break
+                }
             }
-            val afterSig = screenSignatureOf(ax.foregroundPackage(), afterNodes)
-            if (afterSig == lastSig && traj.steps.size > 1) {
+            if (!verified) {
                 recordProceduralFailure(traj.id)
-                Log.w(TAG, "ProceduralMemory drift on id=${traj.id}: screen unchanged after '$step'; falling back to NPU")
+                Log.w(TAG, "ProceduralMemory drift on id=${traj.id}: post-replay check failed within 400ms after '$step'; falling back to NPU")
                 return false
             }
-            lastSig = afterSig
+            lastChromeHash = afterChrome
+            lastNodeKeys = afterKeys
         }
         if (replayedAny) {
             withContext(Dispatchers.IO) { runCatching { proceduralMemory.recordSuccess(traj.id) } }
@@ -3873,6 +4038,32 @@ class AgentRuntime(
 
     // ---- Helpers -----------------------------------------------------------
 
+    /** Releases lazy ML Kit OCR client on TRIM_MEMORY_UI_HIDDEN or after 60 s idle. */
+    fun releaseIdleOcr(force: Boolean = false) {
+        if (force) ocrEngine.releaseClient() else ocrEngine.maybeReleaseIdle()
+    }
+
+    /** True while an agent command/action loop is actively running (gates Volume-Down kill switch). */
+    fun isBusy(): Boolean = takeover.isActive() || processJob?.isActive == true
+
+    /**
+     * Deadlock-free physical Volume-Down kill switch abort.
+     * Sets abort flag checked in LiteRT-LM callbacks, cancels active coroutine job,
+     * hides HUD/feedback, and serializes conversation.close() off the main thread while
+     * keeping the resident Gemma 4 Engine warm.
+     */
+    fun emergencyAbort() {
+        Log.w(TAG, "Emergency abort triggered (Volume-Down kill switch)")
+        Gemma4SharedEngine.requestAbort()
+        takeover.onUserTouch(SystemClock.uptimeMillis(), force = true)
+        cancelInFlight()
+        Gemma4SharedEngine.scheduleConversationClose {
+            router.resetAgentConversation()
+        }
+        overlay.setState(AgentOverlay.State.DONE, "Stopped", "")
+        resumeMicAfterAction("volume-down abort")
+    }
+
     private fun cancelInFlight() {
         generation++
         processJob?.cancel()
@@ -3928,7 +4119,8 @@ class AgentRuntime(
                     lastCommand = goal,
                     outcome = message,
                 )
-                if (!fgPkg.isNullOrBlank() && router.hasEmbeddingModel) {
+                if (!fgPkg.isNullOrBlank() && router.hasEmbeddingModel && !currentGoalTaintedByRecovery) {
+                    val savedChromeHash = currentGoalChromeHash
                     scope.launch(Dispatchers.IO) {
                         runCatching {
                             val emb = router.embedder.embed(goal)
@@ -3940,10 +4132,14 @@ class AgentRuntime(
                                     screenSignature = screenType,
                                     steps = lastExecutedSteps.toList().ifEmpty { listOf(message.take(80)) },
                                     embedding = emb,
+                                    chromeHash = savedChromeHash,
+                                    taintedByRecovery = false,
                                 )
                             )
                         }
                     }
+                } else if (currentGoalTaintedByRecovery) {
+                    Log.i(TAG, "Skipping ProceduralMemory save: session taintedByRecovery=true")
                 }
             }
         }

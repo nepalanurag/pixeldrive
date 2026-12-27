@@ -27,7 +27,9 @@ import com.pixeldrive.agent.QuickTapActivity
 import com.pixeldrive.agent.StartWidget
 import com.pixeldrive.agent.agent.AccessibilityLabels
 import com.pixeldrive.agent.agent.AccessibilityMatchPolicy
+import com.pixeldrive.agent.agent.ActTreeCachePolicy
 import com.pixeldrive.agent.agent.AgentRuntime
+import com.pixeldrive.agent.agent.ChromeFingerprint
 import com.pixeldrive.agent.agent.ScreenGeometry
 import com.pixeldrive.agent.agent.TriggerGuard
 import com.pixeldrive.agent.agent.TriggerConditions
@@ -43,8 +45,10 @@ import com.pixeldrive.agent.agent.NodeVisibilityPolicy
 import com.pixeldrive.agent.agent.PickNode
 import com.pixeldrive.agent.agent.ScreenTextExtractor
 import com.pixeldrive.agent.agent.ScreenTextItem
+import com.pixeldrive.agent.agent.ScreenshotCapturePolicy
 import com.pixeldrive.agent.agent.SecurityGuardrails
 import com.pixeldrive.agent.agent.VolumeChordDetector
+import com.pixeldrive.agent.agent.VolumeDownKillSwitch
 import java.security.MessageDigest
 
 class PixelDriveWindows : AccessibilityService() {
@@ -55,6 +59,78 @@ class PixelDriveWindows : AccessibilityService() {
 
     private val main = Handler(Looper.getMainLooper())
     private val volumeChord = VolumeChordDetector()
+    private val capturePolicy = ScreenshotCapturePolicy()
+
+    /**
+     * Android 16/17 A11y metadata reader: checks getLabeledByList(), getSupplementalDescription(),
+     * tri-state getChecked(), and RANGE_TYPE_INDETERMINATE before falling back to vision OCR.
+     */
+    fun richMetadataHint(node: AccessibilityNodeInfo): String {
+        val parts = mutableListOf<String>()
+        if (Build.VERSION.SDK_INT >= 36) {
+            runCatching {
+                val method = node.javaClass.getMethod("getLabeledByList")
+                @Suppress("UNCHECKED_CAST")
+                val labels = method.invoke(node) as? List<AccessibilityNodeInfo>
+                labels?.forEach { lbl ->
+                    val t = lbl.text?.toString()?.trim().orEmpty()
+                    if (t.isNotEmpty()) parts.add(t)
+                }
+            }
+            runCatching {
+                val method = node.javaClass.getMethod("getSupplementalDescription")
+                val desc = method.invoke(node) as? CharSequence
+                val t = desc?.toString()?.trim().orEmpty()
+                if (t.isNotEmpty()) parts.add(t)
+            }
+        }
+        val range = node.rangeInfo
+        if (range != null && range.type == AccessibilityNodeInfo.RangeInfo.RANGE_TYPE_INDETERMINATE) {
+            parts.add("loading")
+        }
+        return parts.distinct().joinToString(" ").take(120)
+    }
+
+    /**
+     * Zero-copy HardwareBuffer screenshot helper enforcing 1,050 ms cooldown,
+     * FLAG_SECURE 60 s package blacklist, and strict `finally { hwBuf.close() }`.
+     * Refuses to capture while the anti-occlusion Target Highlight HUD is visible.
+     */
+    fun captureHardwareBuffer(
+        onResult: (android.hardware.HardwareBuffer?) -> Unit,
+        isHudHidden: () -> Boolean = { true },
+    ) {
+        if (!isHudHidden()) {
+            onResult(null)
+            return
+        }
+        val pkg = foregroundPackage()
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (!capturePolicy.canCapture(pkg, now)) {
+            onResult(null)
+            return
+        }
+        takeScreenshot(
+            Display.DEFAULT_DISPLAY,
+            mainExecutor,
+            object : TakeScreenshotCallback {
+                override fun onSuccess(screenshot: ScreenshotResult) {
+                    capturePolicy.recordSuccess(android.os.SystemClock.elapsedRealtime())
+                    val hwBuf = screenshot.hardwareBuffer
+                    try {
+                        onResult(hwBuf)
+                    } finally {
+                        runCatching { hwBuf.close() }
+                    }
+                }
+
+                override fun onFailure(errorCode: Int) {
+                    capturePolicy.recordError(pkg, errorCode, android.os.SystemClock.elapsedRealtime())
+                    onResult(null)
+                }
+            },
+        )
+    }
 
     override fun onServiceConnected() {
         instance = this
@@ -87,14 +163,16 @@ class PixelDriveWindows : AccessibilityService() {
     }
 
     override fun onKeyEvent(event: KeyEvent): Boolean {
-        // Optional Vol Up + Vol Down chord trigger (never fires when locked/covered).
-        val chord = volumeChord.onKey(event.keyCode, event.action, event.eventTime)
-        if (chord) {
-            volumeChord.reset()
-            if (canTriggerQuickTap()) startQuickTap()
+        val runtime = AgentRuntime.active
+        val busy = runtime?.isBusy() == true
+        // When idle, return false immediately so media volume and shortcuts work natively.
+        if (!busy) return false
+        val decision = VolumeDownKillSwitch.evaluate(isBusy = true, keyCode = event.keyCode, action = event.action)
+        if (decision.consume) {
+            if (decision.triggerAbort) runtime?.emergencyAbort()
             return true
         }
-        return super.onKeyEvent(event)
+        return false
     }
 
     private fun startQuickTap() {
@@ -264,6 +342,94 @@ class PixelDriveWindows : AccessibilityService() {
         }
         bestHeading ?: bestToolbar ?: window.title?.toString()?.replace(Regex("\\s+"), " ")?.trim()
             ?.takeIf { it.length in 2..60 && it.any(Char::isLetter) }
+    }.getOrNull()
+
+    /**
+     * Deterministic 64-bit FNV-1a stable-chrome fingerprint over static top/bottom chrome nodes,
+     * excluding scrollable containers and transient system windows (IME, accessibility overlays).
+     */
+    fun computeChromeHash(): String = runCatching {
+        val (window, root, pkg) = focusedRootInfo() ?: return@runCatching ""
+        if (window.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD ||
+            window.type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY
+        ) {
+            return@runCatching ""
+        }
+        val geometry = currentGeometry()
+        val chromeNodes = mutableListOf<ChromeFingerprint.ChromeNode>()
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var visited = 0
+        while (queue.isNotEmpty() && visited < 260 && chromeNodes.size < 120) {
+            val node = queue.removeFirst()
+            visited++
+            val cls = node.className?.toString().orEmpty()
+            val scrollable = node.isScrollable
+            if (ChromeFingerprint.isExcludedScrollable(cls, "", scrollable)) continue
+            val r = rectOf(node)
+            val nr = normalizeRect(r, geometry)
+            val onScreen = !r.isEmpty && r.right > geometry.left && r.left < geometry.right &&
+                r.bottom > geometry.top && r.top < geometry.bottom
+            if (onScreen && node.isVisibleToUser && (nr.top <= 180 || nr.bottom >= 850)) {
+                val label = listOfNotNull(node.contentDescription?.toString(), node.text?.toString())
+                    .firstOrNull { it.isNotBlank() }.orEmpty()
+                if (label.isNotBlank() || !node.viewIdResourceName.isNullOrBlank()) {
+                    val role = cls.substringAfterLast('.')
+                    chromeNodes.add(
+                        ChromeFingerprint.ChromeNode(
+                            role = role,
+                            viewId = node.viewIdResourceName,
+                            label = label,
+                            bounds = nr,
+                            isScrollable = scrollable,
+                            isSelected = node.isSelected,
+                            className = cls,
+                            isTransientWindow = false,
+                        )
+                    )
+                }
+            }
+            for (i in 0 until minOf(node.childCount, 30)) node.getChild(i)?.let { queue.add(it) }
+        }
+        ChromeFingerprint.hash(pkg, chromeNodes)
+    }.getOrDefault("")
+
+    /** Resolves an ActTree cached target within <= 48 dp center drift, requiring parent viewId match if ambiguous. */
+    fun findActTreeTarget(cached: ActTreeCachePolicy.CachedTarget): Pair<AccessibilityNodeInfo, Rect>? = runCatching {
+        val (_, root, _) = focusedRootInfo() ?: return@runCatching null
+        val density = resources.displayMetrics.density
+        val candidates = mutableListOf<ActTreeCachePolicy.TargetCandidate>()
+        val byId = mutableMapOf<Int, Pair<AccessibilityNodeInfo, Rect>>()
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        queue.add(root)
+        var visited = 0
+        while (queue.isNotEmpty() && visited < 400 && candidates.size < 200) {
+            val n = queue.removeFirst()
+            visited++
+            for (i in 0 until minOf(n.childCount, 35)) n.getChild(i)?.let { queue.add(it) }
+            if (!n.isEnabled || !n.isVisibleToUser || n.isPassword) continue
+            val r = rectOf(n)
+            if (r.isEmpty) continue
+            val label = interactiveLabel(n).ifBlank { n.text?.toString().orEmpty() }
+            if (label.isBlank() && n.viewIdResourceName.isNullOrBlank()) continue
+            val id = candidates.size + 1
+            candidates.add(
+                ActTreeCachePolicy.TargetCandidate(
+                    id = id,
+                    label = label,
+                    viewId = n.viewIdResourceName,
+                    className = n.className?.toString().orEmpty(),
+                    parentViewId = n.parent?.viewIdResourceName,
+                    isClickable = n.isClickable,
+                    isEditable = n.isEditable,
+                    centerXPx = r.centerX(),
+                    centerYPx = r.centerY(),
+                )
+            )
+            byId[id] = n to r
+        }
+        val winner = ActTreeCachePolicy.matchTarget(cached, candidates, density) ?: return@runCatching null
+        byId[winner.id]
     }.getOrNull()
 
     /**

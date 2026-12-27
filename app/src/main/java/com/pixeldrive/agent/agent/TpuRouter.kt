@@ -198,13 +198,25 @@ object AppTipsProvider {
     private const val MAPS_TIP =
         "Maps: Prefer place Menu tab/chip over Overflow menu; stop immediately once active nav (Exit navigation/ETA bar) appears."
     private const val CHAT_TIP =
-        "Chat: If the contact is visible, tap their row; otherwise tap Search or New chat. Verify the open chat header matches before composing."
+        "Chat: If the contact is visible, tap their row; otherwise tap Search or New chat; once focused, type directly instead of tapping again. Verify chat header before composing."
+    private const val TWITTER_TIP =
+        "Twitter: Tap tweet text body to open a post, not the author avatar/handle. Dismiss popups with Back."
+    private const val TIKTOK_TIP =
+        "TikTok: Use scroll up/down for next/previous video; use Search icon for queries."
+    private const val GMAIL_TIP =
+        "Gmail: Tap Compose for new email or Search in mail to find threads; verify recipient before Send."
+    private const val YOUTUBE_TIP =
+        "YouTube: Tap Search icon to query videos; tap video title/card to play and emit done once playing."
 
     fun tipForPackage(packageName: String?): String? {
         val pkg = packageName.orEmpty().lowercase(java.util.Locale.ROOT)
         return when {
             pkg.contains("maps") -> MAPS_TIP
             pkg == "com.whatsapp" || pkg == "com.google.android.apps.messaging" || pkg == "org.thoughtcrime.securesms" -> CHAT_TIP
+            pkg == "com.twitter.android" -> TWITTER_TIP
+            pkg == "com.zhiliaoapp.musically" || pkg == "com.ss.android.ugc.trill" -> TIKTOK_TIP
+            pkg == "com.google.android.gm" -> GMAIL_TIP
+            pkg == "com.google.android.youtube" || pkg == "app.revanced.android.youtube" -> YOUTUBE_TIP
             else -> null
         }
     }
@@ -227,6 +239,257 @@ object ScreenStabilityPolicy {
 
     fun isStable(previousSignature: String?, currentSignature: String): Boolean =
         previousSignature != null && previousSignature.isNotEmpty() && previousSignature == currentSignature
+}
+
+/**
+ * Deterministic 64-bit FNV-1a stable-chrome fingerprint over static top/bottom chrome nodes.
+ * Excludes scrollable containers and transient system windows (IME, accessibility overlays)
+ * and strips volatile digits/badge words so identical screens match across feed scroll updates.
+ */
+object ChromeFingerprint {
+    private const val FNV_OFFSET_BASIS = -3750763034362895579L // 0xcbf29ce484222325UL
+    private const val FNV_PRIME = 1099511628211L               // 0x100000001b3UL
+    private const val TOP_CHROME_MAX_Y = 180                   // 18% of 0..1000
+    private const val BOTTOM_CHROME_MIN_Y = 850                // 85% of 0..1000
+    private const val QUANTIZE_STEP = 16
+
+    private val scrollableClasses = setOf(
+        "recyclerview", "listview", "viewpager2", "nestedscrollview", "webview",
+    )
+    private val badgeTokenRegex = Regex("""(?i)\b\d+\+(?!\w)|\b\d+\b|\bunread\b|\bnew\b""")
+    private val whitespaceRegex = Regex("""\s+""")
+
+    data class ChromeNode(
+        val role: String,
+        val viewId: String?,
+        val label: String,
+        val bounds: NormalizedRect,
+        val isScrollable: Boolean = false,
+        val isSelected: Boolean = false,
+        val className: String = "",
+        val isTransientWindow: Boolean = false,
+    )
+
+    fun viewIdTail(viewId: String?): String {
+        val raw = viewId?.trim().orEmpty()
+        if (raw.isEmpty()) return ""
+        val idIdx = raw.lastIndexOf(":id/")
+        if (idIdx >= 0 && idIdx + 4 < raw.length) return raw.substring(idIdx + 4).lowercase(java.util.Locale.ROOT)
+        val slashIdx = raw.lastIndexOf('/')
+        return (if (slashIdx >= 0 && slashIdx + 1 < raw.length) raw.substring(slashIdx + 1) else raw)
+            .lowercase(java.util.Locale.ROOT)
+    }
+
+    fun normalizeLabel(raw: String): String =
+        raw.replace(badgeTokenRegex, " ")
+            .replace(whitespaceRegex, " ")
+            .trim()
+            .lowercase(java.util.Locale.ROOT)
+
+    fun isExcludedScrollable(className: String, role: String, isScrollable: Boolean): Boolean {
+        if (isScrollable) return true
+        val cls = className.lowercase(java.util.Locale.ROOT)
+        val r = role.lowercase(java.util.Locale.ROOT)
+        return scrollableClasses.any { cls.contains(it) || r.contains(it) }
+    }
+
+    private fun quantize(v: Int): Int = (v / QUANTIZE_STEP) * QUANTIZE_STEP
+
+    fun hash(packageName: String?, nodes: List<ChromeNode>): String =
+        java.lang.Long.toUnsignedString(hashLong(packageName, nodes), 16).padStart(16, '0')
+
+    fun hashLong(packageName: String?, nodes: List<ChromeNode>): Long {
+        val tuples = nodes
+            .asSequence()
+            .filterNot { it.isTransientWindow }
+            .filterNot { isExcludedScrollable(it.className, it.role, it.isScrollable) }
+            .filter { it.bounds.top <= TOP_CHROME_MAX_Y || it.bounds.bottom >= BOTTOM_CHROME_MIN_Y }
+            .map { n ->
+                val role = n.role.trim().lowercase(java.util.Locale.ROOT)
+                val idTail = viewIdTail(n.viewId)
+                val normLabel = normalizeLabel(n.label)
+                val qx = quantize(n.bounds.centerX)
+                val qy = quantize(n.bounds.centerY)
+                "$role|$idTail|$normLabel|$qx|$qy|${if (n.isSelected) 1 else 0}"
+            }
+            .sorted()
+            .joinToString(";")
+        val input = "${packageName.orEmpty().trim().lowercase(java.util.Locale.ROOT)}|$tuples"
+        return fnv1a64(input)
+    }
+
+    fun fnv1a64(text: String): Long {
+        var h = FNV_OFFSET_BASIS
+        for (b in text.toByteArray(Charsets.UTF_8)) {
+            h = h xor (b.toLong() and 0xffL)
+            h *= FNV_PRIME
+        }
+        return h
+    }
+}
+
+/**
+ * Pure-JVM pre-/post-replay guards for ActTree cached trajectories.
+ */
+object ActTreeCachePolicy {
+    const val MAX_DRIFT_DP = 48f
+    const val POST_REPLAY_TIMEOUT_MS = 400L
+    const val MIN_NODE_DELTA_RATIO = 0.15
+
+    data class TargetCandidate(
+        val id: Int,
+        val label: String,
+        val viewId: String?,
+        val className: String,
+        val parentViewId: String?,
+        val isClickable: Boolean,
+        val isEditable: Boolean,
+        val centerXPx: Int,
+        val centerYPx: Int,
+    )
+
+    data class CachedTarget(
+        val label: String,
+        val viewIdTail: String = "",
+        val className: String = "",
+        val parentViewIdTail: String = "",
+        val requireEditable: Boolean = false,
+        val centerXPx: Int = -1,
+        val centerYPx: Int = -1,
+    )
+
+    fun matchTarget(
+        cached: CachedTarget,
+        candidates: List<TargetCandidate>,
+        density: Float,
+    ): TargetCandidate? {
+        val maxDriftPx = MAX_DRIFT_DP * density.coerceAtLeast(1f)
+        val cachedNormLabel = ChromeFingerprint.normalizeLabel(cached.label)
+        val cachedId = cached.viewIdTail.trim().lowercase(java.util.Locale.ROOT)
+        val cachedParentId = cached.parentViewIdTail.trim().lowercase(java.util.Locale.ROOT)
+        val cachedClass = cached.className.trim().lowercase(java.util.Locale.ROOT)
+
+        val matched = candidates.filter { c ->
+            val roleOk = if (cached.requireEditable) c.isEditable else (c.isClickable || c.isEditable)
+            if (!roleOk) return@filter false
+            val classOk = cachedClass.isEmpty() || c.className.lowercase(java.util.Locale.ROOT) == cachedClass
+            if (!classOk) return@filter false
+            val idTail = ChromeFingerprint.viewIdTail(c.viewId)
+            val normLabel = ChromeFingerprint.normalizeLabel(c.label)
+            val idOk = cachedId.isNotEmpty() && idTail == cachedId
+            val labelOk = cachedNormLabel.isNotEmpty() && normLabel == cachedNormLabel
+            if (!idOk && !labelOk) return@filter false
+            if (cached.centerXPx >= 0 && cached.centerYPx >= 0) {
+                val dx = (c.centerXPx - cached.centerXPx).toDouble()
+                val dy = (c.centerYPx - cached.centerYPx).toDouble()
+                if (kotlin.math.hypot(dx, dy) > maxDriftPx) return@filter false
+            }
+            true
+        }
+        return when {
+            matched.isEmpty() -> null
+            matched.size == 1 -> matched.first()
+            cachedParentId.isNotEmpty() -> matched.singleOrNull {
+                ChromeFingerprint.viewIdTail(it.parentViewId) == cachedParentId
+            }
+            else -> null
+        }
+    }
+
+    fun postReplayVerified(
+        beforeChromeHash: String,
+        afterChromeHash: String,
+        targetStateMutated: Boolean,
+        beforeNodeKeys: Set<String>,
+        afterNodeKeys: Set<String>,
+    ): Boolean {
+        if (beforeChromeHash.isNotEmpty() && afterChromeHash.isNotEmpty() && beforeChromeHash != afterChromeHash) return true
+        if (targetStateMutated) return true
+        val union = (beforeNodeKeys union afterNodeKeys).size
+        if (union == 0) return false
+        val symDiff = (beforeNodeKeys union afterNodeKeys).size - (beforeNodeKeys intersect afterNodeKeys).size
+        return symDiff.toDouble() / union.toDouble() >= MIN_NODE_DELTA_RATIO
+    }
+}
+
+/**
+ * Lightweight <1 ms non-convergence detector tracking (chromeHash, actionType, targetSignature) pairs.
+ * Trips [lsCloseActive] when >= [maxUnchangedRepeats] identical transitions produce zero state delta,
+ * suppressing memory caches and app tips for the stuck screen and marking [taintedByRecovery] for the goal.
+ */
+class ActionStateLoopTracker(private val maxUnchangedRepeats: Int = 2) {
+    enum class Verdict { OK, RECOVER_HINT, STOP }
+    data class Result(val verdict: Verdict, val hint: String? = null, val lsCloseTripped: Boolean = false)
+
+    private val unchangedCounts = mutableMapOf<String, Int>()
+    private var lastChromeHash: String? = null
+
+    var lsCloseActive: Boolean = false
+        private set
+
+    var taintedByRecovery: Boolean = false
+        private set
+
+    fun shouldSuppressMemoryAndTips(): Boolean = lsCloseActive
+
+    fun onChromeTransition(newChromeHash: String) {
+        if (newChromeHash.isNotEmpty() && lastChromeHash != null && newChromeHash != lastChromeHash) {
+            unchangedCounts.clear()
+            lsCloseActive = false
+        }
+        if (newChromeHash.isNotEmpty()) lastChromeHash = newChromeHash
+    }
+
+    fun record(screenHash: String, actionSignature: String, screenChanged: Boolean): Result {
+        val parts = actionSignature.split(':', limit = 2)
+        return record(
+            chromeHash = screenHash,
+            actionType = parts.firstOrNull().orEmpty(),
+            targetSignature = parts.getOrElse(1) { actionSignature },
+            stateDelta = screenChanged,
+        )
+    }
+
+    fun record(
+        chromeHash: String,
+        actionType: String,
+        targetSignature: String,
+        stateDelta: Boolean,
+    ): Result {
+        if (stateDelta || (chromeHash.isNotEmpty() && lastChromeHash != null && chromeHash != lastChromeHash)) {
+            unchangedCounts.clear()
+            lsCloseActive = false
+            if (chromeHash.isNotEmpty()) lastChromeHash = chromeHash
+            return Result(Verdict.OK)
+        }
+        if (chromeHash.isNotEmpty()) lastChromeHash = chromeHash
+        val key = "$chromeHash|${actionType.lowercase(java.util.Locale.ROOT).trim()}|${targetSignature.lowercase(java.util.Locale.ROOT).trim()}"
+        val count = (unchangedCounts[key] ?: 0) + 1
+        unchangedCounts[key] = count
+        return when {
+            count >= maxUnchangedRepeats -> {
+                lsCloseActive = true
+                taintedByRecovery = true
+                Result(
+                    Verdict.STOP,
+                    "LS_CLOSE: repeated '$actionType:$targetSignature' caused no UI change ($count times)",
+                    lsCloseTripped = true,
+                )
+            }
+            else -> Result(
+                Verdict.RECOVER_HINT,
+                "'$actionType:$targetSignature' left screen unchanged; try scrolling, pressing back, or a different control",
+                lsCloseTripped = false,
+            )
+        }
+    }
+
+    fun reset() {
+        unchangedCounts.clear()
+        lastChromeHash = null
+        lsCloseActive = false
+        taintedByRecovery = false
+    }
 }
 
 /** Detects active Google Maps turn-by-turn navigation so loops stop right after Start. */
@@ -809,6 +1072,28 @@ object AgentLoopPolicy {
     fun allowsRepeatedTap(goal: String): Boolean = repeatedActionCue.containsMatchIn(goal)
 
     /**
+     * True when the model tries to tap an editable field that is already focused
+     * (matching [focusedElement], or already tapped once while the keyboard is visible).
+     */
+    fun isAlreadyFocusedEditTap(
+        node: PickNode,
+        focusedElement: String?,
+        keyboardVisible: Boolean,
+        alreadyTappedElement: Boolean,
+    ): Boolean {
+        if (node.kind != "edit") return false
+        val focused = focusedElement?.trim().orEmpty()
+        if (focused.isNotEmpty() && NodeClickPolicy.labelMatches(focused, node.label)) return true
+        return keyboardVisible && alreadyTappedElement
+    }
+
+    /** Concise <=100-char recovery hint instructing the model to type instead of re-tapping a focused edit field. */
+    fun alreadyFocusedEditHint(node: PickNode): String {
+        val label = node.label.replace(Regex("\\s+"), " ").trim().take(24)
+        return "Field [${node.index}] '$label' is focused; emit type action directly instead of tap"
+    }
+
+    /**
      * Stable element lock key across an entire goal: (packageName, normalizedLabel, boundsCenter).
      * Intentionally omits screenTitle so leaving and re-entering the same app cannot bypass it.
      */
@@ -1389,12 +1674,22 @@ object NpuAgentPrompt {
         return tail.ifEmpty { raw }.replaceFirstChar { if (it.isLowerCase()) it.titlecase(java.util.Locale.ROOT) else it.toString() }
     }
 
+    private fun appendSemiStaticContext(sb: StringBuilder, state: PhoneState) {
+        val activeCtx = state.activeContext?.replace(Regex("\\s+"), " ")?.trim()?.let { sanitizeForModel(it, 600) }
+        if (!activeCtx.isNullOrEmpty()) sb.append("ActiveContext: ").append(activeCtx).append('\n')
+        val tip = state.appTip?.replace(Regex("\\s+"), " ")?.trim()?.let { sanitizeForModel(it, 200) }
+        if (!tip.isNullOrEmpty()) sb.append("Tip: ").append(tip).append('\n')
+    }
+
     private fun appendPhoneState(
         sb: StringBuilder,
         effectiveForeground: String?,
         state: PhoneState,
         textMaxChars: Int = ScreenTextExtractor.DEFAULT_MAX_CHARS,
     ) {
+        // MobiInfer KV-prefix canonicalization (P_f || P_s || P_d): emit semi-static
+        // context/tips before volatile per-step screen fields so warm KV prefixes stay valid.
+        appendSemiStaticContext(sb, state)
         sb.append("App: ")
         if (effectiveForeground.isNullOrBlank()) sb.append("none\n")
         else sb.append(sanitizeForModel(humanAppName(effectiveForeground), 80)).append('\n')
@@ -1406,10 +1701,6 @@ object NpuAgentPrompt {
         if (!note.isNullOrEmpty()) sb.append("Note: ").append(note).append('\n')
         val incident = state.incident?.replace(Regex("\\s+"), " ")?.trim()?.let { sanitizeForModel(it, MAX_INCIDENT_CHARS) }
         if (!incident.isNullOrEmpty()) sb.append("Incident: ").append(incident).append('\n')
-        val activeCtx = state.activeContext?.replace(Regex("\\s+"), " ")?.trim()?.let { sanitizeForModel(it, 600) }
-        if (!activeCtx.isNullOrEmpty()) sb.append("ActiveContext: ").append(activeCtx).append('\n')
-        val tip = state.appTip?.replace(Regex("\\s+"), " ")?.trim()?.let { sanitizeForModel(it, 200) }
-        if (!tip.isNullOrEmpty()) sb.append("Tip: ").append(tip).append('\n')
         sb.append("Keyboard: ").append(if (state.keyboardVisible) "visible" else "hidden").append('\n')
         val focused = state.focusedElement?.replace(Regex("\\s+"), " ")?.trim()?.let { sanitizeForModel(it, 60) }
             ?.takeIf { it.isNotEmpty() } ?: "none"
@@ -2124,6 +2415,8 @@ class TpuRouter internal constructor(
                         visibleText = phoneState?.visibleText,
                         workingNote = phoneState?.workingNote,
                         incident = phoneState?.incident,
+                        activeContext = phoneState?.activeContext,
+                        appTip = phoneState?.appTip,
                     )
                     val prompt = NpuAgentPrompt.prompt(
                         goal, displayForeground, shortlist, history, installedApps, recentTurns, state,
@@ -2410,10 +2703,16 @@ class TpuRouter internal constructor(
         prompt: String,
         responseFormat: ResponseFormat?,
     ): String {
+        if (Gemma4SharedEngine.isAbortRequested()) {
+            throw java.util.concurrent.CancellationException("NPU abort requested")
+        }
         val safePrompt = NpuAgentPrompt.sanitizeForModel(prompt)
         val message = if (responseFormat != null) {
             conversation.sendMessage(safePrompt, responseFormat = responseFormat)
         } else conversation.sendMessage(safePrompt)
+        if (Gemma4SharedEngine.isAbortRequested()) {
+            throw java.util.concurrent.CancellationException("NPU abort requested")
+        }
         return message.contents.contents
             .filterIsInstance<Content.Text>()
             .joinToString("") { it.text }
@@ -2425,11 +2724,22 @@ class TpuRouter internal constructor(
         activeConversation = null
         activeConversationPath = null
         activeConversationSystem = null
-        if (old != null) runCatching { old.close() }
+        if (old != null) {
+            if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+                Gemma4SharedEngine.scheduleConversationClose { old.close() }
+            } else {
+                runCatching { old.close() }
+            }
+        }
     }
 
     private fun closeStandbyConversationLocked() {
-        standbySlot.clear()?.let { runCatching { it.close() } }
+        val old = standbySlot.clear() ?: return
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            Gemma4SharedEngine.scheduleConversationClose { old.close() }
+        } else {
+            runCatching { old.close() }
+        }
     }
 
     /** Drop the active multi-step conversation; leaves standby ready for the next goal unless [dropStandby]. */

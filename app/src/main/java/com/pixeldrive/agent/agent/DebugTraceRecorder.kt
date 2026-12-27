@@ -20,16 +20,26 @@ class TraceLogWriter(
     val currentFile: File get() = File(dir, "session.jsonl")
     val backupFile: File get() = File(dir, "session.jsonl.1")
 
+    private fun toJsonValue(key: String, value: Any?): Any = when (value) {
+        null -> JSONObject.NULL
+        is Map<*, *> -> JSONObject().apply {
+            for ((mk, mv) in value) {
+                val kStr = mk?.toString() ?: continue
+                put(kStr, toJsonValue(kStr, mv))
+            }
+        }
+        is List<*> -> JSONArray().apply {
+            for (item in value) put(toJsonValue(key, item))
+        }
+        else -> redactIfSensitive(key, value) ?: JSONObject.NULL
+    }
+
     fun append(event: String, fields: Map<String, Any?>) {
         val obj = JSONObject()
         obj.put("ts", clock())
         obj.put("event", event)
         for ((k, v) in fields) {
-            when (v) {
-                null -> obj.put(k, JSONObject.NULL)
-                is List<*> -> obj.put(k, JSONArray(v.map { redactIfSensitive(k, it) }))
-                else -> obj.put(k, redactIfSensitive(k, v))
-            }
+            obj.put(k, toJsonValue(k, v))
         }
         val bytes = (obj.toString() + "\n").toByteArray(Charsets.UTF_8)
         synchronized(lock) {
@@ -174,6 +184,63 @@ object DebugTraceRecorder {
                 "actionLabel" to actionLabel.take(80),
                 "approved" to approved,
                 "promptShown" to promptShown.take(160),
+            ),
+        )
+    }
+
+    /**
+     * Debug-only training/eval snapshot capturing compact (tree, intent, action) tuples
+     * for offline replay evaluation (`tools/pd_offline_eval.py`) and SFT/GRPO distillation.
+     * Skips denied or sensitive screens completely and redacts all string payloads.
+     */
+    fun trainingStep(
+        goal: String,
+        stepIndex: Int,
+        foregroundPkg: String?,
+        screenTitle: String?,
+        keyboardVisible: Boolean,
+        focusedElement: String?,
+        visibleText: String?,
+        nodes: List<PickNode>,
+        history: List<String>,
+        actionJson: String,
+        ok: Boolean,
+        screenChanged: Boolean,
+        afterPkg: String?,
+        afterTitle: String?,
+        ms: Long,
+        sensitive: Boolean = false,
+    ) {
+        if (sensitive || SecurityGuardrails.isDeniedPackage(foregroundPkg) || SecurityGuardrails.isDeniedPackage(afterPkg)) return
+        val compactElements = nodes.take(NpuAgentPrompt.MAX_ELEMENTS).map { n ->
+            mapOf(
+                "i" to n.index,
+                "label" to n.label.replace(Regex("\\s+"), " ").trim().take(70),
+                "kind" to n.kind,
+                "checked" to n.checked,
+                "selected" to n.selected,
+                "zone" to (n.zone ?: ElementZonePolicy.zoneTagsFromBounds(n.bounds).joinToString(",")),
+                "bounds" to listOf(n.bounds.left, n.bounds.top, n.bounds.right, n.bounds.bottom),
+            )
+        }
+        emit(
+            "train_step",
+            mapOf(
+                "goal" to goal.take(240),
+                "stepIndex" to stepIndex,
+                "foregroundPkg" to foregroundPkg,
+                "screenTitle" to screenTitle?.take(80),
+                "keyboardVisible" to keyboardVisible,
+                "focusedElement" to focusedElement?.take(60),
+                "visibleText" to visibleText?.take(260),
+                "elements" to compactElements,
+                "history" to history.takeLast(4).map { it.take(140) },
+                "action" to actionJson.take(220),
+                "ok" to ok,
+                "screenChanged" to screenChanged,
+                "afterPkg" to afterPkg,
+                "afterTitle" to afterTitle?.take(80),
+                "ms" to ms,
             ),
         )
     }

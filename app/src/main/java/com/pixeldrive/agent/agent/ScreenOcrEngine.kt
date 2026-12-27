@@ -226,16 +226,31 @@ object OcrLayoutGrouper {
 /**
  * Bundled, 100% offline ML Kit Latin OCR engine for dense screen reading
  * (menu boards, receipts, photo viewers, fine print).
+ * Lazily initialized on demand and releasable on TRIM_MEMORY_UI_HIDDEN or 60 s idle.
  */
 class ScreenOcrEngine {
-    private val recognizer by lazy { TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS) }
+    companion object {
+        const val IDLE_RELEASE_MS = 60_000L
+    }
+
+    private val lock = Any()
+    private var recognizer: com.google.mlkit.vision.text.TextRecognizer? = null
+    @Volatile private var lastUsedMs: Long = 0L
+
+    private fun getOrCreateRecognizer(): com.google.mlkit.vision.text.TextRecognizer = synchronized(lock) {
+        lastUsedMs = System.currentTimeMillis()
+        recognizer ?: TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS).also {
+            recognizer = it
+        }
+    }
 
     suspend fun extractText(bitmap: Bitmap, maxChars: Int = OcrLayoutGrouper.DEFAULT_MAX_CHARS): String =
         withContext(Dispatchers.Default) {
             if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) return@withContext ""
+            val client = getOrCreateRecognizer()
             val image = InputImage.fromBitmap(bitmap, 0)
             val boxes = suspendCancellableCoroutine<List<OcrLineBox>> { cont ->
-                recognizer.process(image)
+                client.process(image)
                     .addOnSuccessListener { result ->
                         val lines = mutableListOf<OcrLineBox>()
                         for (block in result.textBlocks) {
@@ -261,7 +276,22 @@ class ScreenOcrEngine {
             OcrLayoutGrouper.formatGrouped(boxes, maxChars)
         }
 
-    fun close() {
-        runCatching { recognizer.close() }
+    /** Releases ML Kit client if idle for >= [IDLE_RELEASE_MS]. */
+    fun maybeReleaseIdle(nowMs: Long = System.currentTimeMillis()): Boolean = synchronized(lock) {
+        if (recognizer != null && lastUsedMs > 0L && nowMs - lastUsedMs >= IDLE_RELEASE_MS) {
+            releaseLocked()
+            true
+        } else false
     }
+
+    fun releaseClient() = synchronized(lock) { releaseLocked() }
+
+    private fun releaseLocked() {
+        val old = recognizer
+        recognizer = null
+        lastUsedMs = 0L
+        runCatching { old?.close() }
+    }
+
+    fun close() = releaseClient()
 }

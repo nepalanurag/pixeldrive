@@ -4,6 +4,25 @@ PixelDrive is a 100% on-device, silent (visual-overlay only, no TTS) voice-and-t
 Android assistant for **Pixel 11 (Tensor G6, Android 17)**. It controls the phone
 through accessibility nodes, gestures, intents, and Tensor G6 NPU models.
 
+## Screenshots
+
+<table>
+  <tr>
+    <td align="center">
+      <img src="docs/screenshots/pixeldrive_home.png" width="240" alt="PixelDrive Home" /><br />
+      <sub><b>On-Device Launch &amp; Wake Pill</b></sub>
+    </td>
+    <td align="center">
+      <img src="docs/screenshots/pixeldrive_guide_hud.png" width="240" alt="PixelDrive Guide Mode HUD" /><br />
+      <sub><b>Guide Mode Target Highlight</b></sub>
+    </td>
+    <td align="center">
+      <img src="docs/screenshots/pixeldrive_answer_overlay.png" width="240" alt="PixelDrive Answer Overlay" /><br />
+      <sub><b>Instant Answer Overlay (Android 17)</b></sub>
+    </td>
+  </tr>
+</table>
+
 ## Privacy and hardware rules
 
 - **Zero network permissions:** `INTERNET` and `ACCESS_NETWORK_STATE` are stripped
@@ -125,7 +144,7 @@ Release signing reads `PIXELDRIVE_STORE`, `PIXELDRIVE_PASSWORD`, and optional
 
 ## Unit tests
 
-`./gradlew testDebugUnitTest` (197 JVM tests) covers command parsing and instant
+`./gradlew testDebugUnitTest` (297 JVM tests) covers command parsing and instant
 routing, PhoneIndex app matching, semantic shortlist ranking, unified Gemma 4
 E2B prompts (warm delta vs full prompt, toggle completion rule, unclear
 single-word guard, switch settlement), Gemma 4 vision clarification rules, model

@@ -1,6 +1,7 @@
 package com.pixeldrive.agent.nativecore
 
 import android.graphics.Bitmap
+import android.hardware.HardwareBuffer
 import android.util.Log
 import com.pixeldrive.agent.agent.AccessibilityMatchPolicy
 import com.pixeldrive.agent.agent.AgentLoopPolicy
@@ -56,6 +57,150 @@ object NativeCore {
     ): Boolean
 
     @JvmStatic private external fun nativeFrameDiffMae(prev: ByteArray, curr: ByteArray): Float
+
+    @JvmStatic private external fun nativeSwitchAsymmetryFromHardwareBuffer(
+        hwBuffer: HardwareBuffer,
+        left: Int,
+        top: Int,
+        right: Int,
+        bottom: Int,
+    ): Float
+
+    @JvmStatic private external fun nativeCropFromHardwareBuffer(
+        hwBuffer: HardwareBuffer,
+        rects4: IntArray,
+        dstBitmaps: Array<Bitmap?>,
+    ): Int
+
+    @JvmStatic private external fun nativeSwitchAsymmetryFlipped(
+        preAsym: Float,
+        postAsym: Float,
+        minMagnitude: Float,
+    ): Boolean
+
+    @JvmStatic private external fun nativeStridedRgbaMae(
+        prev: ByteArray,
+        prevStrideBytes: Int,
+        curr: ByteArray,
+        currStrideBytes: Int,
+        width: Int,
+        height: Int,
+    ): Float
+
+    fun switchAsymmetryFromHardwareBuffer(
+        hwBuffer: HardwareBuffer,
+        left: Int,
+        top: Int,
+        right: Int,
+        bottom: Int,
+    ): Float {
+        if (!isLoaded) return Float.NaN
+        return runCatching {
+            nativeSwitchAsymmetryFromHardwareBuffer(hwBuffer, left, top, right, bottom)
+        }.getOrDefault(Float.NaN)
+    }
+
+    fun cropFromHardwareBuffer(
+        hwBuffer: HardwareBuffer,
+        rects4: IntArray,
+        dstBitmaps: Array<Bitmap?>,
+    ): Int {
+        if (!isLoaded || rects4.size < 4 || dstBitmaps.isEmpty()) return 0
+        return runCatching {
+            nativeCropFromHardwareBuffer(hwBuffer, rects4, dstBitmaps)
+        }.getOrDefault(0)
+    }
+
+    fun switchAsymmetryFlipped(
+        preAsym: Float,
+        postAsym: Float,
+        minMagnitude: Float = 25f,
+    ): Boolean {
+        if (isLoaded) {
+            return runCatching {
+                nativeSwitchAsymmetryFlipped(preAsym, postAsym, minMagnitude)
+            }.getOrDefault(false)
+        }
+        return kotlin.math.abs(preAsym) > minMagnitude &&
+            kotlin.math.abs(postAsym) > minMagnitude &&
+            (preAsym * postAsym < 0f)
+    }
+
+    fun stridedRgbaMae(
+        prev: ByteArray,
+        prevStrideBytes: Int,
+        curr: ByteArray,
+        currStrideBytes: Int,
+        width: Int,
+        height: Int,
+    ): Float {
+        if (width <= 0 || height <= 0) return 255f
+        val rowBytes = width * 4
+        if (prevStrideBytes < rowBytes || currStrideBytes < rowBytes) return 255f
+        if (isLoaded) {
+            return runCatching {
+                nativeStridedRgbaMae(prev, prevStrideBytes, curr, currStrideBytes, width, height)
+            }.getOrDefault(255f)
+        }
+        var sum = 0L
+        val total = rowBytes.toLong() * height.toLong()
+        for (y in 0 until height) {
+            val po = y * prevStrideBytes
+            val co = y * currStrideBytes
+            for (i in 0 until rowBytes) {
+                val d = (curr[co + i].toInt() and 0xff) - (prev[po + i].toInt() and 0xff)
+                sum += if (d < 0) -d else d
+            }
+        }
+        return if (total == 0L) 0f else sum.toFloat() / total.toFloat()
+    }
+
+    /** Pure-JVM fallback matching C++ switch_luminance_asymmetry (15% inset, left/right 35% bands). */
+    fun switchLuminanceAsymmetry(
+        rgba: ByteArray,
+        srcW: Int,
+        srcH: Int,
+        strideBytes: Int,
+        left: Int,
+        top: Int,
+        right: Int,
+        bottom: Int,
+    ): Float {
+        if (srcW <= 0 || srcH <= 0 || strideBytes < srcW * 4) return 0f
+        val x0 = left.coerceIn(0, srcW)
+        val y0 = top.coerceIn(0, srcH)
+        val x1 = right.coerceIn(x0, srcW)
+        val y1 = bottom.coerceIn(y0, srcH)
+        val rw = x1 - x0
+        val rh = y1 - y0
+        if (rw < 6 || rh < 4) return 0f
+        val ix = (rw * 0.15f).toInt()
+        val iy = (rh * 0.15f).toInt()
+        val inX0 = x0 + ix
+        val inX1 = x1 - ix
+        val inY0 = y0 + iy
+        val inY1 = y1 - iy
+        val inW = inX1 - inX0
+        if (inW < 3 || inY1 <= inY0) return 0f
+        val bandW = maxOf(1, (inW * 0.35f).toInt())
+        fun meanLuma(bx0: Int, bx1: Int): Float {
+            var sum = 0L
+            var count = 0L
+            for (y in inY0 until inY1) {
+                val row = y * strideBytes
+                for (x in bx0 until bx1) {
+                    val o = row + x * 4
+                    val r = rgba[o].toInt() and 0xff
+                    val g = rgba[o + 1].toInt() and 0xff
+                    val b = rgba[o + 2].toInt() and 0xff
+                    sum += (77 * r + 150 * g + 29 * b) shr 8
+                    count++
+                }
+            }
+            return if (count == 0L) 0f else sum.toFloat() / count.toFloat()
+        }
+        return meanLuma(inX1 - bandW, inX1) - meanLuma(inX0, inX0 + bandW)
+    }
 
     @JvmStatic private external fun nativeRankAndCluster(
         goal: String,

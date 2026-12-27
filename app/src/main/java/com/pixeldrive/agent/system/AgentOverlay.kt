@@ -44,7 +44,16 @@ class AgentOverlay(private val ax: Context, private val attachToWindow: Boolean 
 
     companion object {
         const val ERROR_AUTO_CLEAR_MS = 2_000L
+        const val TARGET_HIGHLIGHT_MS = 250L
+        const val VSYNC_SETTLE_MS = 16L
     }
+
+    enum class HudState { HIDDEN, VISIBLE }
+
+    @Volatile var hudState: HudState = HudState.HIDDEN
+        private set
+
+    private var targetHudView: android.view.View? = null
 
     enum class State(val color: Int, val status: String) {
         LISTENING(0xFF459DFF.toInt(), "Listening"),
@@ -547,13 +556,98 @@ class AgentOverlay(private val ax: Context, private val attachToWindow: Boolean 
     fun showTapRing(x: Float, y: Float) = feedback.showTapRing(x, y)
     fun flashNode(rect: RectF) = feedback.flashNode(rect)
     fun showGuide(rect: RectF, label: String) = feedback.showGuide(rect, label)
-    fun clearFeedback() = feedback.clear()
+    fun clearFeedback() {
+        hideTargetHighlight()
+        feedback.clear()
+    }
+
+    /** True only when the anti-occlusion Target Highlight HUD is completely hidden/removed. */
+    fun isCaptureSafe(): Boolean = hudState == HudState.HIDDEN
+
+    /**
+     * Renders a hollow 3 dp stroke TYPE_APPLICATION_OVERLAY rect sized to [rect] with
+     * FLAG_NOT_FOCUSABLE | FLAG_NOT_TOUCHABLE | FLAG_LAYOUT_IN_SCREEN | FLAG_LAYOUT_NO_LIMITS.
+     * Falls back cleanly to FeedbackView when window attachment is unavailable (tests / missing overlay perm).
+     */
+    fun showTargetHighlight(rect: RectF) {
+        val show = Runnable {
+            hideTargetHighlightImmediate()
+            val strokePx = dp(3).coerceAtLeast(1)
+            val view = object : View(ax) {
+                private val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                    style = android.graphics.Paint.Style.STROKE
+                    strokeWidth = strokePx.toFloat()
+                    color = 0xFF34C759.toInt()
+                }
+                override fun onDraw(canvas: android.graphics.Canvas) {
+                    val half = strokePx / 2f
+                    canvas.drawRoundRect(
+                        half, half, width - half, height - half,
+                        dp(6).toFloat(), dp(6).toFloat(), paint,
+                    )
+                }
+            }
+            if (attachToWindow) {
+                val params = WindowManager.LayoutParams(
+                    rect.width().roundToInt().coerceAtLeast(dp(12)),
+                    rect.height().roundToInt().coerceAtLeast(dp(12)),
+                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                        WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                    PixelFormat.TRANSLUCENT,
+                ).apply {
+                    gravity = Gravity.TOP or Gravity.START
+                    x = rect.left.roundToInt()
+                    y = rect.top.roundToInt()
+                }
+                val added = runCatching { wm.addView(view, params); true }.getOrDefault(false)
+                if (added) {
+                    targetHudView = view
+                    hudState = HudState.VISIBLE
+                    return@Runnable
+                }
+            }
+            feedback.flashNode(rect)
+            hudState = HudState.VISIBLE
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) show.run() else main.post(show)
+    }
+
+    fun hideTargetHighlight() {
+        if (Looper.myLooper() == Looper.getMainLooper()) hideTargetHighlightImmediate()
+        else main.post { hideTargetHighlightImmediate() }
+    }
+
+    private fun hideTargetHighlightImmediate() {
+        val existing = targetHudView
+        targetHudView = null
+        if (existing != null) {
+            runCatching { wm.removeViewImmediate(existing) }
+        }
+        hudState = HudState.HIDDEN
+    }
+
+    /**
+     * Mandatory anti-occlusion sequence:
+     * show 3 dp hollow rect (250 ms) -> remove/hide (`hudState == HIDDEN`) -> wait 1 VSYNC (16 ms) -> tap.
+     */
+    suspend fun showTargetHighlightAndWaitClear(rect: RectF, durationMs: Long = TARGET_HIGHLIGHT_MS) {
+        showTargetHighlight(rect)
+        kotlinx.coroutines.delay(durationMs)
+        hideTargetHighlight()
+        kotlinx.coroutines.delay(VSYNC_SETTLE_MS)
+    }
 
     fun isTyping(): Boolean = typing
 
     /** Hide the floating pill briefly so screen captures contain only the target app. */
     fun setHiddenForCapture(hidden: Boolean) {
-        main.post { column.visibility = if (hidden) View.INVISIBLE else View.VISIBLE }
+        main.post {
+            if (hidden) hideTargetHighlightImmediate()
+            column.visibility = if (hidden) View.INVISIBLE else View.VISIBLE
+        }
     }
 
     override fun close() {

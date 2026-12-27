@@ -34,6 +34,48 @@ void downscale_rgba_to_scaled_and_luma(
 /** Mean absolute error between two grayscale byte buffers in [0.0, 255.0]. */
 float frame_diff_mae(const uint8_t* prev, const uint8_t* curr, size_t n);
 
+/**
+ * Strided RGBA_8888 mean absolute error (steps strictly by prev_stride_bytes / curr_stride_bytes,
+ * never width * 4, to safely handle GPU/HardwareBuffer row padding).
+ */
+float frame_diff_mae_strided_rgba(
+    const uint8_t* prev_rgba,
+    int prev_stride_bytes,
+    const uint8_t* curr_rgba,
+    int curr_stride_bytes,
+    int width,
+    int height);
+
+/** Safe clamped strided RGBA_8888 crop copy. */
+void crop_strided_rgba(
+    const uint8_t* src_rgba,
+    int src_w,
+    int src_h,
+    int src_stride_bytes,
+    int left,
+    int top,
+    int right,
+    int bottom,
+    uint8_t* dst_rgba,
+    int dst_stride_bytes);
+
+/**
+ * Computes left-35% vs right-35% interior BT.601 luminance asymmetry (L_right - L_left)
+ * inside [left, top, right, bottom] inset by 15% on each side, stepping strictly by stride_bytes.
+ */
+float switch_luminance_asymmetry(
+    const uint8_t* rgba,
+    int src_w,
+    int src_h,
+    int stride_bytes,
+    int left,
+    int top,
+    int right,
+    int bottom);
+
+/** True iff pre/post asymmetry have opposite signs and both exceed [min_magnitude]. */
+bool switch_asymmetry_flipped(float pre_asym, float post_asym, float min_magnitude = 25.0f);
+
 /** Pure normalized UI node passed from AccessibilityService / Kotlin (0..1000 bounds). */
 struct NodeInput {
     int index = 0;

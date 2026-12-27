@@ -479,6 +479,7 @@ class LiteRtVisionEngine(private val context: Context) : AutoCloseable {
 
     fun abort() {
         abortRequested = true
+        Gemma4SharedEngine.requestAbort()
         if (AgentModels.initialized) AgentModels.scheduler.abortInFlight()
     }
 

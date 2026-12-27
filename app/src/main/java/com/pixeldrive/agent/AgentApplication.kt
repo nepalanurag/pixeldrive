@@ -42,6 +42,11 @@ class AgentApplication : Application() {
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         AgentModels.residency.onTrimMemory(level)
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+            com.pixeldrive.agent.agent.AgentRuntime.active?.releaseIdleOcr(force = true)
+        } else {
+            com.pixeldrive.agent.agent.AgentRuntime.active?.releaseIdleOcr(force = false)
+        }
     }
 
     override fun onLowMemory() {

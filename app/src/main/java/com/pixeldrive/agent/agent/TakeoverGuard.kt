@@ -113,6 +113,20 @@ class TakeoverController(private val maxCancelMs: Long = 150L) {
 private const val KEYCODE_VOLUME_DOWN = 25
 private const val KEYCODE_VOLUME_UP = 24
 
+/**
+ * Pure-JVM policy for the physical Volume-Down kill switch.
+ * When idle (`!isBusy`), returns `consume = false` immediately so media volume and shortcuts work natively.
+ * When busy, consumes both ACTION_DOWN (0) and ACTION_UP (1) for KEYCODE_VOLUME_DOWN and triggers abort on DOWN.
+ */
+object VolumeDownKillSwitch {
+    data class Decision(val consume: Boolean, val triggerAbort: Boolean)
+
+    fun evaluate(isBusy: Boolean, keyCode: Int, action: Int): Decision {
+        if (!isBusy || keyCode != KEYCODE_VOLUME_DOWN) return Decision(consume = false, triggerAbort = false)
+        return Decision(consume = true, triggerAbort = action == 0)
+    }
+}
+
 /** Optional Vol Up + Vol Down chord trigger handled by the AccessibilityService. */
 class VolumeChordDetector(private val windowMs: Long = 600L) {
     private var upAt = Long.MIN_VALUE

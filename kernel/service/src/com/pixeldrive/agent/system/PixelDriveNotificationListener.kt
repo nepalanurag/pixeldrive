@@ -17,17 +17,108 @@ import android.service.notification.StatusBarNotification
 import android.util.Log
 import com.pixeldrive.agent.agent.ActionKind
 import com.pixeldrive.agent.agent.ConfirmationPolicy
-import java.util.concurrent.ConcurrentHashMap
+import com.pixeldrive.agent.agent.Gemma4SharedEngine
+import java.util.Locale
 
 /** Read-only snapshot of an active messaging notification supporting inline RemoteInput reply. */
 data class ReplyableMessage(
     val key: String,
     val packageName: String,
     val title: String,
+    val conversationTitle: String,
+    val senderName: String,
     val text: String,
     val timestamp: Long,
     val actionTitle: String,
 )
+
+/**
+ * Pure-JVM policy for notification reply caching, Android 15-17 redaction guarding,
+ * 32-entry / 15-min TTL LRU eviction, and dual-thread disambiguation.
+ */
+object NotificationReplyPolicy {
+    const val MAX_CACHE_ENTRIES = 32
+    const val TTL_MS = 15L * 60L * 1000L // 15 minutes
+
+    private val redactedPlaceholders = listOf(
+        "sensitive notification content hidden",
+        "contents hidden",
+        "content hidden",
+    )
+
+    sealed interface SenderMatch {
+        data class Unique(val message: ReplyableMessage) : SenderMatch
+        data class Ambiguous(val candidates: List<ReplyableMessage>) : SenderMatch
+        data object None : SenderMatch
+    }
+
+    fun cacheKey(packageName: String, sbnKey: String): String =
+        "${packageName.lowercase(Locale.ROOT)}|$sbnKey"
+
+    fun isRedactedText(raw: String?): Boolean {
+        val text = raw?.trim().orEmpty()
+        if (text.isEmpty()) return true
+        val lower = text.lowercase(Locale.ROOT)
+        return redactedPlaceholders.any { lower.contains(it) }
+    }
+
+    fun shouldCacheNotification(
+        flags: Int,
+        isMessagingStyle: Boolean,
+        extraMessagesCount: Int,
+        extraText: String?,
+        extraBigText: String?,
+    ): Boolean {
+        // Skip FLAG_GROUP_SUMMARY (0x200) notifications.
+        if ((flags and Notification.FLAG_GROUP_SUMMARY) != 0) return false
+        // Android 15-17 MessagingStyle redaction guard: require non-empty EXTRA_MESSAGES.
+        if (isMessagingStyle && extraMessagesCount <= 0) return false
+        val body = extraBigText?.takeIf { it.isNotBlank() } ?: extraText
+        if (isRedactedText(body)) return false
+        return true
+    }
+
+    fun pruneExpiredAndCap(
+        entries: LinkedHashMap<String, ReplyableMessage>,
+        nowMs: Long,
+        maxEntries: Int = MAX_CACHE_ENTRIES,
+        ttlMs: Long = TTL_MS,
+    ) {
+        val iter = entries.entries.iterator()
+        while (iter.hasNext()) {
+            val e = iter.next()
+            if (nowMs - e.value.timestamp > ttlMs) iter.remove()
+        }
+        while (entries.size > maxEntries) {
+            val eldest = entries.entries.iterator()
+            if (!eldest.hasNext()) break
+            eldest.next()
+            eldest.remove()
+        }
+    }
+
+    /**
+     * Fails closed when >1 distinct conversation thread matches [senderQuery],
+     * asking the user to disambiguate instead of risking sending to the wrong chat.
+     */
+    fun resolveSenderThread(senderQuery: String, messages: List<ReplyableMessage>): SenderMatch {
+        val q = senderQuery.trim().lowercase(Locale.ROOT)
+        if (q.isEmpty()) return SenderMatch.None
+        val matched = messages.filter { m ->
+            m.senderName.lowercase(Locale.ROOT).contains(q) ||
+                m.conversationTitle.lowercase(Locale.ROOT).contains(q) ||
+                m.title.lowercase(Locale.ROOT).contains(q)
+        }
+        val distinctThreads = matched.distinctBy {
+            "${it.packageName.lowercase(Locale.ROOT)}|${it.conversationTitle.ifBlank { it.senderName.ifBlank { it.title } }.lowercase(Locale.ROOT)}"
+        }
+        return when {
+            distinctThreads.isEmpty() -> SenderMatch.None
+            distinctThreads.size == 1 -> SenderMatch.Unique(distinctThreads.first())
+            else -> SenderMatch.Ambiguous(distinctThreads)
+        }
+    }
+}
 
 /**
  * Lightweight NotificationListenerService providing:
@@ -51,7 +142,7 @@ class PixelDriveNotificationListener : NotificationListenerService() {
     }
 
     override fun onListenerDisconnected() {
-        replyCache.clear()
+        synchronized(replyLock) { replyCache.clear() }
         if (instance === this) instance = null
         Log.i(TAG, "NotificationListener disconnected")
         super.onListenerDisconnected()
@@ -62,35 +153,63 @@ class PixelDriveNotificationListener : NotificationListenerService() {
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification?) {
-        if (sbn != null) replyCache.remove(sbn.key)
+        if (sbn != null) {
+            val k = NotificationReplyPolicy.cacheKey(sbn.packageName.orEmpty(), sbn.key)
+            synchronized(replyLock) { replyCache.remove(k) }
+        }
     }
 
     private fun cacheIfReplyable(sbn: StatusBarNotification) {
         val notification = sbn.notification ?: return
+        val pkg = sbn.packageName.orEmpty()
+        val key = NotificationReplyPolicy.cacheKey(pkg, sbn.key)
         val replyAction = findReplyAction(notification) ?: run {
-            replyCache.remove(sbn.key)
+            synchronized(replyLock) { replyCache.remove(key) }
             return
         }
         val extras = notification.extras
-        val title = extras?.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)?.toString()
-            ?.takeIf { it.isNotBlank() }
-            ?: extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString().orEmpty()
-        val text = extras?.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()
-            ?.takeIf { it.isNotBlank() }
-            ?: extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty()
+        val template = extras?.getString(Notification.EXTRA_TEMPLATE).orEmpty()
+        val isMessagingStyle = template.contains("MessagingStyle", ignoreCase = true)
+        @Suppress("DEPRECATION")
+        val extraMessagesCount = extras?.getParcelableArray(Notification.EXTRA_MESSAGES)?.size ?: 0
+        val extraText = extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString()
+        val extraBigText = extras?.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()
+        if (!NotificationReplyPolicy.shouldCacheNotification(
+                flags = notification.flags,
+                isMessagingStyle = isMessagingStyle,
+                extraMessagesCount = extraMessagesCount,
+                extraText = extraText,
+                extraBigText = extraBigText,
+            )
+        ) {
+            synchronized(replyLock) { replyCache.remove(key) }
+            return
+        }
+        val conversationTitle = extras?.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)?.toString()
+            ?.takeIf { it.isNotBlank() }.orEmpty()
+        val senderName = extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString()
+            ?.takeIf { it.isNotBlank() }.orEmpty()
+        val title = conversationTitle.ifBlank { senderName }
+        val body = extraBigText?.takeIf { it.isNotBlank() } ?: extraText.orEmpty()
+        val now = System.currentTimeMillis()
         val entry = CachedReply(
             meta = ReplyableMessage(
-                key = sbn.key,
-                packageName = sbn.packageName.orEmpty(),
+                key = key,
+                packageName = pkg,
                 title = title.take(80),
-                text = text.take(200),
-                timestamp = sbn.postTime,
+                conversationTitle = conversationTitle.take(80),
+                senderName = senderName.take(80),
+                text = body.take(200),
+                timestamp = if (sbn.postTime > 0L) sbn.postTime else now,
                 actionTitle = replyAction.title?.toString().orEmpty().ifBlank { "Reply" },
             ),
             action = replyAction,
             remoteInputs = replyAction.remoteInputs ?: emptyArray(),
         )
-        replyCache[sbn.key] = entry
+        synchronized(replyLock) {
+            replyCache[key] = entry
+            pruneCacheLocked(now)
+        }
     }
 
     companion object {
@@ -103,7 +222,21 @@ class PixelDriveNotificationListener : NotificationListenerService() {
         )
 
         @Volatile private var instance: PixelDriveNotificationListener? = null
-        private val replyCache = ConcurrentHashMap<String, CachedReply>()
+        private val replyLock = Any()
+        private val replyCache = object : LinkedHashMap<String, CachedReply>(
+            NotificationReplyPolicy.MAX_CACHE_ENTRIES + 4, 0.75f, true,
+        ) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedReply>?): Boolean =
+                size > NotificationReplyPolicy.MAX_CACHE_ENTRIES
+        }
+
+        private fun pruneCacheLocked(nowMs: Long) {
+            val iter = replyCache.entries.iterator()
+            while (iter.hasNext()) {
+                val e = iter.next()
+                if (nowMs - e.value.meta.timestamp > NotificationReplyPolicy.TTL_MS) iter.remove()
+            }
+        }
 
         fun isPermissionGranted(context: Context): Boolean = runCatching {
             val flat = Settings.Secure.getString(context.contentResolver, "enabled_notification_listeners").orEmpty()
@@ -163,12 +296,19 @@ class PixelDriveNotificationListener : NotificationListenerService() {
         }
 
         /** Read-only snapshot of active messaging notifications with inline reply actions. */
-        fun activeReplyableMessages(): List<ReplyableMessage> =
+        fun activeReplyableMessages(): List<ReplyableMessage> = synchronized(replyLock) {
+            pruneCacheLocked(System.currentTimeMillis())
             replyCache.values.map { it.meta }.sortedByDescending { it.timestamp }
+        }
+
+        /** Resolves a sender query against active replyable threads; fails closed on ambiguity. */
+        fun resolveSender(senderQuery: String): NotificationReplyPolicy.SenderMatch =
+            NotificationReplyPolicy.resolveSenderThread(senderQuery, activeReplyableMessages())
 
         /**
          * Sends an inline RemoteInput reply for [key]. Strictly requires [confirmed] = true
-         * (caller must obtain explicit user approval via [ConfirmationPolicy] / ConfirmationGate).
+         * (caller must obtain explicit user approval via [ConfirmationPolicy] / ConfirmationGate)
+         * and checks `!Gemma4SharedEngine.isAbortRequested()` immediately prior to calling `send()`.
          */
         fun sendInlineReply(
             context: Context,
@@ -180,24 +320,36 @@ class PixelDriveNotificationListener : NotificationListenerService() {
                 Log.w(TAG, "Refused unconfirmed or blank inline reply for key=$key")
                 return false
             }
-            val entry = replyCache[key] ?: return false
+            if (Gemma4SharedEngine.isAbortRequested()) {
+                Log.w(TAG, "Inline reply cancelled: abortRequested=true")
+                return false
+            }
+            val entry = synchronized(replyLock) {
+                pruneCacheLocked(System.currentTimeMillis())
+                replyCache[key]
+            } ?: return false
             val policyCheck = ConfirmationPolicy.detectUi(entry.meta.actionTitle, null, entry.meta.packageName)
             if (policyCheck != null && policyCheck.kind != ActionKind.SEND_MESSAGE && policyCheck.kind != ActionKind.WHATSAPP_SEND) {
                 Log.w(TAG, "Inline reply blocked by ConfirmationPolicy kind=${policyCheck.kind}")
                 return false
             }
-            return runCatching {
+            return try {
+                if (Gemma4SharedEngine.isAbortRequested()) return false
                 val intent = Intent()
                 val bundle = Bundle()
                 for (input in entry.remoteInputs) {
                     bundle.putCharSequence(input.resultKey, text)
                 }
                 RemoteInput.addResultsToIntent(entry.remoteInputs, intent, bundle)
-                val pi: PendingIntent = entry.action.actionIntent ?: return@runCatching false
+                val pi: PendingIntent = entry.action.actionIntent ?: return false
                 pi.send(context, 0, intent)
                 Log.i(TAG, "Sent confirmed inline reply to pkg=${entry.meta.packageName}")
                 true
-            }.getOrElse { e ->
+            } catch (e: PendingIntent.CanceledException) {
+                Log.w(TAG, "Inline reply PendingIntent canceled; evicting and falling back to UI flow: ${e.message}")
+                synchronized(replyLock) { replyCache.remove(key) }
+                false
+            } catch (e: Throwable) {
                 Log.w(TAG, "Inline reply failed: ${e.javaClass.simpleName}: ${e.message}")
                 false
             }

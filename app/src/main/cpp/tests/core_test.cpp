@@ -269,8 +269,54 @@ static void test_bpe_tokenizer() {
     }
 }
 
+static void test_strided_rgba_and_switch_asymmetry() {
+    // Strided buffer where stride (40 px = 160 bytes) > width (32 px = 128 bytes) simulates GPU padding.
+    constexpr int w = 32, h = 16, stride = 40 * 4;
+    std::vector<uint8_t> off_buf(static_cast<size_t>(stride) * h, 0x77); // garbage padding bytes
+    std::vector<uint8_t> on_buf(static_cast<size_t>(stride) * h, 0xEE);  // different garbage padding bytes
+
+    for (int y = 0; y < h; ++y) {
+        uint8_t* ro = off_buf.data() + y * stride;
+        uint8_t* rn = on_buf.data() + y * stride;
+        for (int x = 0; x < w; ++x) {
+            const bool right_half = x >= w / 2;
+            // OFF switch: bright thumb on left, dark track on right.
+            const uint8_t lo = right_half ? 40 : 230;
+            ro[x * 4 + 0] = lo; ro[x * 4 + 1] = lo; ro[x * 4 + 2] = lo; ro[x * 4 + 3] = 255;
+            // ON switch: dark track on left, bright thumb on right.
+            const uint8_t ln = right_half ? 230 : 40;
+            rn[x * 4 + 0] = ln; rn[x * 4 + 1] = ln; rn[x * 4 + 2] = ln; rn[x * 4 + 3] = 255;
+        }
+    }
+
+    // Padding bytes must NOT affect strided MAE when visible pixels are identical.
+    std::vector<uint8_t> off_clone = off_buf;
+    for (int y = 0; y < h; ++y) {
+        for (int x = w * 4; x < stride; ++x) off_clone[y * stride + x] = 0x11;
+    }
+    assert(frame_diff_mae_strided_rgba(off_buf.data(), stride, off_clone.data(), stride, w, h) == 0.0f);
+    assert(frame_diff_mae_strided_rgba(off_buf.data(), stride, on_buf.data(), stride, w, h) > 50.0f);
+
+    // Switch luminance asymmetry flip (L_right - L_left) with 15% inset.
+    const float pre_asym = switch_luminance_asymmetry(off_buf.data(), w, h, stride, 0, 0, w, h);
+    const float post_asym = switch_luminance_asymmetry(on_buf.data(), w, h, stride, 0, 0, w, h);
+    assert(pre_asym < -100.0f);
+    assert(post_asym > 100.0f);
+    assert(switch_asymmetry_flipped(pre_asym, post_asym, 25.0f));
+    assert(!switch_asymmetry_flipped(pre_asym, pre_asym, 25.0f));
+    assert(!switch_asymmetry_flipped(-10.0f, 10.0f, 25.0f));
+
+    // Strided crop copy extracts exact region without reading padding.
+    constexpr int cw = 12, ch = 6;
+    std::vector<uint8_t> cropped(cw * ch * 4, 0);
+    crop_strided_rgba(on_buf.data(), w, h, stride, 18, 4, 30, 10, cropped.data(), cw * 4);
+    assert(cropped[0] == 230 && cropped[1] == 230 && cropped[2] == 230 && cropped[3] == 255);
+    std::cout << "[PASS] strided RGBA NEON diff, crop & switch asymmetry flip\n";
+}
+
 int main() {
     test_vision_prep_and_mae();
+    test_strided_rgba_and_switch_asymmetry();
     test_ui_ranker_and_flat_clustering();
     test_screen_diff_and_hash();
     test_text_matcher();

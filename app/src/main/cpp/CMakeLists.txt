@@ -24,6 +24,7 @@ target_compile_options(pixeldrive_core PRIVATE
 target_link_options(pixeldrive_core PRIVATE -Wl,-z,max-page-size=16384)
 
 target_link_libraries(pixeldrive_core
+    android
     jnigraphics
     log
 )

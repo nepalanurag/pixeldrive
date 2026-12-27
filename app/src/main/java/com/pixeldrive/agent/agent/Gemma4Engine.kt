@@ -7,6 +7,8 @@ import com.google.ai.edge.litertlm.Engine
 import com.google.ai.edge.litertlm.EngineConfig
 import com.pixeldrive.agent.AgentModels
 import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Process-wide resident Gemma 4 E2B Tensor G6 multimodal engine shared by
@@ -32,6 +34,29 @@ internal object Gemma4SharedEngine {
     private var engine: Engine? = null
     private var loadedPath: String? = null
     private val failedPaths = mutableSetOf<String>()
+
+    /** Checked in streaming/inference callbacks for deadlock-free cancellation without closing Engine. */
+    val abortRequested = AtomicBoolean(false)
+
+    /** Single-threaded executor serializing conversation.close() off the AccessibilityService main thread. */
+    private val npuCloseExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "pd-npu-close").apply { isDaemon = true }
+    }
+
+    fun requestAbort() {
+        abortRequested.set(true)
+    }
+
+    fun clearAbort() {
+        abortRequested.set(false)
+    }
+
+    fun isAbortRequested(): Boolean = abortRequested.get()
+
+    /** Schedules conversation.close() off the main thread while keeping the resident Engine warm. */
+    fun scheduleConversationClose(closeBlock: () -> Unit) {
+        npuCloseExecutor.execute { runCatching { closeBlock() } }
+    }
 
     /** Returns true if [file] previously failed to load during this process lifetime. */
     fun hasFailed(file: File): Boolean = synchronized(lock) { file.absolutePath in failedPaths }

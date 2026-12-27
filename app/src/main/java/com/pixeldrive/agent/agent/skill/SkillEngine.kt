@@ -288,7 +288,9 @@ class SelfHealingExecutor(
                 verified = true,
                 lastUsedAt = clock(),
             )
-            repo.update(patched) // atomic SQLite transaction in the Android implementation
+            if (!patched.taintedByRecovery) {
+                repo.update(patched) // atomic SQLite transaction in the Android implementation
+            }
             return record(
                 ExecutionResult(
                     success = true,

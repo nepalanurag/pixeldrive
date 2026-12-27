@@ -88,3 +88,91 @@ class FrameDiffGate(
         }
     }
 }
+
+/**
+ * Pure-JVM AccessibilityService.takeScreenshot() cooldown & FLAG_SECURE manager.
+ * - Enforces >= 1,050 ms minimum interval (or platform interval when higher).
+ * - On ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT (3), reuses cached capture if < 1,500 ms old.
+ * - On ERROR_TAKE_SCREENSHOT_SECURE_WINDOW (6), caches package for 60 s and skips all captures on it.
+ */
+class ScreenshotCapturePolicy(
+    private val minIntervalMs: Long = DEFAULT_MIN_INTERVAL_MS,
+    private val maxCacheReuseAgeMs: Long = DEFAULT_CACHE_REUSE_AGE_MS,
+    private val secureBlacklistMs: Long = DEFAULT_SECURE_BLACKLIST_MS,
+) {
+    private var lastCaptureAtMs: Long = Long.MIN_VALUE
+    private val secureUntilByPackage = mutableMapOf<String, Long>()
+
+    fun isPackageSecureBlocked(packageName: String?, nowMs: Long): Boolean {
+        val pkg = packageName?.trim()?.lowercase().orEmpty()
+        if (pkg.isEmpty()) return false
+        val until = secureUntilByPackage[pkg] ?: return false
+        if (nowMs >= until) {
+            secureUntilByPackage.remove(pkg)
+            return false
+        }
+        return true
+    }
+
+    fun canCapture(packageName: String?, nowMs: Long): Boolean {
+        if (isPackageSecureBlocked(packageName, nowMs)) return false
+        return lastCaptureAtMs == Long.MIN_VALUE || (nowMs - lastCaptureAtMs) >= minIntervalMs
+    }
+
+    fun canReuseCached(nowMs: Long): Boolean =
+        lastCaptureAtMs != Long.MIN_VALUE && (nowMs - lastCaptureAtMs) < maxCacheReuseAgeMs
+
+    fun recordSuccess(nowMs: Long) {
+        lastCaptureAtMs = nowMs
+    }
+
+    /** Returns true if cached capture should be reused (for INTERVAL_TIME_SHORT). */
+    fun recordError(packageName: String?, errorCode: Int, nowMs: Long): Boolean = when (errorCode) {
+        ERROR_INTERVAL_TIME_SHORT -> canReuseCached(nowMs)
+        ERROR_SECURE_WINDOW -> {
+            val pkg = packageName?.trim()?.lowercase().orEmpty()
+            if (pkg.isNotEmpty()) secureUntilByPackage[pkg] = nowMs + secureBlacklistMs
+            false
+        }
+        else -> false
+    }
+
+    companion object {
+        const val DEFAULT_MIN_INTERVAL_MS = 1_050L
+        const val DEFAULT_CACHE_REUSE_AGE_MS = 1_500L
+        const val DEFAULT_SECURE_BLACKLIST_MS = 60_000L
+        const val ERROR_INTERVAL_TIME_SHORT = 3
+        const val ERROR_SECURE_WINDOW = 6
+    }
+}
+
+/**
+ * Pure-JVM selector for scoped unlabeled-node auto-cropping:
+ * picks at most [MAX_CROPS] (6) unlabeled clickable nodes, skipping media containers > 45% screen height.
+ */
+object UnlabeledCropSelector {
+    const val MAX_CROPS = 6
+    const val MAX_HEIGHT_FRACTION = 0.45f
+
+    data class NodeRect(
+        val index: Int,
+        val isClickable: Boolean,
+        val label: String,
+        val left: Int,
+        val top: Int,
+        val right: Int,
+        val bottom: Int,
+    )
+
+    fun select(nodes: List<NodeRect>, screenHeight: Int): List<NodeRect> {
+        if (screenHeight <= 0) return emptyList()
+        val maxH = (screenHeight * MAX_HEIGHT_FRACTION).toInt()
+        return nodes
+            .asSequence()
+            .filter { it.isClickable && it.label.isBlank() }
+            .filter { it.right > it.left && it.bottom > it.top }
+            .filter { (it.bottom - it.top) <= maxH }
+            .take(MAX_CROPS)
+            .toList()
+    }
+}

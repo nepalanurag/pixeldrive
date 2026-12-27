@@ -20,7 +20,7 @@ class SkillDistiller(
     private val clock: () -> Long = { System.currentTimeMillis() },
 ) {
     fun distill(trajectory: VerifiedTrajectory): Skill? {
-        if (!trajectory.finalStateVerified) return null
+        if (!trajectory.finalStateVerified || trajectory.taintedByRecovery) return null
         if (trajectory.steps.isEmpty() || trajectory.goal.isBlank() || trajectory.targetPackage.isBlank()) return null
         val goal = trajectory.goal.trim()
         val embedding = embedder.embed(canonicalise(goal))

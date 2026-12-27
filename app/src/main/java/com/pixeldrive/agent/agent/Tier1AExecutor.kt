@@ -153,6 +153,45 @@ class Tier1AExecutor(
         return start(spec.toIntent())
     }
 
+    /**
+     * Pure-JVM policy gating LauncherApps shortcut access behind `hasShortcutHostPermission()`.
+     * When false (e.g., user keeps Gemini as default VoiceInteractionService), falls back cleanly
+     * with zero SecurityException to DeepLinkRetriever / PhoneIndex / ACTION_VIEW / ACTION_SEND.
+     */
+    object LauncherShortcutPolicy {
+        fun canQueryOrLaunch(hasShortcutHostPermission: Boolean): Boolean = hasShortcutHostPermission
+        fun shouldFallbackToStandardIntents(hasShortcutHostPermission: Boolean): Boolean = !hasShortcutHostPermission
+    }
+
+    fun tryLaunchAppShortcut(packageName: String, labelQuery: String): Boolean {
+        if (SecurityGuardrails.isDeniedPackage(packageName)) return false
+        val launcherApps = context.getSystemService(android.content.pm.LauncherApps::class.java) ?: return false
+        val hasPerm = runCatching { launcherApps.hasShortcutHostPermission() }.getOrDefault(false)
+        if (!LauncherShortcutPolicy.canQueryOrLaunch(hasPerm)) return false
+        return try {
+            val query = android.content.pm.LauncherApps.ShortcutQuery()
+                .setPackage(packageName)
+                .setQueryFlags(
+                    android.content.pm.LauncherApps.ShortcutQuery.FLAG_MATCH_DYNAMIC or
+                        android.content.pm.LauncherApps.ShortcutQuery.FLAG_MATCH_MANIFEST or
+                        android.content.pm.LauncherApps.ShortcutQuery.FLAG_MATCH_PINNED,
+                )
+            val user = android.os.Process.myUserHandle()
+            val shortcuts = launcherApps.getShortcuts(query, user).orEmpty()
+            val needle = labelQuery.trim().lowercase(java.util.Locale.ROOT)
+            val match = shortcuts.firstOrNull {
+                it.shortLabel?.toString()?.lowercase(java.util.Locale.ROOT)?.contains(needle) == true ||
+                    it.longLabel?.toString()?.lowercase(java.util.Locale.ROOT)?.contains(needle) == true
+            } ?: return false
+            launcherApps.startShortcut(packageName, match.id, null, null, user)
+            true
+        } catch (_: SecurityException) {
+            false
+        } catch (_: IllegalStateException) {
+            false
+        }
+    }
+
     private fun takeScreenshot(): Result {
         if (overlayHider != null) {
             overlayHider.invoke(true)
