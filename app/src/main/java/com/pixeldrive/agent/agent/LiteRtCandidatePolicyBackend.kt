@@ -70,6 +70,17 @@ class LiteRtCandidatePolicyBackend private constructor(
     @Volatile var activeAccelerator: String = "NONE"
         private set
 
+    // Static token caches & reusable scratch buffers (guarded by lock).
+    private var cachedTokenHandle = 0L
+    private var cachedOpHeader: LayaCandidateFormatter.CachedLayaHeader? = null
+    private var cachedQTargetIds: IntArray? = null
+    private var logitsOutputIndex = -1
+    private val scratchInputIds = IntArray(LayaCandidateFormatter.MAX_SEQ_LEN)
+    private val scratchAttentionMask = IntArray(LayaCandidateFormatter.MAX_SEQ_LEN)
+    private val scratchMarkerPos = IntArray(LayaCandidateFormatter.MAX_CANDIDATES)
+    private val scratchMarkerMask = IntArray(LayaCandidateFormatter.MAX_CANDIDATES)
+    private val scratchQtype = intArrayOf(0)
+
     init {
         if (AgentModels.initialized) {
             AgentModels.nativeHooks.bind(ModelSlot.UI_POLICY, this) { releaseNativeResources() }
@@ -104,7 +115,37 @@ class LiteRtCandidatePolicyBackend private constructor(
         compiledModel = model
         inputBuffers = inBufs
         outputBuffers = outBufs
+        logitsOutputIndex = -1
         return true
+    }
+
+    private fun ensureStaticTokensLocked(tok: Long): Pair<LayaCandidateFormatter.CachedLayaHeader, IntArray> {
+        val existingOp = cachedOpHeader
+        val existingTgt = cachedQTargetIds
+        if (cachedTokenHandle == tok && existingOp != null && existingTgt != null) {
+            return existingOp to existingTgt
+        }
+        val encodeFn: (String) -> IntArray = { s -> NativeCore.encodeLaya(tok, s) }
+        val qOpIds = encodeFn("choice question: ${LayaCandidateFormatter.Q_OP}")
+        val opHeader = LayaCandidateFormatter.packLayaHeader(
+            encode = encodeFn,
+            instructionIds = qOpIds,
+            options = LayaCandidateFormatter.OP_DESC,
+        )
+        val qTargetIds = encodeFn("choice question: ${LayaCandidateFormatter.Q_TARGET}")
+        cachedTokenHandle = tok
+        cachedOpHeader = opHeader
+        cachedQTargetIds = qTargetIds
+        return opHeader to qTargetIds
+    }
+
+    private fun resolveXnnPackWeightCacheFile(): File? {
+        val baseCache = context.cacheDir ?: return null
+        val dir = File(baseCache, "litert-laya")
+        if (!dir.exists() && !dir.mkdirs()) return null
+        if (!dir.isDirectory || !dir.canWrite()) return null
+        val safeName = modelFile.name.replace(Regex("[^A-Za-z0-9._-]"), "_")
+        return File(dir, "$safeName.${modelFile.length()}.${modelFile.lastModified()}.xnnpack_cache")
     }
 
     private fun createCompiledModel(): CompiledModel? {
@@ -128,6 +169,27 @@ class LiteRtCandidatePolicyBackend private constructor(
             Log.i(TAG, "Laya-Android ready backend=NPU model=${modelFile.name}")
             return npuAttempt
         }
+        val weightCacheFile = runCatching { resolveXnnPackWeightCacheFile() }.getOrNull()
+        val cachedCpu = if (weightCacheFile != null) {
+            runCatching {
+                val opts = CompiledModel.Options(Accelerator.CPU).apply {
+                    cpuOptions = CompiledModel.CpuOptions(
+                        numThreads = 4,
+                        xnnPackFlags = null,
+                        xnnPackWeightCachePath = weightCacheFile.absolutePath,
+                    )
+                }
+                CompiledModel.create(modelFile.absolutePath, opts)
+            }.onFailure { err ->
+                runCatching { weightCacheFile.delete() }
+                Log.w(TAG, "Laya CPU XNNPACK weight cache init failed (${err.message}); retrying uncached")
+            }.getOrNull()
+        } else null
+        if (cachedCpu != null) {
+            activeAccelerator = "CPU"
+            Log.i(TAG, "Laya-Android ready backend=CPU(XNNPACK,cached) model=${modelFile.name}")
+            return cachedCpu
+        }
         return runCatching {
             val opts = CompiledModel.Options(Accelerator.CPU).apply {
                 cpuOptions = CompiledModel.CpuOptions(numThreads = 4, xnnPackFlags = null, xnnPackWeightCachePath = null)
@@ -141,19 +203,34 @@ class LiteRtCandidatePolicyBackend private constructor(
         }.getOrNull()
     }
 
-    private fun runPassLocked(packed: PackedLayaInput): FloatArray? {
+    private fun runPassLocked(
+        inputIds: IntArray,
+        attentionMask: IntArray,
+        markerPos: IntArray,
+        markerMask: IntArray,
+    ): FloatArray? {
         val model = compiledModel ?: return null
         val inBufs = inputBuffers ?: return null
         val outBufs = outputBuffers ?: return null
-        inBufs[0].writeInt(packed.inputIds)      // serving_default_args_0 [1, 768]
-        inBufs[1].writeInt(packed.attentionMask) // serving_default_args_1 [1, 768]
-        inBufs[2].writeInt(packed.markerPos)     // serving_default_args_2 [1, 24]
-        inBufs[3].writeInt(packed.markerMask)    // serving_default_args_3 [1, 24]
-        inBufs[4].writeInt(packed.qtype)         // serving_default_args_4 [1]
+        inBufs[0].writeInt(inputIds)      // serving_default_args_0 [1, 768]
+        inBufs[1].writeInt(attentionMask) // serving_default_args_1 [1, 768]
+        inBufs[2].writeInt(markerPos)     // serving_default_args_2 [1, 24]
+        inBufs[3].writeInt(markerMask)    // serving_default_args_3 [1, 24]
+        inBufs[4].writeInt(scratchQtype)  // serving_default_args_4 [1]
         model.run(inBufs, outBufs, 0)
-        // Identify logits ([1, 24]) vs act_logits ([1, 2]) regardless of output slot ordering.
-        val o0 = outBufs[0].readFloat()          // serving_default_output_0_output
-        return if (o0.size >= LayaCandidateFormatter.MAX_CANDIDATES) o0 else outBufs[1].readFloat()
+        // Cache logits ([1, 24]) vs act_logits ([1, 2]) slot index after the first pass.
+        val cachedIdx = logitsOutputIndex
+        if (cachedIdx in outBufs.indices) {
+            return outBufs[cachedIdx].readFloat()
+        }
+        val o0 = outBufs[0].readFloat()
+        return if (o0.size >= LayaCandidateFormatter.MAX_CANDIDATES) {
+            logitsOutputIndex = 0
+            o0
+        } else {
+            logitsOutputIndex = 1
+            outBufs[1].readFloat()
+        }
     }
 
     override fun predict(
@@ -174,16 +251,23 @@ class LiteRtCandidatePolicyBackend private constructor(
 
                     val started = SystemClock.elapsedRealtime()
                     val encodeFn: (String) -> IntArray = { s -> NativeCore.encodeLaya(tok, s) }
+                    val (opHeader, qTargetIds) = ensureStaticTokensLocked(tok)
                     val stateJson = LayaCandidateFormatter.serializeState(goal, history.takeLast(3), candidates)
+                    val stateIds = encodeFn(stateJson)
 
-                    // Pass 1: operation (12 options).
-                    val opPacked = LayaCandidateFormatter.packLayaSequence(
-                        encode = encodeFn,
-                        instruction = LayaCandidateFormatter.Q_OP,
-                        options = LayaCandidateFormatter.OP_DESC,
-                        stateJson = stateJson,
+                    // Pass 1: operation (12 options) using cached static prefix and shared stateIds.
+                    LayaCandidateFormatter.packLayaWithCachedHeader(
+                        header = opHeader,
+                        stateIds = stateIds,
+                        outInputIds = scratchInputIds,
+                        outAttentionMask = scratchAttentionMask,
                     )
-                    val opLogits = runPassLocked(opPacked) ?: return@synchronized null
+                    val opLogits = runPassLocked(
+                        inputIds = scratchInputIds,
+                        attentionMask = scratchAttentionMask,
+                        markerPos = opHeader.markerPos,
+                        markerMask = opHeader.markerMask,
+                    ) ?: return@synchronized null
                     val opProbs = LayaCandidateFormatter.calibratedSoftmax(
                         opLogits,
                         LayaCandidateFormatter.OP_DESC.size,
@@ -229,15 +313,24 @@ class LiteRtCandidatePolicyBackend private constructor(
                         else -> return@synchronized null
                     }
 
-                    // Pass 2: target (up to 24 shortlisted nodes).
-                    val tgtPacked = LayaCandidateFormatter.packLayaSequence(
+                    // Pass 2: target (up to 24 shortlisted nodes), reusing cached Q_TARGET and stateIds.
+                    val (_, recordedCandidates, _) = LayaCandidateFormatter.packLayaSequenceInto(
                         encode = encodeFn,
-                        instruction = LayaCandidateFormatter.Q_TARGET,
+                        instructionIds = qTargetIds,
                         options = candidates,
-                        stateJson = stateJson,
+                        stateIds = stateIds,
+                        outInputIds = scratchInputIds,
+                        outAttentionMask = scratchAttentionMask,
+                        outMarkerPos = scratchMarkerPos,
+                        outMarkerMask = scratchMarkerMask,
                     )
-                    val tgtLogits = runPassLocked(tgtPacked) ?: return@synchronized null
-                    val validCount = minOf(nodes.size, tgtPacked.candidateCount)
+                    val tgtLogits = runPassLocked(
+                        inputIds = scratchInputIds,
+                        attentionMask = scratchAttentionMask,
+                        markerPos = scratchMarkerPos,
+                        markerMask = scratchMarkerMask,
+                    ) ?: return@synchronized null
+                    val validCount = minOf(nodes.size, recordedCandidates)
                     if (validCount <= 0) return@synchronized null
                     val tgtProbs = LayaCandidateFormatter.calibratedSoftmax(
                         tgtLogits,
@@ -279,6 +372,10 @@ class LiteRtCandidatePolicyBackend private constructor(
             outputBuffers = null
             runCatching { compiledModel?.close() }
             compiledModel = null
+            logitsOutputIndex = -1
+            cachedTokenHandle = 0L
+            cachedOpHeader = null
+            cachedQTargetIds = null
             val th = tokenizerHandle
             tokenizerHandle = 0L
             if (th != 0L) NativeCore.destroyLayaTokenizer(th)

@@ -1,7 +1,9 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -96,6 +98,38 @@ struct NodeInput {
     int center_y() const { return (top + bottom) / 2; }
 };
 
+/** Static chrome node input matching ChromeFingerprint.ChromeNode (0..1000 bounds). */
+struct ChromeNodeInput {
+    std::string role;
+    std::string view_id;
+    std::string label;
+    int left = 0;
+    int top = 0;
+    int right = 0;
+    int bottom = 0;
+    bool is_scrollable = false;
+    bool is_selected = false;
+    std::string class_name;
+    bool is_transient_window = false;
+
+    int center_x() const { return (left + right) / 2; }
+    int center_y() const { return (top + bottom) / 2; }
+};
+
+/** App index candidate input matching PhoneIndex.resolveApp semantics. */
+struct AppCandidateInput {
+    std::string label;
+    std::string package_name;
+    std::vector<std::string> aliases;
+    bool denied = false;
+};
+
+struct AppMatchResult {
+    int index = -1;      // -1 = no match
+    int kind = 0;        // 0 = none, 1 = EXACT, 2 = FUZZY
+    float score = 0.0f;
+};
+
 struct RankedNode {
     int index = 0;
     double score = 0.0;
@@ -116,6 +150,11 @@ std::vector<RankedNode> rank_and_cluster_nodes(
 
 /** 64-bit FNV-1a structural screen hash over foreground package, labels, bounds, and states. */
 uint64_t screen_hash_fnv1a(const std::string& pkg, const std::vector<NodeInput>& nodes);
+
+/** 64-bit FNV-1a stable-chrome hash matching ChromeFingerprint.hashLong semantics. */
+uint64_t chrome_fingerprint_fnv1a(
+    std::string_view package_name,
+    const std::vector<ChromeNodeInput>& nodes);
 
 /** Concise before/after transition string for unseen-app History. */
 std::string summarize_transition(
@@ -140,7 +179,15 @@ int bounded_levenshtein(std::string_view a, std::string_view b, int max_dist = 3
  */
 int text_match_score(std::string_view label, std::string_view query);
 
-/** Sanitize single-line output strings (removes tabs/newlines/control chars). */
+/**
+ * Offline app-index matcher matching PhoneIndex.resolveApp semantics:
+ * exact label/alias/package -> unprefixed exact -> package token -> bounded fuzzy >= 0.80.
+ */
+AppMatchResult resolve_app_match(
+    std::string_view query,
+    const std::vector<AppCandidateInput>& apps);
+
+/** Sanitize single-line output strings (removes tabs/newlines/control chars; UTF-8 boundary safe). */
 std::string sanitize_inline(std::string_view raw, size_t max_chars);
 
 /**
@@ -177,6 +224,15 @@ private:
         int32_t id;
         bool lstrip;
     };
+    struct TransparentStringHash {
+        using is_transparent = void;
+        size_t operator()(std::string_view s) const noexcept {
+            return std::hash<std::string_view>{}(s);
+        }
+        size_t operator()(const std::string& s) const noexcept {
+            return std::hash<std::string_view>{}(s);
+        }
+    };
 
     void encode_plain_segment(std::string_view seg, std::vector<int32_t>& out) const;
     void encode_piece(std::string_view piece, std::vector<int32_t>& out) const;
@@ -185,11 +241,12 @@ private:
     uint32_t vocab_size_ = 0;
     uint32_t num_merges_ = 0;
     SpecialIds specials_;
+    int32_t unk_id_ = -1;
     std::vector<std::string> id_to_tok_;
-    std::unordered_map<std::string, int32_t> tok_to_id_;
+    std::unordered_map<std::string, int32_t, TransparentStringHash, std::equal_to<>> tok_to_id_;
     std::unordered_map<uint64_t, MergeRule> merges_;
     std::vector<AddedToken> added_tokens_;
-    std::unordered_map<uint8_t, std::vector<size_t>> added_by_first_;
+    std::array<std::vector<size_t>, 256> added_by_first_{};
     int32_t byte_token_ids_[256];
 };
 

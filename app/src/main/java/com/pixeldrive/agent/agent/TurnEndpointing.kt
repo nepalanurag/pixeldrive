@@ -34,9 +34,14 @@ class AudioRingBuffer(val capacitySamples: Int = DEFAULT_CAPACITY_SAMPLES) {
     fun snapshot(): FloatArray {
         val out = FloatArray(totalWritten)
         if (totalWritten == 0) return out
-        val start = if (totalWritten < capacitySamples) 0 else writeIdx
-        for (i in 0 until totalWritten) {
-            out[i] = buffer[(start + i) % capacitySamples]
+        if (totalWritten < capacitySamples) {
+            System.arraycopy(buffer, 0, out, 0, totalWritten)
+        } else {
+            val tail = capacitySamples - writeIdx
+            System.arraycopy(buffer, writeIdx, out, 0, tail)
+            if (writeIdx > 0) {
+                System.arraycopy(buffer, 0, out, tail, writeIdx)
+            }
         }
         return out
     }
@@ -122,15 +127,20 @@ class TurnEndpointStateMachine(
             "and", "or", "by", "about", "into", "from", "say", "saying",
             "near", "like", "then", "than", "my", "your", "this", "that",
         )
+        private val incompleteSingleVerbs = setOf(
+            "open", "call", "text", "search", "find", "email", "type", "navigate",
+        )
+        private val punctRegex = Regex("[.!?,;:\"]+")
+        private val whitespaceRegex = Regex("\\s+")
 
         fun isLikelyIncomplete(raw: String): Boolean {
             val cleaned = raw.lowercase(Locale.ROOT)
-                .replace(Regex("[.!?,;:\"]+"), " ")
-                .replace(Regex("\\s+"), " ")
+                .replace(punctRegex, " ")
+                .replace(whitespaceRegex, " ")
                 .trim()
             if (cleaned.isEmpty()) return true
             val words = cleaned.split(' ')
-            if (words.size == 1 && words[0] in setOf("open", "call", "text", "search", "find", "email", "type", "navigate")) {
+            if (words.size == 1 && words[0] in incompleteSingleVerbs) {
                 return true
             }
             return words.last() in trailingIncompleteWords

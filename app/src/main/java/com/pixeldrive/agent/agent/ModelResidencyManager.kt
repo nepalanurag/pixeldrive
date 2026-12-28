@@ -60,7 +60,7 @@ class ModelNativeHooks {
     }
 
     fun releaseAll() {
-        ModelSlot.values().forEach { release(it) }
+        ModelSlot.entries.forEach { release(it) }
     }
 }
 
@@ -79,139 +79,216 @@ class ModelResidencyManager(
         var handle: ModelHandle? = null,
         var inUse: Int = 0,
         var lastUsedAt: Long = 0L,
+        var loading: Boolean = false,
+        var closing: Boolean = false,
     )
 
     private val entries = specs.associate { it.slot to Entry(it) }
-    private val lock = Any()
+    private val lock = ReentrantLock()
+    private val cond = lock.newCondition()
 
-    var totalRssBytes: Long = 0L
+    @Volatile var totalRssBytes: Long = 0L
         private set
-    var loadCount: Int = 0
+    @Volatile var loadCount: Int = 0
         private set
-    var unloadCount: Int = 0
+    @Volatile var unloadCount: Int = 0
         private set
 
-    fun isLoaded(slot: ModelSlot): Boolean = synchronized(lock) { entries[slot]?.handle != null }
+    fun isLoaded(slot: ModelSlot): Boolean = lock.withLock { entries[slot]?.handle != null }
 
-    fun loadedSlots(): Set<ModelSlot> = synchronized(lock) {
+    fun loadedSlots(): Set<ModelSlot> = lock.withLock {
         entries.values.filter { it.handle != null }.map { it.spec.slot }.toSet()
     }
 
     fun spec(slot: ModelSlot): ModelSpec? = entries[slot]?.spec
 
     /** Acquire a handle for [slot], loading lazily and evicting idle LRU models if needed. */
-    fun acquire(slot: ModelSlot): ModelHandle? = synchronized(lock) {
+    fun acquire(slot: ModelSlot): ModelHandle? {
         val entry = entries[slot] ?: return null
-        val now = clock()
-
-        if (entry.handle != null) {
-            entry.inUse++
-            entry.lastUsedAt = now
-            return entry.handle
-        }
-
-        // Hot-swap: only one vision model stays loaded.
-        if (entry.spec.slot.vlm) {
-            for (other in entries.values) {
-                if (other.spec.slot != slot && other.spec.slot.vlm && other.handle != null && other.inUse == 0) {
-                    unloadLocked(other)
+        val toClose = mutableListOf<Pair<Entry, ModelHandle>>()
+        var reserved = false
+        lock.withLock {
+            while (entry.loading || entry.closing) {
+                try {
+                    cond.await()
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return null
                 }
+            }
+
+            if (entry.handle != null) {
+                entry.inUse++
+                entry.lastUsedAt = clock()
+                return entry.handle
+            }
+
+            // Hot-swap: only one vision model stays loaded.
+            if (entry.spec.slot.vlm) {
+                for (other in entries.values) {
+                    if (other.spec.slot != slot && other.spec.slot.vlm && other.handle != null && other.inUse == 0) {
+                        detachLocked(other)?.let { toClose += it }
+                    }
+                }
+            }
+
+            // Evict idle models (LRU first) until the new model fits the RSS budget.
+            while (totalRssBytes + entry.spec.estimatedRssBytes > maxRssBytes) {
+                val candidate = entries.values
+                    .filter { it.spec.slot != slot && it.handle != null && it.inUse == 0 && !it.spec.alwaysResident }
+                    .minByOrNull { it.lastUsedAt }
+                    ?: break
+                detachLocked(candidate)?.let { toClose += it }
+            }
+            if (totalRssBytes + entry.spec.estimatedRssBytes <= maxRssBytes) {
+                entry.loading = true
+                totalRssBytes += entry.spec.estimatedRssBytes
+                reserved = true
             }
         }
 
-        // Evict idle models (LRU first) until the new model fits the RSS budget.
-        while (totalRssBytes + entry.spec.estimatedRssBytes > maxRssBytes) {
-            val candidate = entries.values
-                .filter { it.spec.slot != slot && it.handle != null && it.inUse == 0 && !it.spec.alwaysResident }
-                .minByOrNull { it.lastUsedAt }
-                ?: break
-            unloadLocked(candidate)
-        }
-        if (totalRssBytes + entry.spec.estimatedRssBytes > maxRssBytes) return null
+        // Release evicted native memory outside the lock before loading the new model.
+        closeDetached(toClose)
 
+        if (!reserved) return null
+
+        var committed = false
         return try {
             val handle = loader(slot, entry.spec)
-            entry.handle = handle
-            entry.inUse = 1
-            entry.lastUsedAt = now
-            totalRssBytes += entry.spec.estimatedRssBytes
-            loadCount++
+            lock.withLock {
+                entry.lastUsedAt = clock()
+                entry.handle = handle
+                entry.inUse = 1
+                entry.loading = false
+                loadCount++
+                committed = true
+                cond.signalAll()
+            }
             handle
         } catch (_: Exception) {
             null
+        } finally {
+            if (!committed) {
+                lock.withLock {
+                    if (entry.loading) {
+                        totalRssBytes = (totalRssBytes - entry.spec.estimatedRssBytes).coerceAtLeast(0)
+                        entry.loading = false
+                        cond.signalAll()
+                    }
+                }
+            }
         }
     }
 
-    fun release(slot: ModelSlot) = synchronized(lock) {
-        val entry = entries[slot] ?: return
-        if (entry.inUse > 0) entry.inUse--
-        entry.lastUsedAt = clock()
+    fun release(slot: ModelSlot) {
+        lock.withLock {
+            val entry = entries[slot] ?: return@withLock
+            if (entry.inUse > 0) entry.inUse--
+            entry.lastUsedAt = clock()
+        }
     }
 
     /** Unload idle models whose idle timeout elapsed. Returns unloaded slots. */
-    fun tick(): Set<ModelSlot> = synchronized(lock) {
-        val now = clock()
+    fun tick(): Set<ModelSlot> {
         val unloaded = mutableSetOf<ModelSlot>()
-        for (entry in entries.values) {
-            val handle = entry.handle ?: continue
-            if (entry.inUse > 0 || entry.spec.alwaysResident) continue
-            if (now - entry.lastUsedAt >= entry.spec.idleUnloadMs) {
-                unloadLocked(entry)
-                unloaded += entry.spec.slot
+        val toClose = mutableListOf<Pair<Entry, ModelHandle>>()
+        lock.withLock {
+            val now = clock()
+            for (entry in entries.values) {
+                if (entry.handle == null) continue
+                if (entry.inUse > 0 || entry.spec.alwaysResident) continue
+                if (now - entry.lastUsedAt >= entry.spec.idleUnloadMs) {
+                    detachLocked(entry)?.let {
+                        toClose += it
+                        unloaded += entry.spec.slot
+                    }
+                }
             }
         }
-        unloaded
+        closeDetached(toClose)
+        return unloaded
     }
 
     /**
      * ComponentCallbacks2.onTrimMemory mirror.
      * Levels: 10 RUNNING_LOW, 15 RUNNING_CRITICAL, 40 BACKGROUND, 80 COMPLETE.
      */
-    fun onTrimMemory(level: Int): Set<ModelSlot> = synchronized(lock) {
+    fun onTrimMemory(level: Int): Set<ModelSlot> {
+        if (level < 10) return emptySet()
         val unloaded = mutableSetOf<ModelSlot>()
-        when {
-            level >= 80 -> for (entry in entries.values) {
-                if (entry.handle != null && entry.inUse == 0) { unloadLocked(entry); unloaded += entry.spec.slot }
-            }
-            level >= 40 -> for (entry in entries.values) {
-                if (entry.handle != null && entry.inUse == 0 && !entry.spec.alwaysResident) {
-                    unloadLocked(entry); unloaded += entry.spec.slot
+        val toClose = mutableListOf<Pair<Entry, ModelHandle>>()
+        lock.withLock {
+            when {
+                level >= 80 -> for (entry in entries.values) {
+                    if (entry.handle != null && entry.inUse == 0) {
+                        detachLocked(entry)?.let { toClose += it; unloaded += entry.spec.slot }
+                    }
                 }
-            }
-            level >= 15 -> for (entry in entries.values) {
-                if (entry.handle != null && entry.inUse == 0 && !entry.spec.alwaysResident) {
-                    unloadLocked(entry); unloaded += entry.spec.slot
+                level >= 40 -> for (entry in entries.values) {
+                    if (entry.handle != null && entry.inUse == 0 && !entry.spec.alwaysResident) {
+                        detachLocked(entry)?.let { toClose += it; unloaded += entry.spec.slot }
+                    }
                 }
-            }
-            level >= 10 -> for (entry in entries.values) {
-                if (entry.handle != null && entry.inUse == 0 && entry.spec.slot.vlm) {
-                    unloadLocked(entry); unloaded += entry.spec.slot
+                level >= 15 -> for (entry in entries.values) {
+                    if (entry.handle != null && entry.inUse == 0 && !entry.spec.alwaysResident) {
+                        detachLocked(entry)?.let { toClose += it; unloaded += entry.spec.slot }
+                    }
+                }
+                level >= 10 -> for (entry in entries.values) {
+                    if (entry.handle != null && entry.inUse == 0 && entry.spec.slot.vlm) {
+                        detachLocked(entry)?.let { toClose += it; unloaded += entry.spec.slot }
+                    }
                 }
             }
         }
-        unloaded
+        closeDetached(toClose)
+        return unloaded
     }
 
     /** Unloads one idle slot immediately, invoking its native release hook. */
-    fun unload(slot: ModelSlot): Boolean = synchronized(lock) {
-        val entry = entries[slot] ?: return false
-        if (entry.handle == null || entry.inUse > 0) return false
-        unloadLocked(entry)
-        true
+    fun unload(slot: ModelSlot): Boolean {
+        val detached = lock.withLock {
+            val entry = entries[slot] ?: return false
+            if (entry.handle == null || entry.inUse > 0) return false
+            detachLocked(entry)
+        } ?: return false
+        closeDetached(listOf(detached))
+        return true
     }
 
-    fun unloadAll() = synchronized(lock) {
-        for (entry in entries.values) {
-            if (entry.handle != null && entry.inUse == 0) unloadLocked(entry)
+    fun unloadAll() {
+        val toClose = mutableListOf<Pair<Entry, ModelHandle>>()
+        lock.withLock {
+            for (entry in entries.values) {
+                if (entry.handle != null && entry.inUse == 0) {
+                    detachLocked(entry)?.let { toClose += it }
+                }
+            }
         }
+        closeDetached(toClose)
     }
 
-    private fun unloadLocked(entry: Entry) {
-        val handle = entry.handle ?: return
+    private fun detachLocked(entry: Entry): Pair<Entry, ModelHandle>? {
+        val handle = entry.handle ?: return null
         entry.handle = null
-        runCatching { handle.close() }
+        entry.closing = true
         totalRssBytes = (totalRssBytes - entry.spec.estimatedRssBytes).coerceAtLeast(0)
         unloadCount++
+        return entry to handle
+    }
+
+    private fun closeDetached(detached: List<Pair<Entry, ModelHandle>>) {
+        if (detached.isEmpty()) return
+        for ((entry, handle) in detached) {
+            try {
+                runCatching { handle.close() }
+            } finally {
+                lock.withLock {
+                    entry.closing = false
+                    cond.signalAll()
+                }
+            }
+        }
     }
 }
 

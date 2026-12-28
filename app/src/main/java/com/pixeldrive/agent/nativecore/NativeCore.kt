@@ -5,8 +5,13 @@ import android.hardware.HardwareBuffer
 import android.util.Log
 import com.pixeldrive.agent.agent.AccessibilityMatchPolicy
 import com.pixeldrive.agent.agent.AgentLoopPolicy
+import com.pixeldrive.agent.agent.AppMatch
+import com.pixeldrive.agent.agent.AppMatchKind
+import com.pixeldrive.agent.agent.ChromeFingerprint
 import com.pixeldrive.agent.agent.ElementZonePolicy
 import com.pixeldrive.agent.agent.NormalizedRect
+import com.pixeldrive.agent.agent.PhoneApp
+import com.pixeldrive.agent.agent.PhoneIndex
 import com.pixeldrive.agent.agent.PickNode
 import com.pixeldrive.agent.agent.ScreenChangeVerifier
 import com.pixeldrive.agent.agent.SemanticShortlist
@@ -244,6 +249,26 @@ object NativeCore {
         afterKinds: Array<String>,
         afterBounds4: IntArray,
     ): String
+
+    @JvmStatic private external fun nativeChromeFingerprintHash(
+        pkg: String,
+        roles: Array<String>,
+        viewIds: Array<String>,
+        labels: Array<String>,
+        bounds4: IntArray,
+        classNames: Array<String>,
+        flags: IntArray,
+    ): Long
+
+    @JvmStatic private external fun nativeResolveAppMatch(
+        query: String,
+        labels: Array<String>,
+        packages: Array<String>,
+        aliasesJoined: Array<String>,
+        denied: BooleanArray,
+        outKind: IntArray,
+        outScore: FloatArray,
+    ): Int
 
     @JvmStatic private external fun nativeTextMatchScore(label: String, query: String): Int
 
@@ -558,5 +583,98 @@ object NativeCore {
             val tmp = prev; prev = curr; curr = tmp
         }
         return if (prev[lb] <= maxDist) prev[lb] else maxDist + 1
+    }
+
+    /**
+     * 64-bit FNV-1a stable-chrome hash matching [ChromeFingerprint.hashLong].
+     * Ready for callers (e.g. `ChromeFingerprint.hashLong`) to delegate to native C++20.
+     */
+    fun chromeFingerprintHash(
+        packageName: String?,
+        nodes: List<ChromeFingerprint.ChromeNode>,
+    ): Long {
+        if (!isLoaded || nodes.isEmpty()) return ChromeFingerprint.hashLong(packageName, nodes)
+        return runCatching {
+            val n = nodes.size
+            val roles = Array(n) { "" }
+            val viewIds = Array(n) { "" }
+            val labels = Array(n) { "" }
+            val bounds4 = IntArray(n * 4)
+            val classNames = Array(n) { "" }
+            val flags = IntArray(n)
+            for (i in 0 until n) {
+                val node = nodes[i]
+                roles[i] = node.role
+                viewIds[i] = node.viewId.orEmpty()
+                labels[i] = node.label
+                bounds4[i * 4] = node.bounds.left
+                bounds4[i * 4 + 1] = node.bounds.top
+                bounds4[i * 4 + 2] = node.bounds.right
+                bounds4[i * 4 + 3] = node.bounds.bottom
+                classNames[i] = node.className
+                var f = 0
+                if (node.isScrollable) f = f or 1
+                if (node.isSelected) f = f or 2
+                if (node.isTransientWindow) f = f or 4
+                flags[i] = f
+            }
+            nativeChromeFingerprintHash(
+                packageName.orEmpty(),
+                roles,
+                viewIds,
+                labels,
+                bounds4,
+                classNames,
+                flags,
+            )
+        }.getOrElse { ChromeFingerprint.hashLong(packageName, nodes) }
+    }
+
+    /**
+     * Offline app-index matcher matching [PhoneIndex.resolveApp] semantics in a single JNI call.
+     * Falls back cleanly to pure Kotlin [PhoneIndex.resolveApp] on host JVM tests or error.
+     *
+     * Intentionally not wired into [PhoneIndex.resolveApp] yet for three reasons:
+     * 1. **Fallback recursion:** the `!isLoaded` / error fallback delegates back into
+     *    `PhoneIndex(apps, emptyList()).resolveApp(...)`, so direct wiring would recurse infinitely
+     *    without a re-entrancy guard or inline pure-Kotlin fallback.
+     * 2. **Redundant work / delimiter hazard:** [PhoneIndex] already precomputes `indexedApps`
+     *    (`normalizedPackage`, `packageTokens`, `candidates`), whereas this entrypoint rebuilds
+     *    raw string arrays, crosses JNI, splits `aliasesJoined` on `'\n'` (unsafe if an alias
+     *    contains `'\n'`), and re-normalizes every app per call.
+     * 3. **Parity gaps in `text_matcher.cpp`:** native matching uses ASCII-only case folding and
+     *    word boundaries (vs `Locale.ROOT`) and breaks Step 2 ties by UTF-8 byte `size()` / byte
+     *    order instead of Kotlin UTF-16 `label.length` / `compareTo`.
+     */
+    fun resolveAppMatch(
+        query: String,
+        apps: List<PhoneApp>,
+        isDenied: (String) -> Boolean = { false },
+    ): AppMatch? {
+        if (query.isBlank() || apps.isEmpty()) return null
+        if (!isLoaded) return PhoneIndex(apps, emptyList()).resolveApp(query, null, isDenied)
+        return runCatching {
+            val n = apps.size
+            val labels = Array(n) { "" }
+            val packages = Array(n) { "" }
+            val aliasesJoined = Array(n) { "" }
+            val denied = BooleanArray(n)
+            for (i in 0 until n) {
+                val app = apps[i]
+                labels[i] = app.label
+                packages[i] = app.packageName
+                aliasesJoined[i] = app.aliases.joinToString("\n")
+                denied[i] = isDenied(app.packageName)
+            }
+            val outKind = IntArray(1)
+            val outScore = FloatArray(1)
+            val idx = nativeResolveAppMatch(query, labels, packages, aliasesJoined, denied, outKind, outScore)
+            if (idx !in apps.indices) {
+                null
+            } else {
+                val kind = if (outKind[0] == 1) AppMatchKind.EXACT else AppMatchKind.FUZZY
+                AppMatch(apps[idx], kind, outScore[0])
+            }
+        }.getOrElse { PhoneIndex(apps, emptyList()).resolveApp(query, null, isDenied) }
     }
 }

@@ -53,7 +53,7 @@ class AgentOverlay(private val ax: Context, private val attachToWindow: Boolean 
     @Volatile var hudState: HudState = HudState.HIDDEN
         private set
 
-    private var targetHudView: android.view.View? = null
+    private var targetHudView: View? = null
 
     enum class State(val color: Int, val status: String) {
         LISTENING(0xFF459DFF.toInt(), "Listening"),
@@ -268,9 +268,7 @@ class AgentOverlay(private val ax: Context, private val attachToWindow: Boolean 
         "PixelDrive pill",
     ).apply {
         flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-        if (android.os.Build.VERSION.SDK_INT >= 30) {
-            fitInsetsTypes = 0
-        }
+        fitInsetsTypes = 0
     }
 
     private val feedbackParams = overlayParams(
@@ -282,9 +280,7 @@ class AgentOverlay(private val ax: Context, private val attachToWindow: Boolean 
             WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
             WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
-        if (android.os.Build.VERSION.SDK_INT >= 30) {
-            fitInsetsTypes = 0
-        }
+        fitInsetsTypes = 0
     }
 
     init {
@@ -305,6 +301,8 @@ class AgentOverlay(private val ax: Context, private val attachToWindow: Boolean 
             PixelFormat.TRANSLUCENT).apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
             y = topInset + dp(8)
+            // Keep resize flag on accessibility overlay windows to preserve existing IME behavior.
+            @Suppress("DEPRECATION")
             softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
             layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
             this.title = title
@@ -541,6 +539,8 @@ class AgentOverlay(private val ax: Context, private val attachToWindow: Boolean 
                 input.requestFocus()
                 input.postDelayed({
                     val imm = ax.getSystemService(InputMethodManager::class.java)
+                    // Preserve implicit-show semantics for the inline overlay editor.
+                    @Suppress("DEPRECATION")
                     imm?.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT)
                 }, 60)
             } else {

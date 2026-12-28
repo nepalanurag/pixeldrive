@@ -73,11 +73,13 @@ object ScreenChangeVerifier {
         "dismiss", "got it", "not now", "yes", "no", "while using the app", "only this time",
     )
 
+    private val whitespaceRegex = Regex("\\s+")
+
     private fun norm(raw: String?): String =
-        raw.orEmpty().replace(Regex("\\s+"), " ").trim().lowercase(Locale.ROOT)
+        raw.orEmpty().replace(whitespaceRegex, " ").trim().lowercase(Locale.ROOT)
 
     private fun cleanDisplay(raw: String): String =
-        raw.replace(Regex("\\s+"), " ").trim().take(28)
+        raw.replace(whitespaceRegex, " ").trim().take(28)
 
     private fun regionBucket(bounds: NormalizedRect): String {
         val row = (bounds.centerY / 150).coerceIn(0, 6)

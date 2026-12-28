@@ -1,8 +1,11 @@
 #include "pixeldrive_core.h"
 
 #include <algorithm>
+#include <array>
+#include <cctype>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -44,11 +47,13 @@ bool is_dialog_action_label(std::string_view norm) {
            norm == "yes" || norm == "no" || norm == "while using the app" || norm == "only this time";
 }
 
-bool has_modal_dismiss_controls(const std::vector<NodeInput>& nodes) {
-    for (const auto& n : nodes) {
-        const std::string norm = ascii_fold_normalize(n.label, true);
+bool has_modal_dismiss_controls(
+    const std::vector<NodeInput>& nodes,
+    const std::vector<std::string>& norm_labels) {
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        const auto& n = nodes[i];
         if (n.left >= 80 && n.right <= 920 && n.center_y() >= 250 && n.center_y() <= 790) {
-            if (is_dialog_action_label(norm)) return true;
+            if (is_dialog_action_label(norm_labels[i])) return true;
         }
     }
     return false;
@@ -79,6 +84,136 @@ bool eq_ci(std::string_view a, std::string_view b) {
     return true;
 }
 
+inline bool is_word_ascii(unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_';
+}
+
+inline bool is_digit_ascii(unsigned char c) {
+    return c >= '0' && c <= '9';
+}
+
+inline unsigned char to_lower_ascii(unsigned char c) {
+    return (c >= 'A' && c <= 'Z') ? static_cast<unsigned char>(c + 32) : c;
+}
+
+std::string trim_lower_ascii(std::string_view raw) {
+    size_t start = 0;
+    size_t end = raw.size();
+    while (start < end && std::isspace(static_cast<unsigned char>(raw[start]))) ++start;
+    while (end > start && std::isspace(static_cast<unsigned char>(raw[end - 1]))) --end;
+    std::string out;
+    out.reserve(end - start);
+    for (size_t i = start; i < end; ++i) {
+        out.push_back(static_cast<char>(to_lower_ascii(static_cast<unsigned char>(raw[i]))));
+    }
+    return out;
+}
+
+std::string view_id_tail(std::string_view view_id) {
+    size_t start = 0;
+    size_t end = view_id.size();
+    while (start < end && std::isspace(static_cast<unsigned char>(view_id[start]))) ++start;
+    while (end > start && std::isspace(static_cast<unsigned char>(view_id[end - 1]))) --end;
+    if (start >= end) return "";
+    const std::string_view trimmed = view_id.substr(start, end - start);
+    const size_t id_pos = trimmed.rfind(":id/");
+    if (id_pos != std::string_view::npos && id_pos + 4 < trimmed.size()) {
+        return trim_lower_ascii(trimmed.substr(id_pos + 4));
+    }
+    const size_t slash_pos = trimmed.rfind('/');
+    if (slash_pos != std::string_view::npos && slash_pos + 1 < trimmed.size()) {
+        return trim_lower_ascii(trimmed.substr(slash_pos + 1));
+    }
+    return trim_lower_ascii(trimmed);
+}
+
+bool contains_scrollable_class(std::string_view class_name, std::string_view role) {
+    static constexpr std::array<std::string_view, 5> kScrollable = {
+        "recyclerview", "listview", "viewpager2", "nestedscrollview", "webview",
+    };
+    const std::string cls = trim_lower_ascii(class_name);
+    const std::string r = trim_lower_ascii(role);
+    for (std::string_view needle : kScrollable) {
+        if (cls.find(needle) != std::string::npos || r.find(needle) != std::string::npos) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Matches ChromeFingerprint.normalizeLabel regex:
+//   (?i)\b\d+\+(?!\w)|\b\d+\b|\bunread\b|\bnew\b  ->  " ", then \s+ -> " ", trim, lowercase.
+std::string normalize_chrome_label(std::string_view raw) {
+    std::string out;
+    out.reserve(raw.size());
+    bool prev_space = true;
+    auto push_space = [&]() {
+        if (!prev_space) {
+            out.push_back(' ');
+            prev_space = true;
+        }
+    };
+    auto match_ci_word = [&](size_t pos, std::string_view word) -> bool {
+        if (pos + word.size() > raw.size()) return false;
+        const size_t end = pos + word.size();
+        if (end < raw.size() && is_word_ascii(static_cast<unsigned char>(raw[end]))) return false;
+        for (size_t k = 0; k < word.size(); ++k) {
+            if (to_lower_ascii(static_cast<unsigned char>(raw[pos + k])) !=
+                static_cast<unsigned char>(word[k])) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    size_t i = 0;
+    while (i < raw.size()) {
+        const unsigned char c = static_cast<unsigned char>(raw[i]);
+        const bool at_word_start = (i == 0) || !is_word_ascii(static_cast<unsigned char>(raw[i - 1]));
+        if (at_word_start) {
+            if (is_digit_ascii(c)) {
+                size_t j = i;
+                while (j < raw.size() && is_digit_ascii(static_cast<unsigned char>(raw[j]))) ++j;
+                // \b\d+\+(?!\w)
+                if (j < raw.size() && raw[j] == '+' &&
+                    (j + 1 == raw.size() || !is_word_ascii(static_cast<unsigned char>(raw[j + 1])))) {
+                    push_space();
+                    i = j + 1;
+                    continue;
+                }
+                // \b\d+\b
+                if (j == raw.size() || !is_word_ascii(static_cast<unsigned char>(raw[j]))) {
+                    push_space();
+                    i = j;
+                    continue;
+                }
+            } else if (match_ci_word(i, "unread")) {
+                push_space();
+                i += 6;
+                continue;
+            } else if (match_ci_word(i, "new")) {
+                push_space();
+                i += 3;
+                continue;
+            }
+        }
+        if (std::isspace(c)) {
+            push_space();
+        } else {
+            out.push_back(static_cast<char>(to_lower_ascii(c)));
+            prev_space = false;
+        }
+        ++i;
+    }
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    return out;
+}
+
+inline int quantize_16(int v) {
+    return (v / 16) * 16;
+}
+
 } // namespace
 
 uint64_t screen_hash_fnv1a(const std::string& pkg, const std::vector<NodeInput>& nodes) {
@@ -93,6 +228,48 @@ uint64_t screen_hash_fnv1a(const std::string& pkg, const std::vector<NodeInput>&
         fnv1a_str(h, n.context);
         fnv1a_i32(h, n.center_x());
         fnv1a_i32(h, n.center_y());
+    }
+    return h;
+}
+
+uint64_t chrome_fingerprint_fnv1a(
+    std::string_view package_name,
+    const std::vector<ChromeNodeInput>& nodes) {
+    std::vector<std::string> tuples;
+    tuples.reserve(nodes.size());
+    for (const auto& n : nodes) {
+        if (n.is_transient_window) continue;
+        if (n.is_scrollable || contains_scrollable_class(n.class_name, n.role)) continue;
+        if (n.top > 180 && n.bottom < 850) continue;
+        const std::string role = trim_lower_ascii(n.role);
+        const std::string id_tail = view_id_tail(n.view_id);
+        const std::string norm_label = normalize_chrome_label(n.label);
+        const int qx = quantize_16(n.center_x());
+        const int qy = quantize_16(n.center_y());
+        std::string tuple;
+        tuple.reserve(role.size() + id_tail.size() + norm_label.size() + 24);
+        tuple += role;
+        tuple.push_back('|');
+        tuple += id_tail;
+        tuple.push_back('|');
+        tuple += norm_label;
+        tuple.push_back('|');
+        tuple += std::to_string(qx);
+        tuple.push_back('|');
+        tuple += std::to_string(qy);
+        tuple.push_back('|');
+        tuple.push_back(n.is_selected ? '1' : '0');
+        tuples.push_back(std::move(tuple));
+    }
+    std::sort(tuples.begin(), tuples.end());
+
+    uint64_t h = 14695981039346656037ULL;
+    const std::string pkg_norm = trim_lower_ascii(package_name);
+    fnv1a_bytes(h, pkg_norm.data(), pkg_norm.size());
+    fnv1a_byte(h, '|');
+    for (size_t i = 0; i < tuples.size(); ++i) {
+        if (i > 0) fnv1a_byte(h, ';');
+        fnv1a_bytes(h, tuples[i].data(), tuples[i].size());
     }
     return h;
 }
@@ -125,8 +302,20 @@ std::string summarize_transition(
         return bt + " -> " + at;
     }
 
-    const bool before_modal = has_modal_dismiss_controls(before_nodes);
-    const bool after_modal = has_modal_dismiss_controls(after_nodes);
+    // Precompute normalized labels once instead of normalizing up to 4x per node.
+    std::vector<std::string> before_norm;
+    before_norm.reserve(before_nodes.size());
+    for (const auto& n : before_nodes) {
+        before_norm.push_back(ascii_fold_normalize(n.label, true));
+    }
+    std::vector<std::string> after_norm;
+    after_norm.reserve(after_nodes.size());
+    for (const auto& n : after_nodes) {
+        after_norm.push_back(ascii_fold_normalize(n.label, true));
+    }
+
+    const bool before_modal = has_modal_dismiss_controls(before_nodes, before_norm);
+    const bool after_modal = has_modal_dismiss_controls(after_nodes, after_norm);
     if (before_modal && !after_modal && after_nodes.size() >= before_nodes.size()) {
         return at.empty() ? "modal dismissed" : "modal dismissed -> " + at;
     }
@@ -135,26 +324,44 @@ std::string summarize_transition(
         return "screen changed; now in chat";
     }
 
-    // Detect list scroll + collect added/removed labels in one pass.
-    std::unordered_map<std::string, int> before_y;
+    // Detect list scroll + collect added/removed labels in one pass with reserved buckets.
+    std::unordered_map<std::string_view, int> before_y;
     std::unordered_set<std::string> before_keys;
     std::unordered_set<std::string> after_keys;
-    for (const auto& n : before_nodes) {
-        const std::string key = ascii_fold_normalize(n.label, true);
+    before_y.reserve(before_nodes.size() * 2 + 1);
+    before_keys.reserve(before_nodes.size() * 2 + 1);
+    after_keys.reserve(after_nodes.size() * 2 + 1);
+
+    std::string typed_key;
+    for (size_t i = 0; i < before_nodes.size(); ++i) {
+        const auto& n = before_nodes[i];
+        const std::string& key = before_norm[i];
         if (key.empty()) continue;
-        before_keys.insert(n.kind + "|" + key);
-        if (n.label.size() >= 2 && !before_y.count(key)) before_y[key] = n.center_y();
+        typed_key.clear();
+        typed_key.reserve(n.kind.size() + 1 + key.size());
+        typed_key += n.kind;
+        typed_key.push_back('|');
+        typed_key += key;
+        before_keys.insert(typed_key);
+        if (n.label.size() >= 2) before_y.emplace(key, n.center_y());
     }
 
     int shifted = 0;
     int new_items = 0;
     int added_dialog_actions = 0;
-    std::unordered_set<std::string> after_seen;
+    std::unordered_set<std::string_view> after_seen;
+    after_seen.reserve(after_nodes.size() * 2 + 1);
     std::vector<std::string> added_display;
-    for (const auto& n : after_nodes) {
-        const std::string key = ascii_fold_normalize(n.label, true);
+    added_display.reserve(3);
+    for (size_t i = 0; i < after_nodes.size(); ++i) {
+        const auto& n = after_nodes[i];
+        const std::string& key = after_norm[i];
         if (key.empty()) continue;
-        const std::string typed_key = n.kind + "|" + key;
+        typed_key.clear();
+        typed_key.reserve(n.kind.size() + 1 + key.size());
+        typed_key += n.kind;
+        typed_key.push_back('|');
+        typed_key += key;
         after_keys.insert(typed_key);
         if (n.label.size() >= 2 && after_seen.insert(key).second) {
             auto it = before_y.find(key);
@@ -164,7 +371,7 @@ std::string summarize_transition(
                 ++new_items;
             }
         }
-        if (!before_keys.count(typed_key)) {
+        if (before_keys.find(typed_key) == before_keys.end()) {
             if (is_dialog_action_label(key)) ++added_dialog_actions;
             if (added_display.size() < 3) {
                 const std::string disp = sanitize_inline(n.label, 24);
@@ -229,10 +436,16 @@ std::string summarize_transition(
         return out;
     }
     std::vector<std::string> removed_display;
-    for (const auto& n : before_nodes) {
-        const std::string key = ascii_fold_normalize(n.label, true);
+    removed_display.reserve(2);
+    for (size_t i = 0; i < before_nodes.size(); ++i) {
+        const auto& n = before_nodes[i];
+        const std::string& key = before_norm[i];
         if (key.empty()) continue;
-        if (!after_keys.count(n.kind + "|" + key)) {
+        typed_key.clear();
+        typed_key += n.kind;
+        typed_key.push_back('|');
+        typed_key += key;
+        if (after_keys.find(typed_key) == after_keys.end()) {
             const std::string disp = sanitize_inline(n.label, 24);
             if (!disp.empty() &&
                 std::find(removed_display.begin(), removed_display.end(), disp) == removed_display.end()) {
@@ -258,7 +471,7 @@ std::string summarize_transition(
 extern "C" {
 
 static std::string sd_jstr(JNIEnv* env, jstring s) {
-    if (!s) return "";
+    if (!env || !s) return "";
     const char* chars = env->GetStringUTFChars(s, nullptr);
     if (!chars) return "";
     std::string out(chars);
@@ -267,7 +480,7 @@ static std::string sd_jstr(JNIEnv* env, jstring s) {
 }
 
 static std::string sd_jstr_elem(JNIEnv* env, jobjectArray arr, jsize i) {
-    if (!arr) return "";
+    if (!env || !arr) return "";
     auto elem = static_cast<jstring>(env->GetObjectArrayElement(arr, i));
     if (!elem) return "";
     std::string out = sd_jstr(env, elem);
@@ -284,9 +497,10 @@ static std::vector<pixeldrive::NodeInput> sd_read_nodes(
     jintArray bounds4_j,
     jintArray checked_j,
     jintArray selected_j) {
-    if (!labels_j || !kinds_j || !bounds4_j) return {};
+    if (!env || !labels_j || !kinds_j || !bounds4_j) return {};
     const jsize n = env->GetArrayLength(labels_j);
     if (n <= 0 ||
+        n > std::numeric_limits<jsize>::max() / 4 ||
         env->GetArrayLength(kinds_j) < n ||
         env->GetArrayLength(bounds4_j) < n * 4 ||
         (indices_j && env->GetArrayLength(indices_j) < n) ||
@@ -348,6 +562,62 @@ Java_com_pixeldrive_agent_nativecore_NativeCore_nativeScreenHash(
     const std::string pkg = sd_jstr(env, pkg_j);
     const auto nodes = sd_read_nodes(env, indices_j, labels_j, kinds_j, contexts_j, bounds4_j, checked_j, selected_j);
     return static_cast<jlong>(pixeldrive::screen_hash_fnv1a(pkg, nodes));
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_pixeldrive_agent_nativecore_NativeCore_nativeChromeFingerprintHash(
+    JNIEnv* env,
+    jclass /* clazz */,
+    jstring pkg_j,
+    jobjectArray roles_j,
+    jobjectArray view_ids_j,
+    jobjectArray labels_j,
+    jintArray bounds4_j,
+    jobjectArray class_names_j,
+    jintArray flags_j) {
+    const std::string pkg = sd_jstr(env, pkg_j);
+    if (!env || !roles_j || !labels_j || !bounds4_j || !flags_j) {
+        return static_cast<jlong>(pixeldrive::chrome_fingerprint_fnv1a(pkg, {}));
+    }
+    const jsize n = env->GetArrayLength(labels_j);
+    if (n <= 0 ||
+        n > std::numeric_limits<jsize>::max() / 4 ||
+        env->GetArrayLength(roles_j) < n ||
+        env->GetArrayLength(bounds4_j) < n * 4 ||
+        env->GetArrayLength(flags_j) < n ||
+        (view_ids_j && env->GetArrayLength(view_ids_j) < n) ||
+        (class_names_j && env->GetArrayLength(class_names_j) < n)) {
+        return static_cast<jlong>(pixeldrive::chrome_fingerprint_fnv1a(pkg, {}));
+    }
+    jint* bounds4 = env->GetIntArrayElements(bounds4_j, nullptr);
+    jint* flags = env->GetIntArrayElements(flags_j, nullptr);
+    if (!bounds4 || !flags) {
+        if (bounds4) env->ReleaseIntArrayElements(bounds4_j, bounds4, JNI_ABORT);
+        if (flags) env->ReleaseIntArrayElements(flags_j, flags, JNI_ABORT);
+        return static_cast<jlong>(pixeldrive::chrome_fingerprint_fnv1a(pkg, {}));
+    }
+
+    std::vector<pixeldrive::ChromeNodeInput> nodes;
+    nodes.reserve(static_cast<size_t>(n));
+    for (jsize i = 0; i < n; ++i) {
+        pixeldrive::ChromeNodeInput node;
+        node.role = sd_jstr_elem(env, roles_j, i);
+        if (view_ids_j) node.view_id = sd_jstr_elem(env, view_ids_j, i);
+        node.label = sd_jstr_elem(env, labels_j, i);
+        node.left = bounds4[i * 4];
+        node.top = bounds4[i * 4 + 1];
+        node.right = bounds4[i * 4 + 2];
+        node.bottom = bounds4[i * 4 + 3];
+        const jint f = flags[i];
+        node.is_scrollable = (f & 1) != 0;
+        node.is_selected = (f & 2) != 0;
+        node.is_transient_window = (f & 4) != 0;
+        if (class_names_j) node.class_name = sd_jstr_elem(env, class_names_j, i);
+        nodes.push_back(std::move(node));
+    }
+    env->ReleaseIntArrayElements(bounds4_j, bounds4, JNI_ABORT);
+    env->ReleaseIntArrayElements(flags_j, flags, JNI_ABORT);
+    return static_cast<jlong>(pixeldrive::chrome_fingerprint_fnv1a(pkg, nodes));
 }
 
 JNIEXPORT jstring JNICALL

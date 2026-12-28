@@ -7,6 +7,7 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -29,7 +30,7 @@ class QuickTapActivity : ComponentActivity(), SensorEventListener {
     private var proximity: Sensor? = null
     private var done = false
 
-    private val timeout = Runnable { if (!done) launchQuickSession("proximity-timeout") }
+    private val timeout = Runnable { if (!done) launchQuickSession() }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -51,10 +52,9 @@ class QuickTapActivity : ComponentActivity(), SensorEventListener {
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
         proximity = sensorManager?.getDefaultSensor(Sensor.TYPE_PROXIMITY)
         if (proximity == null || sensorManager == null) {
-            launchQuickSession("no-proximity-sensor")
+            launchQuickSession()
             return
         }
-        @Suppress("DEPRECATION")
         sensorManager?.registerListener(this, proximity, SensorManager.SENSOR_DELAY_FASTEST)
         main.postDelayed(timeout, 450)
     }
@@ -72,13 +72,13 @@ class QuickTapActivity : ComponentActivity(), SensorEventListener {
         if (!TriggerGuard.allowQuickTap(current)) {
             finishQuietly()
         } else {
-            launchQuickSession("proximity-clear")
+            launchQuickSession()
         }
     }
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
 
-    private fun launchQuickSession(reason: String) {
+    private fun launchQuickSession() {
         if (done) return
         done = true
         if (PixelDriveWindows.instance == null) {
@@ -96,8 +96,14 @@ class QuickTapActivity : ComponentActivity(), SensorEventListener {
         done = true
         main.removeCallbacks(timeout)
         runCatching { sensorManager?.unregisterListener(this) }
-        finish()
-        overridePendingTransition(0, 0)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, 0, 0)
+            finish()
+        } else {
+            finish()
+            @Suppress("DEPRECATION")
+            overridePendingTransition(0, 0)
+        }
     }
 
     override fun onDestroy() {

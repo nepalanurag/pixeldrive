@@ -10,6 +10,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 import java.util.Calendar
 
@@ -439,5 +440,307 @@ class FastIntentRegistryTest {
 
         val noTurns = NpuAgentPrompt.prompt("open camera", "com.android.camera", nodes, emptyList())
         assertFalse(noTurns.contains("Recent turns:"))
+    }
+
+    @Test fun allSettingsPagesBuildIntentSpecsAndSafeOfflineAliasesParse() {
+        val expectedActions = mapOf(
+            SettingsPage.WIFI to Settings.ACTION_WIFI_SETTINGS,
+            SettingsPage.BLUETOOTH to Settings.ACTION_BLUETOOTH_SETTINGS,
+            SettingsPage.DISPLAY to Settings.ACTION_DISPLAY_SETTINGS,
+            SettingsPage.SOUND to Settings.ACTION_SOUND_SETTINGS,
+            SettingsPage.BATTERY to Intent.ACTION_POWER_USAGE_SUMMARY,
+            SettingsPage.BATTERY_SAVER to Settings.ACTION_BATTERY_SAVER_SETTINGS,
+            SettingsPage.APPS to Settings.ACTION_APPLICATION_SETTINGS,
+            SettingsPage.GENERAL to Settings.ACTION_SETTINGS,
+            SettingsPage.LOCATION to Settings.ACTION_LOCATION_SOURCE_SETTINGS,
+            SettingsPage.SECURITY to Settings.ACTION_SECURITY_SETTINGS,
+            SettingsPage.ACCESSIBILITY to Settings.ACTION_ACCESSIBILITY_SETTINGS,
+            SettingsPage.ABOUT_PHONE to Settings.ACTION_DEVICE_INFO_SETTINGS,
+            SettingsPage.DATA_USAGE to Settings.ACTION_DATA_USAGE_SETTINGS,
+            SettingsPage.NIGHT_DISPLAY to Settings.ACTION_NIGHT_DISPLAY_SETTINGS,
+            SettingsPage.NFC to Settings.ACTION_NFC_SETTINGS,
+        )
+        assertEquals(SettingsPage.entries.toSet(), expectedActions.keys)
+        for ((page, expectedAction) in expectedActions) {
+            val spec = FastIntentRegistry.buildIntentSpec(InstantCommand.OpenSettings(page))
+            assertNotNull("Expected spec for $page", spec)
+            assertEquals(expectedAction, spec!!.action)
+            assertTrue(spec.isSafeToLaunch())
+        }
+
+        assertEquals(InstantCommand.OpenSettings(SettingsPage.BATTERY_SAVER), FastIntentRegistry.parse("open power saving"))
+        assertEquals(InstantCommand.OpenSettings(SettingsPage.DATA_USAGE), FastIntentRegistry.parse("open mobile data"))
+        assertEquals(InstantCommand.OpenSettings(SettingsPage.APPS), FastIntentRegistry.parse("open app info"))
+        assertEquals(InstantCommand.OpenSettings(SettingsPage.ABOUT_PHONE), FastIntentRegistry.parse("about this phone"))
+        assertEquals(InstantCommand.OpenSettings(SettingsPage.ABOUT_PHONE), FastIntentRegistry.parse("device information"))
+        assertEquals(InstantCommand.OpenSettings(SettingsPage.SOUND), FastIntentRegistry.parse("sound and vibration"))
+        assertEquals(InstantCommand.OpenSettings(SettingsPage.SOUND), FastIntentRegistry.parse("open audio settings"))
+        assertEquals(InstantCommand.OpenSettings(SettingsPage.WIFI), FastIntentRegistry.parse("open wireless settings"))
+        assertEquals(InstantCommand.OpenSettings(SettingsPage.DISPLAY), FastIntentRegistry.parse("open dark mode settings"))
+        assertEquals(InstantCommand.OpenSettings(SettingsPage.DISPLAY), FastIntentRegistry.parse("open brightness settings"))
+        assertEquals(InstantCommand.OpenSettings(SettingsPage.NIGHT_DISPLAY), FastIntentRegistry.parse("open blue light settings"))
+        assertEquals(InstantCommand.OpenSettings(SettingsPage.SECURITY), FastIntentRegistry.parse("open lock screen settings"))
+        assertEquals(InstantCommand.OpenSettings(SettingsPage.GENERAL), FastIntentRegistry.parse("open preferences"))
+        // Ambiguous toggles must stay on the AccessibilityGoal path instead of opening Settings.
+        assertNull(FastIntentRegistry.parse("turn on dark mode"))
+        assertEquals(InstantCommand.LockScreen, FastIntentRegistry.parse("lock screen"))
+    }
+
+    @Test fun alarmsTimersMapsAndSmsEdgeCasesAreHardened() {
+        assertEquals(InstantCommand.SetAlarm(7, 30), FastIntentRegistry.parse("alarm for 7:30 am"))
+        assertEquals(InstantCommand.SetAlarm(20, 0), FastIntentRegistry.parse("set an alarm at 8 pm"))
+        assertNull(FastIntentRegistry.parse("set a timer for 9999999999999 seconds"))
+        assertNull(FastIntentRegistry.parse("set a timer for 1 minute 99999999999 seconds"))
+        assertNull(FastIntentRegistry.parse("set a 9999999999999 second timer"))
+        assertNull(FastIntentRegistry.parse("set a timer for 0 seconds"))
+
+        assertNull(FastIntentRegistry.buildIntentSpec(InstantCommand.SetTimer(0, "Timer")))
+        assertNull(FastIntentRegistry.buildIntentSpec(InstantCommand.SetTimer(86_401, "Timer")))
+        assertNull(FastIntentRegistry.buildIntentSpec(InstantCommand.SetAlarm(24, 0)))
+        assertNull(FastIntentRegistry.buildIntentSpec(InstantCommand.SetAlarm(7, 60)))
+        assertNull(FastIntentRegistry.buildIntentSpec(InstantCommand.CalendarEvent("  ", 1_000L, 2_000L)))
+        assertNull(FastIntentRegistry.buildIntentSpec(InstantCommand.CalendarEvent("Meeting", 2_000L, 1_000L)))
+        assertTrue(FastIntentRegistry.buildIntentSpec(InstantCommand.CalendarEvent("Meeting", 1_000L, 2_000L))!!.isSafeToLaunch())
+
+        // buildIntentSpec preserves valid travelMode and mapsSpec strips invalid/injected modes.
+        val walking = FastIntentRegistry.buildIntentSpec(
+            InstantCommand.NavigateMaps("ferry building", directions = true, travelMode = "walking")
+        )!!
+        assertEquals(
+            "https://www.google.com/maps/dir/?api=1&destination=ferry%20building&travelmode=walking",
+            walking.dataUri,
+        )
+        val injectedMode = FastIntentRegistry.mapsSpec("ferry building", directions = true, travelMode = "walking&evil=1")
+        assertEquals(
+            "https://www.google.com/maps/dir/?api=1&destination=ferry%20building",
+            injectedMode.dataUri,
+        )
+        assertNull(FastIntentRegistry.buildIntentSpec(InstantCommand.NavigateMaps("   ", directions = true)))
+        assertEquals("hello%20world", FastIntentRegistry.encodeUriPart("hello world"))
+        assertEquals("+1%20555%200102", FastIntentRegistry.encodeUriPart("+1 555 0102"))
+        assertEquals("caf%C3%A9", FastIntentRegistry.encodeUriPart("café"))
+
+        // Capitalized "Text" preserves raw casing so multi-word unknown recipients are not split blindly.
+        assertNull(FastIntentRegistry.parse("Text Unknown Person hello there", contacts = contacts))
+        assertNull(FastIntentRegistry.parse("please text Unknown Person hello there", contacts = contacts))
+    }
+
+    @Test fun parseRejectsBlankAmbiguousOversizedAndControlCharQueries() {
+        for (bad in listOf(
+            "",
+            "   ",
+            "open a",
+            "open an",
+            "open the",
+            "open my",
+            "open some",
+            "open ---",
+            "call ---",
+            "whatsapp call ---",
+            "open camera\u0000",
+            "text mom hi\u0007",
+            "open " + "a".repeat(520),
+        )) {
+            assertNull("Expected null for: $bad", FastIntentRegistry.parse(bad))
+        }
+        assertNull(FastIntentRegistry.buildIntentSpec(InstantCommand.SmsDraft("mom", "bad\u0000msg"), contacts))
+        assertNull(FastIntentRegistry.buildIntentSpec(InstantCommand.EmailDraft("alice", "bad\u0000subj", "body"), contacts))
+    }
+
+    @Test fun unsafeActionsSchemesMalformedUrisAndUnresolvableTargetsAreBlocked() {
+        val blockedActions = listOf(
+            Intent.ACTION_CALL,
+            "android.intent.action.CALL_PRIVILEGED",
+            "android.intent.action.CALL_EMERGENCY",
+            Intent.ACTION_DELETE,
+            "android.intent.action.UNINSTALL_PACKAGE",
+            "android.intent.action.INSTALL_PACKAGE",
+            "android.intent.action.FACTORY_RESET",
+            "android.intent.action.REBOOT",
+            "android.app.action.ADD_DEVICE_ADMIN",
+            "",
+            "NOT_AN_ACTION",
+        )
+        for (action in blockedActions) {
+            val stored = StoredIntent(trigger = "shortcut", action = action)
+            assertNull("Expected blocked action: $action", FastIntentRegistry.buildIntentSpec(InstantCommand.StoredIntentMatch(stored)))
+            assertFalse(FastIntentSpec(action = action).isSafeToLaunch())
+        }
+
+        val blockedUris = listOf(
+            "javascript:alert(1)",
+            "vbscript:msgbox(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "file:///data/data/com.pixeldrive.agent/databases/x",
+            "content://com.android.contacts/people",
+            "content://com.android.calendar/events",
+            "intent://scan/#Intent;scheme=zxing;end",
+            "android-app://com.android.settings",
+            "package:com.pixeldrive.agent",
+            "upi://pay?pa=alice@upi",
+            "paytm://pay",
+            "phonepe://pay",
+            "gpay://upi",
+            "https://google.com@evil.com/phish",
+            "https://evil.com\\@good.com",
+            "https://",
+            "whatsapp://",
+            "http://localhost/admin",
+            "http://127.0.0.1/admin",
+            "http://example.com:99999/x",
+            "https://example.com/ok\u0000",
+        )
+        for (uri in blockedUris) {
+            val stored = StoredIntent(trigger = "bad uri", action = Intent.ACTION_VIEW, dataUri = uri)
+            assertNull("Expected blocked URI: $uri", FastIntentRegistry.buildIntentSpec(InstantCommand.StoredIntentMatch(stored)))
+        }
+
+        for (badPkg in listOf("bad pkg/name", "com..evil", "x", "com.evil\u0000.app")) {
+            val stored = StoredIntent(
+                trigger = "bad pkg",
+                action = Intent.ACTION_VIEW,
+                dataUri = "https://example.com",
+                packageName = badPkg,
+            )
+            assertNull("Expected blocked package: $badPkg", FastIntentRegistry.buildIntentSpec(InstantCommand.StoredIntentMatch(stored)))
+        }
+
+        // Unresolvable custom scheme is rejected when a resolver is present, while public https still passes.
+        val unresolvableCustom = StoredIntent(trigger = "custom", action = Intent.ACTION_VIEW, dataUri = "mystery://item/1")
+        assertNull(
+            FastIntentRegistry.buildIntentSpec(
+                InstantCommand.StoredIntentMatch(unresolvableCustom),
+                deepLinkResolver = { null },
+            )
+        )
+        val publicHttps = StoredIntent(trigger = "site", action = Intent.ACTION_VIEW, dataUri = "https://example.com/docs")
+        assertNotNull(
+            FastIntentRegistry.buildIntentSpec(
+                InstantCommand.StoredIntentMatch(publicHttps),
+                deepLinkResolver = { null },
+            )
+        )
+
+        // Direct FastIntentSpec.toIntent() fails closed on blocked URI/package/action.
+        for (spec in listOf(
+            FastIntentSpec(action = Intent.ACTION_VIEW, dataUri = "javascript:alert(1)"),
+            FastIntentSpec(action = Intent.ACTION_VIEW, dataUri = "https://example.com", packageName = "com.chase.sig.android"),
+            FastIntentSpec(action = Intent.ACTION_DELETE, dataUri = "package:com.example.app"),
+        )) {
+            assertFalse(spec.isSafeToLaunch())
+            try {
+                spec.toIntent()
+                fail("Expected SecurityException for $spec")
+            } catch (_: SecurityException) {
+                // Expected fail-closed behavior.
+            }
+        }
+    }
+
+    @Test fun bankingAndFinancePackagesAreBlockedConsistentlyAcrossRegistryAndDeepLinks() {
+        val deniedPackages = listOf(
+            "com.chase.sig.android",
+            "com.robinhood.android",
+            "com.fidelity.android",
+            "com.vanguard.android",
+            "com.sofi.mobile",
+            "com.chime.banking",
+            "com.phonepe.app",
+            "net.one97.paytm",
+            "in.org.npci.upiapp",
+            "com.google.android.apps.nbu.paisa.user",
+            "io.metamask",
+            "com.td",
+            "com.hsbc.hsbcukmobilebanking",
+            "com.vendor.mobilebanking.prod",
+            "com.example.hsbc.app",
+        )
+        for (pkg in deniedPackages) {
+            assertTrue("Expected denied: $pkg", FastIntentRegistry.isDeniedPackage(pkg))
+            val stored = StoredIntent(
+                trigger = "open finance",
+                action = Intent.ACTION_VIEW,
+                dataUri = "https://example.com",
+                packageName = pkg,
+            )
+            assertNull("StoredIntent must block $pkg", FastIntentRegistry.buildIntentSpec(InstantCommand.StoredIntentMatch(stored)))
+            val viaResolver = StoredIntent(trigger = "open finance", action = Intent.ACTION_VIEW, dataUri = "customapp://home")
+            assertNull(
+                "Resolver must block $pkg",
+                FastIntentRegistry.buildIntentSpec(
+                    InstantCommand.StoredIntentMatch(viaResolver),
+                    deepLinkResolver = {
+                        DeepLinkMatch(PhoneApp("Finance", pkg), DeepLinkPattern("customapp", null, "$pkg.Main"))
+                    },
+                ),
+            )
+            assertTrue("candidateSchemes must be empty for $pkg", DeepLinkDiscoveryRules.candidateSchemes(PhoneApp("Finance", pkg)).isEmpty())
+            assertTrue("candidateHosts must be empty for $pkg", DeepLinkDiscoveryRules.candidateHosts(PhoneApp("Finance", pkg)).isEmpty())
+        }
+
+        // Benign consumer apps and synthetic test fixtures remain allowed.
+        for (allowed in listOf(
+            "com.google.android.youtube",
+            "com.google.android.apps.maps",
+            "com.google.android.apps.discover",
+            "com.instagram.android",
+            "com.spotify.music",
+            "com.example.newbank",
+        )) {
+            assertFalse("Must stay allowed: $allowed", FastIntentRegistry.isDeniedPackage(allowed))
+        }
+
+        // DeepLinkDiscoveryRules never probes risky/payment schemes or denied apps.
+        val uris = DeepLinkDiscoveryRules.queryUris(
+            listOf(PhoneApp("Chase", "com.chase.sig.android"), PhoneApp("Robinhood", "com.robinhood.android"))
+        )
+        for (forbiddenPrefix in listOf("file://", "content://", "upi://", "paytm://", "phonepe://", "gpay://", "https://robinhood.com", "robinhood://")) {
+            assertFalse("queryUris must not contain $forbiddenPrefix", uris.any { it.startsWith(forbiddenPrefix) })
+        }
+        assertTrue("vnd.youtube://open" in uris)
+        assertTrue("google.navigation://open" in uris)
+
+        // Scheme & host validation filters unsafe entries in normalizeSchemes / normalizeHosts / parseFilter.
+        assertEquals(
+            listOf("https", "spotify"),
+            DeepLinkDiscoveryRules.normalizeSchemes(listOf("https", "javascript", "file", "content", "intent", "upi", "bad scheme", "1bad", "spotify")),
+        )
+        assertEquals(
+            listOf("www.example.com", "*.example.org", "open"),
+            DeepLinkDiscoveryRules.normalizeHosts(
+                listOf(
+                    RawDeepLinkAuthority("www.example.com"),
+                    RawDeepLinkAuthority("*.example.org"),
+                    RawDeepLinkAuthority("open"),
+                    RawDeepLinkAuthority("bad host.com"),
+                    RawDeepLinkAuthority("user@evil.com"),
+                    RawDeepLinkAuthority("evil.com/path"),
+                    RawDeepLinkAuthority("..example.com"),
+                    RawDeepLinkAuthority("*."),
+                )
+            ),
+        )
+        assertTrue(DeepLinkDiscoveryRules.parseFilter(null, "javascript", "evil.com").isEmpty())
+        assertTrue(DeepLinkDiscoveryRules.parseFilter(null, "file", null).isEmpty())
+
+        // DeepLinkRetriever enforces package blocking, template validation, and ambiguity rejection.
+        val catalog = listOf(
+            VerifiedDeepLinkEntry("com.chase.sig.android", "https://www.chase.com/account", "Open Chase account balance"),
+            VerifiedDeepLinkEntry("com.robinhood.android", "https://robinhood.com/stocks", "Open Robinhood stocks"),
+            VerifiedDeepLinkEntry("com.google.android.youtube", "javascript:alert({query})", "Search YouTube videos"),
+            VerifiedDeepLinkEntry("com.google.android.youtube", "https://{host}/evil", "Open YouTube redirect"),
+            VerifiedDeepLinkEntry("com.google.android.youtube", "https://www.youtube.com/feed/subscriptions", "Open YouTube subscriptions feed"),
+        )
+        val filtered = DeepLinkRetriever.retrieve("open youtube chase robinhood account subscriptions", catalog)
+        assertEquals(listOf("https://www.youtube.com/feed/subscriptions"), filtered.map { it.uriTemplate })
+        assertTrue(DeepLinkRetriever.retrieve("open account", catalog, targetPackage = "com.chase.sig.android").isEmpty())
+        assertTrue(DeepLinkRetriever.retrieve("   ", catalog).isEmpty())
+
+        val installed = setOf("com.google.android.youtube", "com.twitter.android", "com.chase.sig.android")
+        assertNull(DeepLinkRetriever.matchDirectJump("check Twitter and YouTube notifications", installed))
+        assertNull(DeepLinkRetriever.matchDirectJump("search YouTube for cats then open maps", installed))
+        assertNull(DeepLinkRetriever.matchDirectJump("open YouTube subscriptions\u0000", installed))
+        assertNull(DeepLinkRetriever.matchDirectJump("open " + "YouTube ".repeat(35) + "subscriptions", installed))
+        assertNotNull(DeepLinkRetriever.matchDirectJump("open YouTube subscriptions", installed))
     }
 }

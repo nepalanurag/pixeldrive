@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cmath>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -187,13 +189,15 @@ std::string sanitize_inline(std::string_view raw, size_t max_chars) {
     std::string out;
     out.reserve(std::min(raw.size(), max_chars));
     bool prev_space = true;
-    for (size_t i = 0; i < raw.size() && out.size() < max_chars; ++i) {
+    size_t i = 0;
+    while (i < raw.size() && out.size() < max_chars) {
         const unsigned char c = static_cast<unsigned char>(raw[i]);
         if (c < 0x20 || c == 0x7F) {
             if (!prev_space && out.size() < max_chars) {
                 out.push_back(' ');
                 prev_space = true;
             }
+            ++i;
             continue;
         }
         if (c == ' ') {
@@ -201,10 +205,33 @@ std::string sanitize_inline(std::string_view raw, size_t max_chars) {
                 out.push_back(' ');
                 prev_space = true;
             }
+            ++i;
             continue;
         }
-        out.push_back(static_cast<char>(c));
+        if (c < 0x80u) {
+            out.push_back(static_cast<char>(c));
+            prev_space = false;
+            ++i;
+            continue;
+        }
+        size_t seq_len = 1;
+        if ((c & 0xE0u) == 0xC0u && i + 1 < raw.size() &&
+            (static_cast<unsigned char>(raw[i + 1]) & 0xC0u) == 0x80u) {
+            seq_len = 2;
+        } else if ((c & 0xF0u) == 0xE0u && i + 2 < raw.size() &&
+                   (static_cast<unsigned char>(raw[i + 1]) & 0xC0u) == 0x80u &&
+                   (static_cast<unsigned char>(raw[i + 2]) & 0xC0u) == 0x80u) {
+            seq_len = 3;
+        } else if ((c & 0xF8u) == 0xF0u && i + 3 < raw.size() &&
+                   (static_cast<unsigned char>(raw[i + 1]) & 0xC0u) == 0x80u &&
+                   (static_cast<unsigned char>(raw[i + 2]) & 0xC0u) == 0x80u &&
+                   (static_cast<unsigned char>(raw[i + 3]) & 0xC0u) == 0x80u) {
+            seq_len = 4;
+        }
+        if (out.size() + seq_len > max_chars) break;
+        out.append(raw.data() + i, seq_len);
         prev_space = false;
+        i += seq_len;
     }
     while (!out.empty() && out.back() == ' ') out.pop_back();
     return out;
@@ -319,17 +346,337 @@ int text_match_score(std::string_view label, std::string_view query) {
     return -1;
 }
 
+namespace {
+
+inline bool is_word_char_ascii(unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_';
+}
+
+inline unsigned char lower_ascii(unsigned char c) {
+    return (c >= 'A' && c <= 'Z') ? static_cast<unsigned char>(c + 32) : c;
+}
+
+bool eq_ci_app(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (lower_ascii(static_cast<unsigned char>(a[i])) !=
+            lower_ascii(static_cast<unsigned char>(b[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::string_view trim_ws_view(std::string_view s) {
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front()))) s.remove_prefix(1);
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back()))) s.remove_suffix(1);
+    return s;
+}
+
+// Matches PhoneIndex.normalizeQuery:
+// trim -> lowercase -> strip \b(the|app|application|please|open|launch|start)\b -> [^a-z0-9]+ -> " " -> trim.
+std::string normalize_app_query(std::string_view raw) {
+    static constexpr std::array<std::string_view, 7> kStopVerbs = {
+        "app", "application", "launch", "open", "please", "start", "the",
+    };
+    const std::string_view trimmed = trim_ws_view(raw);
+    std::string out;
+    out.reserve(trimmed.size());
+    bool prev_space = true;
+    size_t i = 0;
+    while (i < trimmed.size()) {
+        const unsigned char c = lower_ascii(static_cast<unsigned char>(trimmed[i]));
+        const bool word_start = (i == 0) || !is_word_char_ascii(static_cast<unsigned char>(trimmed[i - 1]));
+        if (word_start && c >= 'a' && c <= 'z') {
+            bool skipped = false;
+            for (std::string_view verb : kStopVerbs) {
+                if (i + verb.size() <= trimmed.size() &&
+                    (i + verb.size() == trimmed.size() ||
+                     !is_word_char_ascii(static_cast<unsigned char>(trimmed[i + verb.size()])))) {
+                    bool match = true;
+                    for (size_t k = 0; k < verb.size(); ++k) {
+                        if (lower_ascii(static_cast<unsigned char>(trimmed[i + k])) !=
+                            static_cast<unsigned char>(verb[k])) {
+                            match = false;
+                            break;
+                        }
+                    }
+                    if (match) {
+                        if (!prev_space) {
+                            out.push_back(' ');
+                            prev_space = true;
+                        }
+                        i += verb.size();
+                        skipped = true;
+                        break;
+                    }
+                }
+            }
+            if (skipped) continue;
+        }
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
+            out.push_back(static_cast<char>(c));
+            prev_space = false;
+        } else if (!prev_space) {
+            out.push_back(' ');
+            prev_space = true;
+        }
+        ++i;
+    }
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    return out;
+}
+
+std::string strip_spaces(std::string_view s) {
+    std::string out;
+    out.reserve(s.size());
+    for (char c : s) {
+        if (c != ' ') out.push_back(c);
+    }
+    return out;
+}
+
+// Matches PhoneIndex.stripVendorPrefix: ^(google|android|samsung|microsoft)\s+
+std::string_view strip_vendor_prefix(std::string_view norm) {
+    static constexpr std::array<std::string_view, 4> kPrefixes = {
+        "google ", "android ", "samsung ", "microsoft ",
+    };
+    for (std::string_view p : kPrefixes) {
+        if (norm.size() > p.size() && norm.compare(0, p.size(), p) == 0) {
+            std::string_view rest = norm.substr(p.size());
+            while (!rest.empty() && rest.front() == ' ') rest.remove_prefix(1);
+            return rest;
+        }
+    }
+    return norm;
+}
+
+// Matches PhoneIndex.packageWords:
+// substringAfterLast('.') -> split camelCase (?<=[a-z0-9])(?=[A-Z]) -> [_\-.]+ -> ' ' -> trim.
+std::string package_words(std::string_view pkg) {
+    const size_t dot = pkg.rfind('.');
+    const std::string_view tail = (dot == std::string_view::npos) ? pkg : pkg.substr(dot + 1);
+    std::string out;
+    out.reserve(tail.size() + 8);
+    bool prev_space = true;
+    for (size_t i = 0; i < tail.size(); ++i) {
+        const unsigned char c = static_cast<unsigned char>(tail[i]);
+        if (i > 0) {
+            const unsigned char prev = static_cast<unsigned char>(tail[i - 1]);
+            const bool prev_ld = (prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9');
+            const bool cur_u = (c >= 'A' && c <= 'Z');
+            if (prev_ld && cur_u && !prev_space) {
+                out.push_back(' ');
+                prev_space = true;
+            }
+        }
+        if (c == '_' || c == '-' || c == '.') {
+            if (!prev_space) {
+                out.push_back(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push_back(static_cast<char>(c));
+            prev_space = false;
+        }
+    }
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    return out;
+}
+
+bool is_boilerplate_pkg_token(std::string_view tok) {
+    static constexpr std::array<std::string_view, 14> kBoilerplate = {
+        "ai", "android", "app", "apps", "client", "com", "google",
+        "io", "lite", "mobile", "net", "org", "revanced", "ugc",
+    };
+    return std::binary_search(kBoilerplate.begin(), kBoilerplate.end(), tok);
+}
+
+bool matches_package_token(std::string_view pkg, std::string_view q_norm, std::string_view q_compact) {
+    std::string tok;
+    size_t i = 0;
+    while (i <= pkg.size()) {
+        if (i == pkg.size() || pkg[i] == '.') {
+            const std::string_view t = trim_ws_view(tok);
+            if (t.size() >= 3 && !is_boilerplate_pkg_token(t)) {
+                if (t == q_norm || t == q_compact) return true;
+            }
+            tok.clear();
+        } else {
+            tok.push_back(static_cast<char>(lower_ascii(static_cast<unsigned char>(pkg[i]))));
+        }
+        ++i;
+    }
+    return false;
+}
+
+void split_space_tokens(std::string_view s, std::vector<std::string_view>& out) {
+    out.clear();
+    size_t i = 0;
+    while (i < s.size()) {
+        while (i < s.size() && s[i] == ' ') ++i;
+        size_t j = i;
+        while (j < s.size() && s[j] != ' ') ++j;
+        if (j > i) out.push_back(s.substr(i, j - i));
+        i = j;
+    }
+}
+
+struct NormalizedCand {
+    std::string norm;
+    std::string compact;
+};
+
+void collect_app_candidates(const AppCandidateInput& app, std::vector<NormalizedCand>& out) {
+    out.clear();
+    auto push_raw = [&](std::string_view raw) {
+        std::string n = normalize_app_query(raw);
+        if (n.empty()) return;
+        std::string c = strip_spaces(n);
+        out.push_back(NormalizedCand{std::move(n), std::move(c)});
+    };
+    push_raw(app.label);
+    for (const auto& alias : app.aliases) push_raw(alias);
+    push_raw(package_words(app.package_name));
+    const size_t dot = app.package_name.rfind('.');
+    push_raw(dot == std::string::npos ? std::string_view(app.package_name)
+                                      : std::string_view(app.package_name).substr(dot + 1));
+}
+
+float score_app_candidate(
+    std::string_view q_norm,
+    std::string_view q_compact,
+    const std::vector<std::string_view>& q_tokens,
+    const NormalizedCand& cand,
+    std::vector<std::string_view>& c_tokens) {
+    constexpr float kFuzzyMin = 0.80f;
+    if (cand.norm.empty() || cand.compact.empty()) return 0.0f;
+    if (cand.norm == q_norm || cand.compact == q_compact) return 1.0f;
+    if (q_compact.size() >= 3 && cand.compact.compare(0, q_compact.size(), q_compact) == 0) return 0.88f;
+    if (cand.compact.size() >= 3 && q_compact.compare(0, cand.compact.size(), cand.compact) == 0) return 0.82f;
+    if (q_compact.size() >= 3 && cand.compact.find(q_compact) != std::string::npos) return 0.80f;
+
+    split_space_tokens(cand.norm, c_tokens);
+    if (!q_tokens.empty() && !c_tokens.empty()) {
+        size_t hits = 0;
+        for (std::string_view qt : q_tokens) {
+            if (std::find(c_tokens.begin(), c_tokens.end(), qt) != c_tokens.end()) ++hits;
+        }
+        if (hits == q_tokens.size()) return 0.86f;
+    }
+
+    const size_t max_len = std::max(q_compact.size(), cand.compact.size());
+    if (max_len == 0) return 0.0f;
+    const int max_dist = static_cast<int>(std::floor(static_cast<double>(max_len) * 0.20001));
+    const int dist = bounded_levenshtein(q_compact, cand.compact, max_dist);
+    if (dist > max_dist) return 0.0f;
+    const float sim = 1.0f - static_cast<float>(dist) / static_cast<float>(max_len);
+    return sim >= kFuzzyMin ? sim : 0.0f;
+}
+
+} // namespace
+
+AppMatchResult resolve_app_match(
+    std::string_view query,
+    const std::vector<AppCandidateInput>& apps) {
+    const std::string_view q_trimmed = trim_ws_view(query);
+    const std::string q_norm = normalize_app_query(query);
+    const std::string q_compact = strip_spaces(q_norm);
+    if (q_norm.empty() || q_compact.empty() || apps.empty()) return {};
+
+    std::vector<std::vector<NormalizedCand>> all_cands(apps.size());
+    bool any_allowed = false;
+    for (size_t i = 0; i < apps.size(); ++i) {
+        if (apps[i].denied) continue;
+        any_allowed = true;
+        collect_app_candidates(apps[i], all_cands[i]);
+    }
+    if (!any_allowed) return {};
+
+    // 1. Exact label, alias, package name, or normalized package name.
+    for (size_t i = 0; i < apps.size(); ++i) {
+        if (apps[i].denied) continue;
+        const bool pkg_exact = eq_ci_app(apps[i].package_name, q_trimmed) ||
+                               normalize_app_query(apps[i].package_name) == q_norm;
+        for (const auto& cand : all_cands[i]) {
+            if (cand.norm == q_norm || cand.compact == q_compact || pkg_exact) {
+                return AppMatchResult{static_cast<int>(i), 1, 1.0f};
+            }
+        }
+    }
+
+    // 1b. Exact match after stripping common vendor prefix.
+    const std::string_view unprefixed = strip_vendor_prefix(q_norm);
+    if (!unprefixed.empty() && unprefixed != q_norm) {
+        const std::string u_compact = strip_spaces(unprefixed);
+        for (size_t i = 0; i < apps.size(); ++i) {
+            if (apps[i].denied) continue;
+            for (const auto& cand : all_cands[i]) {
+                if (cand.norm == unprefixed || cand.compact == u_compact) {
+                    return AppMatchResult{static_cast<int>(i), 1, 0.98f};
+                }
+            }
+        }
+    }
+
+    // 1c. Exact match on a distinctive package-name segment.
+    if (q_norm.size() >= 3 && q_norm.find(' ') == std::string::npos) {
+        for (size_t i = 0; i < apps.size(); ++i) {
+            if (apps[i].denied) continue;
+            if (matches_package_token(apps[i].package_name, q_norm, q_compact)) {
+                return AppMatchResult{static_cast<int>(i), 1, 0.96f};
+            }
+        }
+    }
+
+    // 2. High-confidence fuzzy match (>= 0.80) using bounded Levenshtein.
+    std::vector<std::string_view> q_tokens;
+    split_space_tokens(q_norm, q_tokens);
+    std::vector<std::string_view> c_tokens;
+
+    AppMatchResult best;
+    for (size_t i = 0; i < apps.size(); ++i) {
+        if (apps[i].denied) continue;
+        float app_best = 0.0f;
+        for (const auto& cand : all_cands[i]) {
+            const float s = score_app_candidate(q_norm, q_compact, q_tokens, cand, c_tokens);
+            if (s > app_best) app_best = s;
+        }
+        if (app_best < 0.80f) continue;
+        const bool better = (best.index < 0) ||
+                            (app_best > best.score) ||
+                            (app_best == best.score && apps[i].label.size() < apps[static_cast<size_t>(best.index)].label.size()) ||
+                            (app_best == best.score &&
+                             apps[i].label.size() == apps[static_cast<size_t>(best.index)].label.size() &&
+                             apps[i].label < apps[static_cast<size_t>(best.index)].label);
+        if (better) {
+            best = AppMatchResult{static_cast<int>(i), 2, app_best};
+        }
+    }
+    return best;
+}
+
 } // namespace pixeldrive
 
 #ifdef __ANDROID__
 extern "C" {
 
 static std::string tm_jstr(JNIEnv* env, jstring s) {
-    if (!s) return "";
+    if (!env || !s) return "";
     const char* chars = env->GetStringUTFChars(s, nullptr);
     if (!chars) return "";
     std::string out(chars);
     env->ReleaseStringUTFChars(s, chars);
+    return out;
+}
+
+static std::string tm_jstr_elem(JNIEnv* env, jobjectArray arr, jsize i) {
+    if (!env || !arr) return "";
+    auto elem = static_cast<jstring>(env->GetObjectArrayElement(arr, i));
+    if (!elem) return "";
+    std::string out = tm_jstr(env, elem);
+    env->DeleteLocalRef(elem);
     return out;
 }
 
@@ -359,6 +706,66 @@ Java_com_pixeldrive_agent_nativecore_NativeCore_nativeBoundedLevenshtein(
     jstring b_j,
     jint max_dist) {
     return static_cast<jint>(pixeldrive::bounded_levenshtein(tm_jstr(env, a_j), tm_jstr(env, b_j), static_cast<int>(max_dist)));
+}
+
+JNIEXPORT jint JNICALL
+Java_com_pixeldrive_agent_nativecore_NativeCore_nativeResolveAppMatch(
+    JNIEnv* env,
+    jclass /* clazz */,
+    jstring query_j,
+    jobjectArray labels_j,
+    jobjectArray packages_j,
+    jobjectArray aliases_joined_j,
+    jbooleanArray denied_j,
+    jintArray out_kind_j,
+    jfloatArray out_score_j) {
+    if (!env || !query_j || !labels_j || !packages_j) return -1;
+    const jsize n = env->GetArrayLength(labels_j);
+    if (n <= 0 ||
+        env->GetArrayLength(packages_j) < n ||
+        (aliases_joined_j && env->GetArrayLength(aliases_joined_j) < n) ||
+        (denied_j && env->GetArrayLength(denied_j) < n)) {
+        return -1;
+    }
+
+    jboolean* denied = denied_j ? env->GetBooleanArrayElements(denied_j, nullptr) : nullptr;
+    if (denied_j && !denied) return -1;
+
+    std::vector<pixeldrive::AppCandidateInput> apps;
+    apps.reserve(static_cast<size_t>(n));
+    for (jsize i = 0; i < n; ++i) {
+        pixeldrive::AppCandidateInput app;
+        app.label = tm_jstr_elem(env, labels_j, i);
+        app.package_name = tm_jstr_elem(env, packages_j, i);
+        app.denied = denied ? (denied[i] == JNI_TRUE) : false;
+        if (aliases_joined_j) {
+            const std::string joined = tm_jstr_elem(env, aliases_joined_j, i);
+            size_t start = 0;
+            while (start < joined.size()) {
+                const size_t nl = joined.find('\n', start);
+                const size_t end = (nl == std::string::npos) ? joined.size() : nl;
+                if (end > start) app.aliases.emplace_back(joined.data() + start, end - start);
+                if (nl == std::string::npos) break;
+                start = nl + 1;
+            }
+        }
+        apps.push_back(std::move(app));
+    }
+    if (denied) env->ReleaseBooleanArrayElements(denied_j, denied, JNI_ABORT);
+
+    const std::string query = tm_jstr(env, query_j);
+    const auto res = pixeldrive::resolve_app_match(query, apps);
+    if (res.index >= 0) {
+        if (out_kind_j && env->GetArrayLength(out_kind_j) >= 1) {
+            const jint k = static_cast<jint>(res.kind);
+            env->SetIntArrayRegion(out_kind_j, 0, 1, &k);
+        }
+        if (out_score_j && env->GetArrayLength(out_score_j) >= 1) {
+            const jfloat s = static_cast<jfloat>(res.score);
+            env->SetFloatArrayRegion(out_score_j, 0, 1, &s);
+        }
+    }
+    return static_cast<jint>(res.index);
 }
 
 } // extern "C"

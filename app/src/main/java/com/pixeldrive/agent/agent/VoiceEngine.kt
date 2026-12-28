@@ -44,6 +44,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.FileDescriptor
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.sqrt
 import java.text.Normalizer
 
@@ -175,6 +176,9 @@ class VoiceEngine internal constructor(
         @Volatile var stopRequested = false
         @Volatile var listeningStarted = false
         @Volatile var recorder: AudioRecord? = null
+        @Volatile var recorderStopped = false
+        @Volatile var recorderReleased = false
+        val recorderLock = Any()
         @Volatile var speechEnergySeen = false
         @Volatile var job: Job? = null
     }
@@ -183,8 +187,10 @@ class VoiceEngine internal constructor(
     @Volatile private var usingAudioSourcePipe = false
     @Volatile private var audioSourceFallbackTried = false
     @Volatile private var pipeTimeoutStreak = 0
-    private var systemRecognizer: VoiceRecognizer? = null
-    private var systemRestart: Runnable? = null
+    @Volatile private var systemRecognizer: VoiceRecognizer? = null
+    @Volatile private var systemRestart: Runnable? = null
+    private val biasingRefreshRunning = AtomicBoolean(false)
+    @Volatile private var biasingRefreshPending = false
     @Volatile private var activeBiasing: List<String> = emptyList()
     @Volatile private var activeScreenLabels: List<String> = emptyList()
     @Volatile private var activeContactNames: List<String> = emptyList()
@@ -403,6 +409,7 @@ class VoiceEngine internal constructor(
         // Hold communication audio for the whole command session, not per pipe restart.
         commAudio.acquire(commandAudioOwner)
         Log.i("PixelDriveVoice", "STT engine active: System On-Device STT (SpeechRecognizer)")
+        refreshBiasingAsync()
         main.post {
             if (loopGeneration == generation && mode == Mode.COMMAND) startSystemCommandCapture(generation)
         }
@@ -411,16 +418,58 @@ class VoiceEngine internal constructor(
 
     private fun systemSttAvailable(): Boolean = sttAvailable()
 
+    private data class BiasingSnapshot(
+        val biasing: List<String>,
+        val screen: List<String>,
+        val contacts: List<String>,
+        val apps: List<String>,
+    )
+
     /** Visible screen labels, contacts and installed app names for accent-aware biasing. */
-    private fun composeBiasingStrings(): List<String> {
-        val screen = runCatching { screenLabelsProvider() }.getOrDefault(emptyList())
+    private fun composeBiasingStrings(): BiasingSnapshot {
+        val screen = SttBiasing.clean(runCatching { screenLabelsProvider() }.getOrDefault(emptyList()), 40)
         // Read the live index so apps installed after startup are biased immediately.
-        val apps = runCatching { phoneIndexProvider().appLabels() }.getOrDefault(emptyList())
-        val contacts = contactsProvider()
-        activeScreenLabels = SttBiasing.clean(screen, 40)
-        activeContactNames = SttBiasing.clean(contacts, 60)
-        activeAppNames = SttBiasing.clean(apps, 80)
-        return SttBiasing.compose(screen, contacts, apps)
+        val apps = SttBiasing.clean(runCatching { phoneIndexProvider().appLabels() }.getOrDefault(emptyList()), 80)
+        val contacts = SttBiasing.clean(runCatching { contactsProvider() }.getOrDefault(emptyList()), 60)
+        val combined = (screen + contacts + apps)
+            .distinctBy { it.lowercase(Locale.ROOT) }
+            .take(SttBiasing.MAX_STRINGS)
+        return BiasingSnapshot(
+            biasing = combined,
+            screen = screen,
+            contacts = contacts,
+            apps = apps,
+        )
+    }
+
+    /** Runs the 600-node screen-label Binder walk and index lookup off Main, coalescing overlapping requests. */
+    private fun refreshBiasingAsync() {
+        if (!scope.isActive) return
+        biasingRefreshPending = true
+        if (!biasingRefreshRunning.compareAndSet(false, true)) return
+        val launched = runCatching {
+            scope.launch(Dispatchers.IO) {
+                try {
+                    while (isActive && biasingRefreshPending && mode == Mode.COMMAND && !paused) {
+                        biasingRefreshPending = false
+                        val snapshot = composeBiasingStrings()
+                        if (isActive && mode == Mode.COMMAND && !paused) {
+                            activeBiasing = snapshot.biasing
+                            activeScreenLabels = snapshot.screen
+                            activeContactNames = snapshot.contacts
+                            activeAppNames = snapshot.apps
+                            logSttConfig(snapshot)
+                        }
+                    }
+                } finally {
+                    biasingRefreshRunning.set(false)
+                    if (isActive && biasingRefreshPending && mode == Mode.COMMAND && !paused) {
+                        refreshBiasingAsync()
+                    }
+                }
+            }
+        }.isSuccess
+        if (!launched) biasingRefreshRunning.set(false)
     }
 
     internal fun systemCommandIntent(
@@ -447,11 +496,15 @@ class VoiceEngine internal constructor(
         return intent
     }
 
-    private fun logSttConfig() {
+    private fun logSttConfig(snapshot: BiasingSnapshot? = null) {
+        val biasingSize = snapshot?.biasing?.size ?: activeBiasing.size
+        val screenSize = snapshot?.screen?.size ?: activeScreenLabels.size
+        val contactSize = snapshot?.contacts?.size ?: activeContactNames.size
+        val appSize = snapshot?.apps?.size ?: activeAppNames.size
         Log.i(
             "PixelDriveVoice",
-            "System STT config locale=$effectiveLocale maxResults=5 biasing=${activeBiasing.size} " +
-                "(screen=${activeScreenLabels.size} contacts=${activeContactNames.size} apps=${activeAppNames.size}) " +
+            "System STT config locale=$effectiveLocale maxResults=5 biasing=$biasingSize " +
+                "(screen=$screenSize contacts=$contactSize apps=$appSize) " +
                 "offline=true endpointMs=500",
         )
     }
@@ -460,8 +513,7 @@ class VoiceEngine internal constructor(
         if (loopGeneration != generation || mode != Mode.COMMAND || paused) return
         stopSystemRecognizer()
         val token = ++listenerToken
-        activeBiasing = composeBiasingStrings()
-        logSttConfig()
+        refreshBiasingAsync()
         val recognizer = try {
             recognizerFactory(context)
         } catch (t: Throwable) {
@@ -846,38 +898,66 @@ class VoiceEngine internal constructor(
         return if (locale.country.isNotBlank()) "$language-${locale.country}" else language
     }
 
-    /** Pauses microphone capture while an action executes; keeps the command session alive. */
+    /** Pauses microphone capture while an action executes; keeps the command session and recognizer alive. */
     fun pauseCommandCapture() {
         if (mode != Mode.COMMAND) return
+        val wasPaused = paused
         paused = true
+        biasingRefreshPending = false
         cancelPartialCommit()
+        cancelFastPartialCommit()
         stopCommandPipe()
         abandonCommandAudioFocus()
         commAudio.release(commandAudioOwner)
-        systemRestart?.let { main.removeCallbacks(it) }
+        val pauseToken = ++listenerToken
+        val pendingRestart = systemRestart
         systemRestart = null
         val rec = systemRecognizer
-        systemRecognizer = null
-        listenerToken++
-        if (rec != null) {
+        if (main.isMainThread()) {
+            pendingRestart?.let { main.removeCallbacks(it) }
+            if (rec != null && !wasPaused) {
+                cancelOrDestroyRecognizer(rec)
+            }
+        } else {
             main.post {
-                runCatching { rec.cancel() }
-                runCatching { rec.destroy() }
+                pendingRestart?.let { main.removeCallbacks(it) }
+                if (rec != null && !wasPaused && systemRecognizer === rec && listenerToken == pauseToken) {
+                    cancelOrDestroyRecognizer(rec)
+                }
             }
         }
     }
 
-    /** Immediately resumes listening after a paused action with a fresh recognizer. */
+    private fun cancelOrDestroyRecognizer(rec: VoiceRecognizer) {
+        runCatching { rec.cancel() }.onFailure {
+            Log.w("PixelDriveVoice", "System STT cancel failed; dropping recognizer: ${it.javaClass.simpleName}")
+            if (systemRecognizer === rec) systemRecognizer = null
+            runCatching { rec.destroy() }
+        }
+    }
+
+    /** Immediately resumes listening after a paused action, reusing the bound recognizer when available. */
     fun resumeCommandCapture(): Boolean {
         if (mode != Mode.COMMAND) return false
+        val wasPaused = paused
         paused = false
         commAudio.acquire(commandAudioOwner)
         val generation = loopGeneration
+        refreshBiasingAsync()
         main.post {
             if (loopGeneration != generation || mode != Mode.COMMAND || paused) return@post
-            activeBiasing = composeBiasingStrings()
-            logSttConfig()
             callback.onStatus("Listening...")
+            val existing = systemRecognizer
+            if (existing != null) {
+                if (!wasPaused) cancelOrDestroyRecognizer(existing)
+                val reusable = systemRecognizer
+                if (reusable != null) {
+                    stopCommandPipe()
+                    val nextToken = ++listenerToken
+                    beginSystemListening(reusable, generation, nextToken)
+                    return@post
+                }
+            }
             startSystemCommandCapture(generation)
         }
         return true
@@ -907,8 +987,7 @@ class VoiceEngine internal constructor(
                 startSystemCommandCapture(generation)
                 return@Runnable
             }
-            activeBiasing = composeBiasingStrings()
-            logSttConfig()
+            refreshBiasingAsync()
             // Reuse the bound recognizer: destroying and recreating it on every
             // restart can make the recognition service report ERROR_SERVER_DISCONNECTED.
             stopCommandPipe()
@@ -999,6 +1078,7 @@ class VoiceEngine internal constructor(
 
     private fun stopLoop() {
         ++loopGeneration
+        biasingRefreshPending = false
         cancelFastPartialCommit()
         cancelSpeakerBleedMuteCheck()
         restoreMusicAndMediaAfterCommand()
@@ -1114,7 +1194,7 @@ class VoiceEngine internal constructor(
             }.onFailure {
                 Log.w("PixelDriveVoice", "Command STT pipe non-blocking mode failed: ${it.javaClass.simpleName}")
             }
-            val buffer = ByteArray(3200)
+            val buffer = ByteArray(PIPE_READ_CHUNK_BYTES)
             while (kotlinx.coroutines.currentCoroutineContext().isActive && pipe.active) {
                 val n = rec.read(buffer, 0, buffer.size)
                 if (n <= 0) break
@@ -1128,8 +1208,9 @@ class VoiceEngine internal constructor(
                         if (written <= 0) break
                         offset += written
                     } catch (e: ErrnoException) {
+                        if (e.errno == OsConstants.EINTR) continue
                         if (e.errno == OsConstants.EAGAIN) {
-                            delay(5)
+                            delay(PIPE_WRITE_RETRY_MS)
                             continue
                         }
                         throw e
@@ -1155,8 +1236,14 @@ class VoiceEngine internal constructor(
             }
             val rec = recorder
             if (rec != null) {
-                runCatching { rec.stop() }
-                runCatching { rec.release() }
+                synchronized(pipe.recorderLock) {
+                    pipe.recorderReleased = true
+                    if (!pipe.recorderStopped) {
+                        pipe.recorderStopped = true
+                        runCatching { rec.stop() }
+                    }
+                    runCatching { rec.release() }
+                }
             }
             releaseAudioEffects(effects)
             runCatching { pipe.write.close() }
@@ -1181,21 +1268,38 @@ class VoiceEngine internal constructor(
         }
     }
 
-    /** Stops capture and signals shutdown; the IO writer's finally owns all cleanup. */
+    private fun stopPipeRecorder(pipe: CommandPipeSession, rec: AudioRecord) {
+        synchronized(pipe.recorderLock) {
+            if (pipe.recorderReleased || pipe.recorderStopped) return
+            pipe.recorderStopped = true
+            runCatching { rec.stop() }
+        }
+    }
+
+    /** Stops capture and signals shutdown off Main; the IO writer's finally owns release/close. */
     internal fun stopCommandPipe() {
         val pipe = commandPipe
-        usingAudioSourcePipe = false
         if (pipe != null) {
             val rec: AudioRecord? = synchronized(pipe) {
-                commandPipe = null
+                if (commandPipe === pipe) {
+                    commandPipe = null
+                    usingAudioSourcePipe = false
+                }
                 val shouldStop = pipe.active
                 pipe.stopRequested = true
                 pipe.active = false
                 if (shouldStop) pipe.recorder else null
             }
-            if (rec != null) runCatching { rec.stop() }
             pipe.job?.cancel()
+            if (rec != null) {
+                if (main.isMainThread()) {
+                    scope.launch(Dispatchers.IO) { stopPipeRecorder(pipe, rec) }
+                } else {
+                    stopPipeRecorder(pipe, rec)
+                }
+            }
         } else {
+            usingAudioSourcePipe = false
             commandPipe = null
         }
     }
@@ -1404,6 +1508,8 @@ class VoiceEngine internal constructor(
 
     companion object {
         const val SAMPLE_RATE = 16000
+        private const val PIPE_READ_CHUNK_BYTES = SAMPLE_RATE * 2 / 50 // 640 B = 20 ms at 16 kHz PCM16 mono
+        private const val PIPE_WRITE_RETRY_MS = 5L
         private const val KWS_DIR = "models/kws/"
         private const val KWS_ENCODER = KWS_DIR + "encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx"
         private const val KWS_DECODER = KWS_DIR + "decoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx"
@@ -1421,7 +1527,7 @@ class VoiceEngine internal constructor(
  */
 object SttPartialResultPolicy {
     const val FINAL_RESULT_EXTRA = "final_result"
-    const val END_OF_SPEECH_FALLBACK_MS = 450L
+    const val END_OF_SPEECH_FALLBACK_MS = 300L
 
     fun isFinalPartial(usingPipe: Boolean, finalFlag: Boolean): Boolean = usingPipe && finalFlag
 
@@ -1568,6 +1674,8 @@ object MediaSpeechGuard {
         """^(?:hey\s+pixel|okay\s+pixel|ok\s+pixel|pixel)\b[\s,:\-]*(.*)$""",
         RegexOption.IGNORE_CASE,
     )
+    private val nonAlnumSpaceRegex = Regex("[^a-z0-9\\s]")
+    private val whitespaceRegex = Regex("\\s+")
     private val fillerFragments = setOf("uh", "um", "umm", "er", "ah", "hmm", "hm", "oh", "eh", "mm")
     private val pendingReplies = setOf("yes", "no", "cancel", "stop")
     private val explicitClose = setOf("stop assistant", "close assistant")
@@ -1588,8 +1696,8 @@ object MediaSpeechGuard {
 
     /** Rejects empty, punctuation-only, or 0-word ambient noise fragments before routing. */
     fun isValidUtterance(raw: String): Boolean {
-        val cleaned = raw.lowercase(Locale.ROOT).replace(Regex("[^a-z0-9\\s]"), " ")
-            .replace(Regex("\\s+"), " ").trim()
+        val cleaned = raw.lowercase(Locale.ROOT).replace(nonAlnumSpaceRegex, " ")
+            .replace(whitespaceRegex, " ").trim()
         if (cleaned.isEmpty()) return false
         val words = cleaned.split(' ').filter { it.isNotEmpty() }
         if (words.isEmpty()) return false
@@ -1640,10 +1748,11 @@ object MediaSpeechGuard {
 /** Pure biasing composition: screen labels first, then contacts, then installed apps. */
 object SttBiasing {
     const val MAX_STRINGS = 150
+    private val whitespaceRegex = Regex("\\s+")
 
     internal fun clean(labels: List<String>, limit: Int): List<String> = labels
         .mapNotNull { raw ->
-            raw.replace(Regex("\\s+"), " ").trim().take(48).takeIf { it.isNotEmpty() }
+            raw.replace(whitespaceRegex, " ").trim().take(48).takeIf { it.isNotEmpty() }
         }
         .distinctBy { it.lowercase(Locale.ROOT) }
         .take(limit)
@@ -1667,10 +1776,13 @@ object SttBiasing {
  * contacts and installed app names so accent variants pick the expected command words.
  */
 object TranscriptReranker {
+    private val combiningMarksRegex = Regex("\\p{Mn}+")
+    private val nonAlnumRegex = Regex("[^a-z0-9]+")
+
     private fun normalize(text: String): String =
         Normalizer.normalize(text.lowercase(Locale.ROOT), Normalizer.Form.NFD)
-            .replace(Regex("\\p{Mn}+"), "")
-            .replace(Regex("[^a-z0-9]+"), " ")
+            .replace(combiningMarksRegex, "")
+            .replace(nonAlnumRegex, " ")
             .trim()
 
     fun rerank(candidates: List<String>, biasing: List<String>): String {
@@ -1786,6 +1898,33 @@ object AmbientChatterGate {
         """^(?:(?:and\s+)?(?:this|that)\s+one\s+(?:as\s+well|too|also)|same\s+thing|do\s+(?:it|that)\s+again|repeat\s+(?:it|that))$""",
         RegexOption.IGNORE_CASE,
     )
+    private val nonWordRegex = Regex("[^a-z0-9'\\s-]")
+    private val whitespaceRegex = Regex("\\s+")
+    private val unconditionalQuestionStarters = setOf(
+        "can", "could", "would", "what", "what's", "whats", "where", "who", "how", "which", "when", "why",
+    )
+
+    private fun isWordChar(c: Char): Boolean =
+        (c in 'a'..'z') || (c in 'A'..'Z') || (c in '0'..'9') || c == '_'
+
+    private fun containsWordBounded(haystack: String, needle: String): Boolean {
+        if (needle.isEmpty() || needle.length > haystack.length) return false
+        val firstIsWord = isWordChar(needle[0])
+        val lastIsWord = isWordChar(needle[needle.length - 1])
+        var fromIndex = 0
+        while (fromIndex <= haystack.length - needle.length) {
+            val idx = haystack.indexOf(needle, fromIndex)
+            if (idx < 0) return false
+            val leftPrevIsWord = idx > 0 && isWordChar(haystack[idx - 1])
+            val rightEnd = idx + needle.length
+            val rightNextIsWord = rightEnd < haystack.length && isWordChar(haystack[rightEnd])
+            if ((leftPrevIsWord != firstIsWord) && (lastIsWord != rightNextIsWord)) {
+                return true
+            }
+            fromIndex = idx + 1
+        }
+        return false
+    }
 
     fun isLikelyChatter(
         raw: String,
@@ -1793,8 +1932,8 @@ object AmbientChatterGate {
         screenLabels: List<String> = emptyList(),
     ): Boolean {
         val cleaned = raw.trim().lowercase(Locale.ROOT)
-            .replace(Regex("[^a-z0-9'\\s-]"), " ")
-            .replace(Regex("\\s+"), " ")
+            .replace(nonWordRegex, " ")
+            .replace(whitespaceRegex, " ")
             .trim()
         if (cleaned.isEmpty()) return true
         if (wakePrefix.containsMatchIn(cleaned)) return false
@@ -1806,7 +1945,7 @@ object AmbientChatterGate {
         // Questions and polite requests pass immediately.
         if (words[0] in questionStarter && (cleaned.contains("battery") || cleaned.contains("charging") ||
                 cleaned.contains("version") || cleaned.contains("screen") || cleaned.contains("capital") ||
-                words[0] in setOf("can", "could", "would", "what", "what's", "whats", "where", "who", "how", "which", "when", "why") ||
+                words[0] in unconditionalQuestionStarters ||
                 raw.trim().endsWith("?"))
         ) {
             return false
@@ -1825,11 +1964,11 @@ object AmbientChatterGate {
         // Allow utterances explicitly naming an installed app or visible UI target.
         for (label in installedAppLabels) {
             val norm = label.lowercase(Locale.ROOT).trim()
-            if (norm.length >= 3 && Regex("""\b${Regex.escape(norm)}\b""").containsMatchIn(cleaned)) return false
+            if (norm.length >= 3 && containsWordBounded(cleaned, norm)) return false
         }
         for (label in screenLabels) {
             val norm = label.lowercase(Locale.ROOT).trim()
-            if (norm.length >= 4 && Regex("""\b${Regex.escape(norm)}\b""").containsMatchIn(cleaned)) return false
+            if (norm.length >= 4 && containsWordBounded(cleaned, norm)) return false
         }
         return true
     }
@@ -1842,6 +1981,8 @@ object AmbientChatterGate {
 object FastPartialCommitPolicy {
     const val STABLE_MS = 400L
 
+    private val stripPunctuationRegex = Regex("[.!?,'\"]+")
+    private val whitespaceRegex = Regex("\\s+")
     private val eligibleCommands = setOf(
         "scroll down",
         "scroll up",
@@ -1855,8 +1996,8 @@ object FastPartialCommitPolicy {
     )
 
     fun normalize(raw: String): String = raw.lowercase(Locale.ROOT)
-        .replace(Regex("[.!?,'\"]+"), "")
-        .replace(Regex("\\s+"), " ")
+        .replace(stripPunctuationRegex, "")
+        .replace(whitespaceRegex, " ")
         .trim()
 
     fun isEligible(raw: String): Boolean = normalize(raw) in eligibleCommands

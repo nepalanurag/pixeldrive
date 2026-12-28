@@ -1,6 +1,7 @@
 #include "pixeldrive_core.h"
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -93,6 +94,8 @@ void downscale_rgba_to_scaled_and_luma(
     int gray_w,
     int gray_h) {
     if (!src_rgba || !dst_rgba || src_w <= 0 || src_h <= 0 || dst_w <= 0 || dst_h <= 0) return;
+    if (src_w > INT_MAX / 4 || dst_w > INT_MAX / 4) return;
+    if (src_stride < src_w * 4 || dst_stride < dst_w * 4) return;
 
     if (src_w == dst_w && src_h == dst_h) {
         if (dst_rgba != src_rgba) {
@@ -110,10 +113,18 @@ void downscale_rgba_to_scaled_and_luma(
         return;
     }
 
-    // Precompute horizontal source indices and 8-bit fractional weights for bilinear resize.
-    std::vector<int> sx0(static_cast<size_t>(dst_w));
-    std::vector<int> sx1(static_cast<size_t>(dst_w));
-    std::vector<int> fx(static_cast<size_t>(dst_w));
+    // Precompute horizontal source indices and 8-bit fractional weights in one buffer.
+    constexpr int kStackW = 512;
+    int stack_table[kStackW * 3];
+    std::vector<int> heap_table;
+    int* table = stack_table;
+    if (dst_w > kStackW) {
+        heap_table.resize(static_cast<size_t>(dst_w) * 3u);
+        table = heap_table.data();
+    }
+    int* sx0 = table;
+    int* sx1 = table + dst_w;
+    int* fx = sx1 + dst_w;
     const float scale_x = (dst_w == 1) ? 0.0f : static_cast<float>(src_w - 1) / static_cast<float>(dst_w - 1);
     const float scale_y = (dst_h == 1) ? 0.0f : static_cast<float>(src_h - 1) / static_cast<float>(dst_h - 1);
 

@@ -336,7 +336,153 @@ static void test_strided_rgba_and_switch_asymmetry() {
     std::vector<uint8_t> cropped(cw * ch * 4, 0);
     crop_strided_rgba(on_buf.data(), w, h, stride, 18, 4, 30, 10, cropped.data(), cw * 4);
     assert(cropped[0] == 230 && cropped[1] == 230 && cropped[2] == 230 && cropped[3] == 255);
-    std::cout << "[PASS] strided RGBA NEON diff, crop & switch asymmetry flip\n";
+
+    // Defensive stride guard: undersized stride must safely no-op without writing dst.
+    std::vector<uint8_t> untouched(4 * 4 * 4, 0xAB);
+    std::vector<uint8_t> gray_guard(kLumaSize, 0xCD);
+    downscale_rgba_to_scaled_and_luma(on_buf.data(), w, h, w * 2, untouched.data(), 4, 4, 16, gray_guard.data(), kLumaW, kLumaH);
+    assert(untouched[0] == 0xAB && gray_guard[0] == 0xCD);
+    std::cout << "[PASS] strided RGBA NEON diff, crop, switch asymmetry flip & stride guards\n";
+}
+
+static uint64_t ref_fnv1a64(const std::string& s) {
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char b : s) {
+        h ^= static_cast<uint64_t>(b);
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static void test_chrome_fingerprint() {
+    std::vector<ChromeNodeInput> nodes = {
+        {"TextView", "com.app:id/header_title", "Messages 12+", 40, 60, 440, 120, false, false, "android.widget.TextView", false},
+        {"Button", "com.app/tab_new", "New 3 Unread", 40, 880, 260, 960, false, true, "android.widget.Button", false},
+        {"RecyclerView", "com.app:id/feed", "Scrollable Feed", 0, 100, 1000, 900, false, false, "androidx.recyclerview.widget.RecyclerView", false},
+        {"TextView", "com.app:id/mid_item", "Middle content", 40, 400, 960, 520, false, false, "android.widget.TextView", false},
+        {"Button", "com.app:id/ime", "Key A", 10, 900, 100, 980, false, false, "android.widget.Button", true},
+    };
+    // Node 0: center=(240,90) -> q=(240,80), label="messages"
+    // Node 1: center=(150,920) -> q=(144,912), label="" (New, 3, Unread stripped)
+    // Nodes 2 (RecyclerView), 3 (middle band), 4 (transient) excluded.
+    const std::string t0 = "textview|header_title|messages|240|80|0";
+    const std::string t1 = "button|tab_new||144|912|1";
+    const std::string expected_in = "com.app|" + t1 + ";" + t0; // sorted lexicographically ('b' < 't')
+    assert(chrome_fingerprint_fnv1a("  Com.App ", nodes) == ref_fnv1a64(expected_in));
+
+    // Order independence & badge-count invariance.
+    std::vector<ChromeNodeInput> reordered = {nodes[1], nodes[0]};
+    reordered[0].label = "new 99+ unread";
+    reordered[1].label = "Messages 4";
+    assert(chrome_fingerprint_fnv1a("com.app", nodes) == chrome_fingerprint_fnv1a("com.app", reordered));
+
+    // Edge cases: word-boundary preservation for "12+abc", "v2", "unread_count", "newspaper".
+    std::vector<ChromeNodeInput> boundary = {
+        {"Text", "", "v2 unread_count newspaper 12+abc", 0, 0, 100, 100, false, false, "", false},
+    };
+    const uint64_t expected_b = ref_fnv1a64("p|text||v2 unread_count newspaper +abc|48|48|0");
+    assert(chrome_fingerprint_fnv1a("p", boundary) == expected_b);
+
+    // Trailing ":id/" falls through cleanly.
+    std::vector<ChromeNodeInput> empty_tail = {
+        {"Tab", "pkg:id/", "Home", 0, 0, 32, 32, false, false, "", false},
+    };
+    assert(chrome_fingerprint_fnv1a("p", empty_tail) == ref_fnv1a64("p|tab|pkg:id/|home|16|16|0"));
+    std::cout << "[PASS] chrome_fingerprint_fnv1a exact parity\n";
+}
+
+static void test_resolve_app_match() {
+    std::vector<AppCandidateInput> apps = {
+        {"Settings", "com.android.settings", {"settings app"}, false},
+        {"Maps", "com.google.android.apps.maps", {"navigation", "map"}, false},
+        {"WhatsApp", "com.whatsapp", {"whats app"}, false},
+        {"Twitter", "com.twitter.android", {"x", "tweet"}, false},
+        {"Bank App", "com.example.bank", {"banking"}, true},
+        {"Camera", "com.google.android.GoogleCamera", {"cam"}, false},
+        {"MyFiles", "com.sec.android.myFilesPro", {}, false},
+    };
+
+    // Step 1: exact label / alias / package.
+    auto r = resolve_app_match("open the WhatsApp app", apps);
+    assert(r.index == 2 && r.kind == 1 && r.score == 1.0f);
+
+    // Denied app must never match.
+    assert(resolve_app_match("Bank App", apps).index == -1);
+    assert(resolve_app_match("com.example.bank", apps).index == -1);
+
+    // Step 1b: vendor prefix stripped ("Google Maps" -> Maps, 0.98).
+    r = resolve_app_match("Google Maps", apps);
+    assert(r.index == 1 && r.kind == 1 && std::fabs(r.score - 0.98f) < 1e-4f);
+
+    // Step 1c: distinctive package token.
+    r = resolve_app_match("twitter", apps);
+    assert(r.index == 3 && r.kind == 1 && r.score == 1.0f);
+    std::vector<AppCandidateInput> tok_only = {
+        {"Social", "com.spotify.music", {}, false},
+    };
+    r = resolve_app_match("spotify", tok_only);
+    assert(r.index == 0 && r.kind == 1 && std::fabs(r.score - 0.96f) < 1e-4f);
+
+    // Step 2: camelCase package words + prefix/fuzzy bounded Levenshtein.
+    r = resolve_app_match("my files pro", apps);
+    assert(r.index == 6 && r.kind == 1);
+    r = resolve_app_match("whatsap", apps); // edit dist 1 / 8 = 0.875 >= 0.80
+    assert(r.index == 2 && r.kind == 2 && r.score >= 0.85f);
+    r = resolve_app_match("setings", apps); // edit dist 1 / 8 = 0.875 >= 0.80
+    assert(r.index == 0 && r.kind == 2 && r.score >= 0.85f);
+    r = resolve_app_match("zzzzqqqqq", apps);
+    assert(r.index == -1 && r.kind == 0);
+    std::cout << "[PASS] resolve_app_match exact & bounded fuzzy parity\n";
+}
+
+static void test_sanitize_inline_utf8() {
+    // 3-byte UTF-8 bullet '•' (E2 80 A2) must NOT be split at max_chars=4.
+    const std::string bullet = "abc\xE2\x80\xA2" "def";
+    assert(sanitize_inline(bullet, 4) == "abc");
+    assert(sanitize_inline(bullet, 5) == "abc");
+    assert(sanitize_inline(bullet, 6) == "abc\xE2\x80\xA2");
+    // 4-byte emoji 🔥 (F0 9F 94 A5) must NOT be split at max_chars=5.
+    const std::string emoji = "hi\xF0\x9F\x94\xA5!";
+    assert(sanitize_inline(emoji, 5) == "hi");
+    assert(sanitize_inline(emoji, 6) == "hi\xF0\x9F\x94\xA5");
+    // Control chars collapse to single space and trim.
+    assert(sanitize_inline("  a\t\nb\x7F c  ", 32) == "a b c");
+    std::cout << "[PASS] sanitize_inline UTF-8 boundary safety\n";
+}
+
+static void test_bpe_edge_cases() {
+    // Exercise lstrip mask token, unknown-byte unk_id_ fallback, and n > 64 heap path in encode_piece.
+    const std::vector<std::string> vocab = {
+        "<pad>", "<eos>", "<bos>", "<unk>", "<mask>",
+        "\xE2\x96\x81", // 5: "▁"
+        "a",            // 6
+        "aa",           // 7 (merge 6+6 -> 7)
+        "\xE2\x96\x81" "a", // 8 (merge 5+6 -> 8)
+    };
+    std::vector<uint8_t> blob;
+    blob.insert(blob.end(), {'L', 'T', 'O', 'K'});
+    push_u32_le(blob, 1u);
+    push_u32_le(blob, static_cast<uint32_t>(vocab.size()));
+    push_u32_le(blob, 2u);
+    push_i32_le(blob, 0); push_i32_le(blob, 1); push_i32_le(blob, 2); push_i32_le(blob, 4);
+    for (const auto& t : vocab) {
+        push_u16_le(blob, static_cast<uint16_t>(t.size()));
+        blob.insert(blob.end(), t.begin(), t.end());
+    }
+    push_u32_le(blob, 6u); push_u32_le(blob, 6u); push_u32_le(blob, 7u); // rank 0: a+a -> aa
+    push_u32_le(blob, 5u); push_u32_le(blob, 6u); push_u32_le(blob, 8u); // rank 1: ▁+a -> ▁a
+
+    BpeTokenizer tok;
+    assert(tok.load_from_bytes(blob.data(), blob.size()));
+    // lstrip on <mask> trims trailing whitespace before <mask>.
+    assert((tok.encode("a   <mask>") == std::vector<int32_t>{8, 4}));
+    // Unknown byte without <0xXX> falls back to cached unk_id_ (3).
+    assert((tok.encode("z") == std::vector<int32_t>{5, 3}));
+    // Long piece (>64 chars) exercises heap fallback branch cleanly.
+    const std::string long_a(80, 'a');
+    const auto got = tok.encode(long_a);
+    assert(got.size() == 41 && got[0] == 5 && got[1] == 7 && got[40] == 7);
+    std::cout << "[PASS] bpe_tokenizer edge cases (lstrip, unk_id, >64 heap path)\n";
 }
 
 int main() {
@@ -344,8 +490,12 @@ int main() {
     test_strided_rgba_and_switch_asymmetry();
     test_ui_ranker_and_flat_clustering();
     test_screen_diff_and_hash();
+    test_chrome_fingerprint();
     test_text_matcher();
+    test_resolve_app_match();
+    test_sanitize_inline_utf8();
     test_bpe_tokenizer();
+    test_bpe_edge_cases();
     std::cout << "ALL C++20 CORE TESTS PASSED\n";
     return 0;
 }

@@ -192,6 +192,7 @@ class LiteRtVisionEngine(private val context: Context) : AutoCloseable {
         maxTokens: Int = DEFAULT_MAX_OUTPUT_TOKENS,
         snapshot: UiSnapshot? = null,
         forceMaxEdge: Int = 0,
+        ownsScreenshot: Boolean = false,
     ): String? {
         val file = modelFile() ?: return null
         abortRequested = false
@@ -217,7 +218,7 @@ class LiteRtVisionEngine(private val context: Context) : AutoCloseable {
                     customMaxImageEdge > 0 -> customMaxImageEdge
                     else -> defaultEdge
                 }).coerceIn(MIN_IMAGE_EDGE, MAX_IMAGE_EDGE)
-                val imageBytes = screenshot?.let { prepareImageJpeg(it, marks, edge) }
+                val imageBytes = screenshot?.let { prepareImageJpeg(it, marks, edge, ownsBitmap = ownsScreenshot) }
                 val (rawStaticSystem, rawDynamicTurn) = splitPromptForCache(prompt)
                 val staticSystem = NpuAgentPrompt.sanitizeForModel(rawStaticSystem)
                 val dynamicTurn = NpuAgentPrompt.sanitizeForModel(rawDynamicTurn)
@@ -454,6 +455,7 @@ class LiteRtVisionEngine(private val context: Context) : AutoCloseable {
                 val conv = e.createConversation(
                     ConversationConfig(
                         systemInstruction = Contents.of(Content.Text(sys)),
+                        prefillPrefaceOnInit = true,
                         enableResponseFormat = true,
                         maxOutputToken = DEFAULT_MAX_OUTPUT_TOKENS,
                         thinkingConfig = ThinkingConfig(enableThinking = false),
@@ -495,8 +497,14 @@ class LiteRtVisionEngine(private val context: Context) : AutoCloseable {
      * Scales once to [maxEdge] (no-op when already <= [maxEdge]), then draws
      * Set-of-Marks badges at the final resolution so badges stay sharp and we
      * avoid redundant downscaling or extra full-size bitmap copies.
+     * Mutates [bitmap] in place only when [ownsBitmap] is true (and it is mutable ARGB_8888).
      */
-    private fun prepareImageJpeg(bitmap: Bitmap, marks: List<UiNode>, maxEdge: Int): ByteArray {
+    private fun prepareImageJpeg(
+        bitmap: Bitmap,
+        marks: List<UiNode>,
+        maxEdge: Int,
+        ownsBitmap: Boolean = false,
+    ): ByteArray {
         val longEdge = maxOf(bitmap.width, bitmap.height)
         val scaled = if (longEdge > maxEdge) {
             val s = maxEdge.toFloat() / longEdge
@@ -510,11 +518,13 @@ class LiteRtVisionEngine(private val context: Context) : AutoCloseable {
         var drawn: Bitmap? = null
         try {
             val target = if (marks.isNotEmpty()) {
-                val mutateInPlace = scaled !== bitmap && scaled.isMutable && scaled.config == Bitmap.Config.ARGB_8888
+                val mutateInPlace = (ownsBitmap || scaled !== bitmap) &&
+                    scaled.isMutable &&
+                    scaled.config == Bitmap.Config.ARGB_8888
                 drawn = runCatching { SetOfMarks.drawBadges(scaled, marks, mutateInPlace = mutateInPlace) }.getOrNull()
                 drawn ?: scaled
             } else scaled
-            val out = ByteArrayOutputStream()
+            val out = ByteArrayOutputStream(JPEG_BUFFER_INITIAL_BYTES)
             target.compress(Bitmap.CompressFormat.JPEG, 86, out)
             return out.toByteArray()
         } finally {
@@ -534,6 +544,7 @@ class LiteRtVisionEngine(private val context: Context) : AutoCloseable {
         const val MAX_IMAGE_EDGE = 1024
         const val DEFAULT_MAX_OUTPUT_TOKENS = 192
         const val NEAREST_NODE_SNAP_DIST = 35
+        private const val JPEG_BUFFER_INITIAL_BYTES = 65536
 
         /** Optional override for Pixel 11 benchmarking (0 = auto: 640 SoM / 768 raw). */
         @Volatile var customMaxImageEdge: Int = 0
@@ -1199,12 +1210,12 @@ internal object SetOfMarks {
     }
 
     fun drawBadges(bitmap: Bitmap, marks: List<UiNode>, mutateInPlace: Boolean = false): Bitmap {
+        if (marks.isEmpty()) return bitmap
         val copy = if (mutateInPlace && bitmap.isMutable && bitmap.config == Bitmap.Config.ARGB_8888) {
             bitmap
         } else {
             bitmap.copy(Bitmap.Config.ARGB_8888, true) ?: return bitmap
         }
-        if (marks.isEmpty()) return copy
         val canvas = Canvas(copy)
         val width = copy.width.toFloat()
         val height = copy.height.toFloat()

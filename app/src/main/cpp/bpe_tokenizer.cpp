@@ -111,11 +111,12 @@ bool BpeTokenizer::load(const std::string& path) {
 
 bool BpeTokenizer::load_from_bytes(const uint8_t* data, size_t size) {
     loaded_ = false;
+    unk_id_ = -1;
     id_to_tok_.clear();
     tok_to_id_.clear();
     merges_.clear();
     added_tokens_.clear();
-    added_by_first_.clear();
+    for (auto& bucket : added_by_first_) bucket.clear();
     std::fill(std::begin(byte_token_ids_), std::end(byte_token_ids_), -1);
 
     if (!data || size < kHeaderSize) return false;
@@ -167,18 +168,21 @@ bool BpeTokenizer::load_from_bytes(const uint8_t* data, size_t size) {
     char hex_buf[8];
     for (int b = 0; b < 256; ++b) {
         std::snprintf(hex_buf, sizeof(hex_buf), "<0x%02X>", b);
-        auto it = tok_to_id_.find(hex_buf);
+        auto it = tok_to_id_.find(std::string_view(hex_buf, 6));
         if (it != tok_to_id_.end()) {
             byte_token_ids_[b] = it->second;
         }
     }
     if (byte_token_ids_[0x09] < 0) {
-        auto tab_it = tok_to_id_.find("\t");
+        auto tab_it = tok_to_id_.find(std::string_view("\t", 1));
         if (tab_it != tok_to_id_.end()) {
             byte_token_ids_[0x09] = tab_it->second;
         } else if (vocab_size > 226u) {
             byte_token_ids_[0x09] = 226;
         }
+    }
+    if (auto unk_it = tok_to_id_.find(std::string_view("<unk>", 5)); unk_it != tok_to_id_.end()) {
+        unk_id_ = unk_it->second;
     }
 
     // Collect added/special tokens (0..216 including '\n'=108, and 255968..255999) for verbatim split.
@@ -218,11 +222,11 @@ std::vector<int32_t> BpeTokenizer::encode(std::string_view text) const {
     size_t pos = 0;
     while (pos < text.size()) {
         const uint8_t b = static_cast<uint8_t>(text[pos]);
-        auto bucket_it = added_by_first_.find(b);
+        const auto& bucket = added_by_first_[b];
         const AddedToken* matched = nullptr;
-        if (bucket_it != added_by_first_.end()) {
+        if (!bucket.empty()) {
             const std::string_view rem = text.substr(pos);
-            for (size_t idx : bucket_it->second) {
+            for (size_t idx : bucket) {
                 const AddedToken& cand = added_tokens_[idx];
                 if (rem.size() >= cand.text.size() &&
                     std::memcmp(rem.data(), cand.text.data(), cand.text.size()) == 0) {
@@ -299,10 +303,9 @@ void BpeTokenizer::encode_piece(std::string_view piece, std::vector<int32_t>& ou
     ids.reserve(piece.size());
 
     size_t pos = 0;
-    std::string key;
     while (pos < piece.size()) {
         const size_t clen = utf8_char_len(piece.data(), piece.size(), pos);
-        key.assign(piece.data() + pos, clen);
+        const std::string_view key(piece.data() + pos, clen);
         auto it = tok_to_id_.find(key);
         if (it != tok_to_id_.end()) {
             ids.push_back(it->second);
@@ -312,9 +315,8 @@ void BpeTokenizer::encode_piece(std::string_view piece, std::vector<int32_t>& ou
                 const int32_t btid = byte_token_ids_[byte];
                 if (btid >= 0) {
                     ids.push_back(btid);
-                } else {
-                    auto unk_it = tok_to_id_.find("<unk>");
-                    if (unk_it != tok_to_id_.end()) ids.push_back(unk_it->second);
+                } else if (unk_id_ >= 0) {
+                    ids.push_back(unk_id_);
                 }
             }
         }
@@ -328,14 +330,35 @@ void BpeTokenizer::encode_piece(std::string_view piece, std::vector<int32_t>& ou
     }
 
     // Priority-queue BPE merge loop matching exact Hugging Face rank order.
-    std::vector<int> prev(static_cast<size_t>(n));
-    std::vector<int> next(static_cast<size_t>(n));
-    std::vector<uint8_t> alive(static_cast<size_t>(n), 1);
-    std::priority_queue<HeapItem, std::vector<HeapItem>, std::greater<HeapItem>> pq;
+    constexpr int kStackN = 64;
+    int stack_prev[kStackN];
+    int stack_next[kStackN];
+    uint8_t stack_alive[kStackN];
+    std::vector<int> heap_prev;
+    std::vector<int> heap_next;
+    std::vector<uint8_t> heap_alive;
+    int* prev = stack_prev;
+    int* next = stack_next;
+    uint8_t* alive = stack_alive;
+    if (n > kStackN) {
+        heap_prev.resize(static_cast<size_t>(n));
+        heap_next.resize(static_cast<size_t>(n));
+        heap_alive.resize(static_cast<size_t>(n), 1);
+        prev = heap_prev.data();
+        next = heap_next.data();
+        alive = heap_alive.data();
+    } else {
+        std::fill_n(alive, n, static_cast<uint8_t>(1));
+    }
+
+    std::vector<HeapItem> pq_buf;
+    pq_buf.reserve(static_cast<size_t>(n));
+    std::priority_queue<HeapItem, std::vector<HeapItem>, std::greater<HeapItem>> pq(
+        std::greater<HeapItem>{}, std::move(pq_buf));
 
     for (int i = 0; i < n; ++i) {
-        prev[static_cast<size_t>(i)] = i - 1;
-        next[static_cast<size_t>(i)] = i + 1;
+        prev[i] = i - 1;
+        next[i] = i + 1;
     }
     for (int i = 0; i + 1 < n; ++i) {
         auto it = merges_.find(pack_pair(static_cast<uint32_t>(ids[static_cast<size_t>(i)]),
@@ -350,16 +373,16 @@ void BpeTokenizer::encode_piece(std::string_view piece, std::vector<int32_t>& ou
         const HeapItem top = pq.top();
         pq.pop();
         const int i = top.pos;
-        const int j = next[static_cast<size_t>(i)];
-        if (!alive[static_cast<size_t>(i)] || j >= n || !alive[static_cast<size_t>(j)]) continue;
+        const int j = next[i];
+        if (!alive[i] || j >= n || !alive[j]) continue;
         if (ids[static_cast<size_t>(i)] != top.left || ids[static_cast<size_t>(j)] != top.right) continue;
 
         ids[static_cast<size_t>(i)] = static_cast<int32_t>(top.merged);
-        alive[static_cast<size_t>(j)] = 0;
-        const int nj = next[static_cast<size_t>(j)];
-        next[static_cast<size_t>(i)] = nj;
+        alive[j] = 0;
+        const int nj = next[j];
+        next[i] = nj;
         if (nj < n) {
-            prev[static_cast<size_t>(nj)] = i;
+            prev[nj] = i;
             auto it = merges_.find(pack_pair(static_cast<uint32_t>(ids[static_cast<size_t>(i)]),
                                              static_cast<uint32_t>(ids[static_cast<size_t>(nj)])));
             if (it != merges_.end()) {
@@ -367,7 +390,7 @@ void BpeTokenizer::encode_piece(std::string_view piece, std::vector<int32_t>& ou
                                  ids[static_cast<size_t>(nj)], it->second.merged_id});
             }
         }
-        const int pi = prev[static_cast<size_t>(i)];
+        const int pi = prev[i];
         if (pi >= 0) {
             auto it = merges_.find(pack_pair(static_cast<uint32_t>(ids[static_cast<size_t>(pi)]),
                                              static_cast<uint32_t>(ids[static_cast<size_t>(i)])));
@@ -379,7 +402,7 @@ void BpeTokenizer::encode_piece(std::string_view piece, std::vector<int32_t>& ou
     }
 
     for (int i = 0; i < n; ++i) {
-        if (alive[static_cast<size_t>(i)]) {
+        if (alive[i]) {
             out.push_back(ids[static_cast<size_t>(i)]);
         }
     }

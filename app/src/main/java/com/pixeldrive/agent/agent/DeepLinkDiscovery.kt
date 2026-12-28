@@ -51,10 +51,11 @@ internal object DeepLinkDiscoveryRules {
     val CATEGORY_VARIANTS: List<String> = listOf(CATEGORY_BROWSABLE, CATEGORY_DEFAULT)
 
     private val COMMON_DEEP_LINK_SCHEMES = listOf(
-        "http", "https", "geo", "mailto", "tel", "sms", "smsto", "market", "content", "file",
-        "whatsapp", "instagram", "tiktok", "youtube", "spotify", "maps", "fb", "twitter",
-        "snapchat", "telegram", "signal", "reddit", "linkedin", "amazon", "flipkart",
-        "paytm", "phonepe", "gpay", "upi", "calendar", "clock", "camera", "photos",
+        "http", "https", "geo", "mailto", "tel", "sms", "smsto", "market",
+        "whatsapp", "instagram", "tiktok", "youtube", "vnd.youtube", "spotify", "maps",
+        "google.navigation", "fb", "twitter", "snapchat", "telegram", "signal", "reddit",
+        "linkedin", "discord", "slack", "twitch", "pinterest", "audible", "kindle",
+        "amazon", "flipkart", "calendar", "clock", "camera", "photos",
         "settings", "drive", "gmail", "chrome", "fb-messenger", "messenger",
     )
     private val COMMON_DEEP_LINK_HOSTS = listOf(
@@ -63,28 +64,37 @@ internal object DeepLinkDiscoveryRules {
         "open.spotify.com", "spotify.com", "maps.google.com", "maps.app.goo.gl", "goo.gl",
         "www.facebook.com", "m.facebook.com", "fb.com", "twitter.com", "x.com",
         "www.linkedin.com", "www.amazon.com", "www.flipkart.com", "www.reddit.com",
-        "www.snapchat.com", "t.me", "telegram.me", "signal.me", "paytm.com", "phonepe.com",
-        "gpay.app.goo.gl", "www.google.com", "google.com", "play.google.com",
+        "www.snapchat.com", "t.me", "telegram.me", "signal.me",
+        "www.google.com", "google.com", "play.google.com",
         "www.netflix.com", "www.uber.com", "www.zomato.com", "www.swiggy.com",
         "www.myntra.com", "www.booking.com", "www.airbnb.com",
+        "discord.com", "www.discord.com", "www.twitch.tv",
     )
     private val GENERIC_SCHEME_WORDS = setOf(
         "com", "org", "net", "android", "google", "apps", "app", "mobile", "official",
         "the", "user", "client",
     )
+    private val NON_SCHEME_CHAR = Regex("[^a-z0-9+.-]")
+    private val NON_ALNUM = Regex("[^a-z0-9]")
+    private val WHITESPACE = Regex("""\s+""")
 
     fun normalizeSchemes(raw: Iterable<String?>): List<String> =
         raw.mapNotNull { value ->
-            value?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() }
+            value?.trim()?.lowercase(Locale.ROOT)
+                ?.takeIf { FastIntentRegistry.isSafeDeepLinkScheme(it) }
         }.distinct()
 
     fun normalizeHosts(raw: Iterable<RawDeepLinkAuthority>): List<String?> {
         val out = linkedSetOf<String?>()
         for (authority in raw) {
             val rawHost = authority.host?.trim()?.lowercase(Locale.ROOT).orEmpty()
-            if (rawHost.isEmpty()) continue
-            val bareHost = rawHost.removePrefix("*.").trimStart('.')
-            if (bareHost.isEmpty()) continue
+            if (rawHost.isEmpty() || rawHost.contains("..") || FastIntentRegistry.containsControlChars(rawHost)) continue
+            val bareHost = when {
+                rawHost.startsWith("*.") -> rawHost.substring(2)
+                rawHost.startsWith(".") -> rawHost.substring(1)
+                else -> rawHost
+            }
+            if (!FastIntentRegistry.isValidHost(bareHost, allowWildcard = false, requireDot = false)) continue
             val wildcard = authority.wildcard || rawHost.startsWith(".") || rawHost.startsWith("*.")
             out.add(if (wildcard) "*.$bareHost" else bareHost)
         }
@@ -96,15 +106,18 @@ internal object DeepLinkDiscoveryRules {
         fallbackScheme: String,
         fallbackHost: String?,
     ): List<DeepLinkFilterMatch> {
-        val scheme = fallbackScheme.trim().lowercase(Locale.ROOT)
+        val safeFallbackScheme = fallbackScheme.trim().lowercase(Locale.ROOT)
+            .takeIf { FastIntentRegistry.isSafeDeepLinkScheme(it) }
         val schemes = if (filter == null) {
-            listOf(scheme).filter { it.isNotEmpty() }
+            listOfNotNull(safeFallbackScheme)
         } else {
-            normalizeSchemes(filter.schemes).ifEmpty { listOf(scheme).filter { it.isNotEmpty() } }
+            normalizeSchemes(filter.schemes).ifEmpty { listOfNotNull(safeFallbackScheme) }
         }
         if (schemes.isEmpty()) return emptyList()
         val hosts: List<String?> = if (filter == null) {
-            listOf(fallbackHost?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() })
+            val cleanHost = fallbackHost?.trim()?.lowercase(Locale.ROOT)
+                ?.takeIf { FastIntentRegistry.isValidHost(it, allowWildcard = false, requireDot = false) }
+            listOf(cleanHost)
         } else {
             normalizeHosts(filter.authorities).ifEmpty { listOf(null) }
         }
@@ -114,23 +127,25 @@ internal object DeepLinkDiscoveryRules {
     }
 
     fun candidateSchemes(app: PhoneApp): List<String> {
+        if (app.packageName.isBlank() || FastIntentRegistry.isDeniedPackage(app.packageName)) return emptyList()
         val out = linkedSetOf<String>()
         fun add(raw: String) {
-            val scheme = raw.lowercase(Locale.ROOT).replace(Regex("[^a-z0-9+.-]"), "")
-            if (scheme.length in 2..32 && scheme.first().isLetter() && scheme !in GENERIC_SCHEME_WORDS) {
+            val scheme = NON_SCHEME_CHAR.replace(raw.lowercase(Locale.ROOT), "")
+            if (scheme !in GENERIC_SCHEME_WORDS && FastIntentRegistry.isSafeDeepLinkScheme(scheme)) {
                 out.add(scheme)
             }
         }
         add(app.packageName.substringAfterLast('.'))
         app.packageName.split('.').forEach(::add)
-        add(app.label.replace(Regex("\\s+"), ""))
+        add(WHITESPACE.replace(app.label, ""))
         return out.toList()
     }
 
     fun candidateHosts(app: PhoneApp): List<String> {
+        if (app.packageName.isBlank() || FastIntentRegistry.isDeniedPackage(app.packageName)) return emptyList()
         val out = linkedSetOf<String>()
         fun add(raw: String) {
-            val token = raw.lowercase(Locale.ROOT).replace(Regex("[^a-z0-9]"), "")
+            val token = NON_ALNUM.replace(raw.lowercase(Locale.ROOT), "")
             if (token.length in 3..32 && token !in GENERIC_SCHEME_WORDS) {
                 out.add("$token.com")
                 out.add("www.$token.com")
@@ -150,6 +165,7 @@ internal object DeepLinkDiscoveryRules {
             queryUris.add("$scheme://send")
         }
         for (app in apps) {
+            if (app.packageName.isBlank() || FastIntentRegistry.isDeniedPackage(app.packageName)) continue
             for (scheme in candidateSchemes(app)) queryUris.add("$scheme://open")
             for (host in candidateHosts(app)) queryUris.add("https://$host")
         }
@@ -176,13 +192,35 @@ data class VerifiedDeepLinkEntry(
  */
 object DeepLinkRetriever {
     private const val RRF_K = 60.0
-    private val nonWord = Regex("[^a-z0-9]+")
+    private const val MAX_DIRECT_JUMP_GOAL_LENGTH = 200
+    private val WHITESPACE_REGEX = Regex("""\s+""")
+    private val RISKY_GOAL_REGEX = Regex(
+        """(?i)\b(?:send|reply|post|tweet|comment|delete|remove|call|block|unfollow)\b"""
+    )
+    private val MULTI_STEP_REGEX = Regex("""(?i)\b(?:then|after\s+that)\b""")
+    private val OPEN_VERB_REGEX = Regex("""(?i)\b(?:open|show|go\s+to|check|view|launch)\b""")
+    private val STATIC_STOP_TOKENS = setOf(
+        "open", "feed", "youtube", "twitter", "instagram", "tiktok", "spotify", "reddit",
+    )
 
-    private fun tokenize(text: String): Set<String> =
-        text.lowercase(Locale.ROOT).replace(nonWord, " ").trim()
-            .split(' ')
-            .filter { it.length >= 2 }
-            .toSet()
+    private fun tokenize(text: String): Set<String> {
+        val out = LinkedHashSet<String>()
+        val len = text.length
+        var start = -1
+        for (i in 0..len) {
+            val ch = if (i < len) text[i] else ' '
+            val isWord = ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9'
+            if (isWord) {
+                if (start < 0) start = i
+            } else if (start >= 0) {
+                if (i - start >= 2) {
+                    out.add(text.substring(start, i).lowercase(Locale.ROOT))
+                }
+                start = -1
+            }
+        }
+        return out
+    }
 
     private fun lexicalScore(queryTokens: Set<String>, entry: VerifiedDeepLinkEntry): Double {
         if (queryTokens.isEmpty()) return 0.0
@@ -206,19 +244,25 @@ object DeepLinkRetriever {
         topK: Int = 10,
     ): List<VerifiedDeepLinkEntry> {
         if (catalog.isEmpty() || topK <= 0) return emptyList()
-        val scoped = if (!targetPackage.isNullOrBlank()) {
-            catalog.filter { it.packageName.equals(targetPackage, ignoreCase = true) }
-        } else {
-            catalog
+        if (goal.isBlank() && goalEmbedding.isEmpty()) return emptyList()
+        val hasTarget = !targetPackage.isNullOrBlank()
+        if (hasTarget && FastIntentRegistry.isDeniedPackage(targetPackage)) return emptyList()
+        val scoped = catalog.filter { entry ->
+            (!hasTarget || entry.packageName.equals(targetPackage, ignoreCase = true)) &&
+                !FastIntentRegistry.isDeniedPackage(entry.packageName) &&
+                FastIntentRegistry.isSafeDeepLinkTemplate(entry.uriTemplate)
         }
         if (scoped.isEmpty()) return emptyList()
         val qTokens = tokenize(goal)
-        val lexRanked = scoped
-            .map { it to lexicalScore(qTokens, it) }
-            .sortedByDescending { it.second }
-        val lexRankMap = HashMap<VerifiedDeepLinkEntry, Int>(lexRanked.size)
-        lexRanked.forEachIndexed { idx, (entry, score) ->
-            if (score > 0.0) lexRankMap[entry] = idx + 1
+        val lexRankMap = HashMap<VerifiedDeepLinkEntry, Int>(scoped.size)
+        if (qTokens.isNotEmpty()) {
+            val lexRanked = scoped
+                .mapNotNull { entry ->
+                    val score = lexicalScore(qTokens, entry)
+                    if (score > 0.0) entry to score else null
+                }
+                .sortedByDescending { it.second }
+            lexRanked.forEachIndexed { idx, (entry, _) -> lexRankMap[entry] = idx + 1 }
         }
         val semRankMap = HashMap<VerifiedDeepLinkEntry, Int>()
         if (goalEmbedding.isNotEmpty()) {
@@ -251,10 +295,14 @@ object DeepLinkRetriever {
         val description: String,
     )
 
-    private data class AppAliasSpec(
+    private class AppAliasSpec(
         val packages: List<String>,
         val aliases: List<String>,
-    )
+    ) {
+        val aliasRegexes: List<Regex> = aliases
+            .filter { it.length >= 2 }
+            .map { alias -> Regex("""(?:^|\b)${Regex.escape(alias)}(?:\b|$)""") }
+    }
 
     private val APP_SPECS = listOf(
         AppAliasSpec(
@@ -282,6 +330,11 @@ object DeepLinkRetriever {
             aliases = listOf("reddit"),
         ),
     )
+    private val ALIAS_TO_SPEC: Map<String, AppAliasSpec> = buildMap {
+        for (spec in APP_SPECS) {
+            for (alias in spec.aliases) put(alias, spec)
+        }
+    }
 
     private val SEARCH_APP_FOR_REGEX = Regex(
         """(?i)^(?:please\s+)?(?:search|look\s+up|find)\s+(?:on\s+|in\s+)?(youtube|yt|twitter|tiktok|tik\s+tok|spotify|instagram|insta|reddit)\s+(?:for\s+)?(.+)$"""
@@ -294,7 +347,7 @@ object DeepLinkRetriever {
     fun verifiedCatalogForInstalled(installedPackages: Set<String>): List<VerifiedDeepLinkEntry> {
         val out = mutableListOf<VerifiedDeepLinkEntry>()
         fun pickPkg(candidates: List<String>): String? =
-            candidates.firstOrNull { it in installedPackages && !SecurityGuardrails.isDeniedPackage(it) }
+            candidates.firstOrNull { it in installedPackages && !FastIntentRegistry.isDeniedPackage(it) }
 
         pickPkg(listOf("com.google.android.youtube", "app.revanced.android.youtube"))?.let { pkg ->
             out += VerifiedDeepLinkEntry(pkg, "https://www.youtube.com/results?search_query={query}", "Search YouTube videos", "Tap video title to play")
@@ -324,22 +377,24 @@ object DeepLinkRetriever {
     }
 
     private fun resolveTargetPackageForAlias(aliasRaw: String, installedPackages: Set<String>): String? {
-        val norm = aliasRaw.trim().lowercase(Locale.ROOT).replace(Regex("\\s+"), " ")
-        val spec = APP_SPECS.firstOrNull { norm in it.aliases } ?: return null
-        return spec.packages.firstOrNull { it in installedPackages && !SecurityGuardrails.isDeniedPackage(it) }
+        val norm = WHITESPACE_REGEX.replace(aliasRaw.trim().lowercase(Locale.ROOT), " ")
+        val spec = ALIAS_TO_SPEC[norm] ?: return null
+        return spec.packages.firstOrNull { it in installedPackages && !FastIntentRegistry.isDeniedPackage(it) }
     }
 
     private fun detectMentionedPackage(goal: String, installedPackages: Set<String>): String? {
         val lower = goal.lowercase(Locale.ROOT)
+        var matchedSpec: AppAliasSpec? = null
         for (spec in APP_SPECS) {
-            val matched = spec.aliases.any { alias ->
-                alias.length >= 2 && Regex("""(?:^|\b)${Regex.escape(alias)}(?:\b|$)""").containsMatchIn(lower)
-            }
-            if (matched) {
-                return spec.packages.firstOrNull { it in installedPackages && !SecurityGuardrails.isDeniedPackage(it) }
+            if (spec.aliasRegexes.any { it.containsMatchIn(lower) }) {
+                // Reject ambiguous multi-app goals so the NPU agent can disambiguate.
+                if (matchedSpec != null) return null
+                matchedSpec = spec
             }
         }
-        return null
+        return matchedSpec?.packages?.firstOrNull {
+            it in installedPackages && !FastIntentRegistry.isDeniedPackage(it)
+        }
     }
 
     /**
@@ -353,9 +408,10 @@ object DeepLinkRetriever {
         goalEmbedding: FloatArray = FloatArray(0),
     ): DirectDeepLinkJump? {
         val trimmed = goal.trim()
-        if (trimmed.length < 6) return null
+        if (trimmed.length < 6 || trimmed.length > MAX_DIRECT_JUMP_GOAL_LENGTH) return null
+        if (FastIntentRegistry.containsControlChars(trimmed)) return null
         if (ConfirmationPolicy.detect(trimmed) != null) return null
-        if (Regex("(?i)\\b(?:send|reply|post|tweet|comment|delete|remove|call|block|unfollow)\\b").containsMatchIn(trimmed)) {
+        if (RISKY_GOAL_REGEX.containsMatchIn(trimmed) || MULTI_STEP_REGEX.containsMatchIn(trimmed)) {
             return null
         }
         val catalog = verifiedCatalogForInstalled(installedPackages)
@@ -367,7 +423,7 @@ object DeepLinkRetriever {
             val appAlias = searchMatchA?.groupValues?.get(1) ?: searchMatchB!!.groupValues[2]
             val query = (searchMatchA?.groupValues?.get(2) ?: searchMatchB!!.groupValues[1]).trim()
             val pkg = resolveTargetPackageForAlias(appAlias, installedPackages) ?: return null
-            if (query.isEmpty() || query.length > 120) return null
+            if (query.isEmpty() || query.length > 120 || FastIntentRegistry.containsControlChars(query)) return null
             val hits = retrieve(trimmed, catalog, targetPackage = pkg, goalEmbedding = goalEmbedding, topK = 5)
             val entry = hits.firstOrNull { "{query}" in it.uriTemplate } ?: return null
             val encoded = if (entry.uriTemplate.startsWith("spotify:")) {
@@ -376,6 +432,7 @@ object DeepLinkRetriever {
                 java.net.URLEncoder.encode(query, "UTF-8")
             }
             val uri = entry.uriTemplate.replace("{query}", encoded)
+            if (!FastIntentRegistry.isSafeIntentUri(uri)) return null
             return DirectDeepLinkJump(
                 packageName = pkg,
                 resolvedUri = uri,
@@ -385,16 +442,17 @@ object DeepLinkRetriever {
         }
 
         val targetPkg = detectMentionedPackage(trimmed, installedPackages) ?: return null
-        if (!Regex("(?i)\\b(?:open|show|go\\s+to|check|view|launch)\\b").containsMatchIn(trimmed)) return null
+        if (!OPEN_VERB_REGEX.containsMatchIn(trimmed)) return null
         val staticCatalog = catalog.filter { "{query}" !in it.uriTemplate && it.packageName == targetPkg }
         if (staticCatalog.isEmpty()) return null
         val hits = retrieve(trimmed, staticCatalog, targetPackage = targetPkg, goalEmbedding = goalEmbedding, topK = 5)
         val best = hits.firstOrNull() ?: return null
         val qTokens = tokenize(trimmed)
-        val subTokens = tokenize(best.description) - setOf("open", "feed", "youtube", "twitter", "instagram", "tiktok", "spotify", "reddit")
+        val subTokens = tokenize(best.description) - STATIC_STOP_TOKENS
         if (subTokens.none { st -> qTokens.any { qt -> qt == st || (qt.length >= 4 && st.startsWith(qt)) } }) {
             return null
         }
+        if (!FastIntentRegistry.isSafeIntentUri(best.uriTemplate)) return null
         return DirectDeepLinkJump(
             packageName = targetPkg,
             resolvedUri = best.uriTemplate,

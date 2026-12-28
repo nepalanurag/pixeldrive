@@ -9,13 +9,12 @@ permissions; Gemma 4 E2B text decoder and EmbeddingGemma-300m run on the NPU
 cancels work.
 
 ## Verification
-- Latest test, manifest, and Pixel 11 device results are recorded in
-  `docs/benchmark.md`. Current verified baseline: `./gradlew testDebugUnitTest
-  assembleDebug --no-daemon --offline` passes 299 JVM tests with 0 failures;
-  C++20/NEON host suite passes 6/6 tests; offline eval (`tools/pd_offline_eval.py --run`)
-  passes 34/34 (100.0%, 0 forbidden hits); merged debug and release manifests
-  have no `INTERNET` or `ACCESS_NETWORK_STATE`; `DebugStateProvider` is present
-  only in debug.
+- Verified Pixel 11 baseline (prior to `ba05c67`, recorded in `docs/benchmark.md`):
+  `./gradlew testDebugUnitTest assembleDebug --no-daemon --offline` passed 299
+  JVM tests with 0 failures; C++20/NEON host suite passed 6/6 tests; offline
+  eval (`tools/pd_offline_eval.py --run`) passed 34/34 (100.0%, 0 forbidden
+  hits); merged debug and release manifests had no `INTERNET` or
+  `ACCESS_NETWORK_STATE`; `DebugStateProvider` was present only in debug.
 - Priorities 1-4 are implemented and verified on Pixel 11 (Android 17, Tensor G6):
   `ChromeFingerprint` 64-bit FNV-1a + `ActTreeCachePolicy` + `LS_CLOSE` circuit
   breaker and `taintedByRecovery` SQLite hygiene; physical Volume-Down kill switch
@@ -24,11 +23,69 @@ cancels work.
   `FLAG_GROUP_SUMMARY` and Android 15-17 redaction guard; C++20/NEON strided
   `HardwareBuffer` diff/crop/switch-asymmetry + `ScreenshotCapturePolicy` +
   `UnlabeledCropSelector` + lazy ML Kit OCR release.
+- Landed in `ba05c67` (covered by `FsbUpgradesTest.kt` and C++20 host tests;
+  pending fresh Gradle + live Pixel 11 re-verification):
+  - **FSB-adapted runtime helpers** (MIT attribution): `SettledWait` two-phase
+    monotonic screen-settle waiter (`afterActionNodes`, `awaitStableScreen`);
+    `ScreenChangeVerifier` structured snapshot differ; `TextTargetMatcher`
+    word-boundary-safe + CJK + segment-aware matcher wired into
+    `AccessibilityMatchPolicy.labelScoreKotlin`; `ScrollPathPlanner` safe-area
+    clamped single/multi-stroke swipes (`performScroll`, `AgentAction.Scroll`);
+    `ConfirmationPolicy.systemScreenKind` gating `PermissionController` and
+    `PackageInstaller` actions (`ActionKind.PERMISSION_GRANT`); expanded
+    `AppTipsProvider` stock Android app hints (Settings, Clock, Calculator,
+    Calendar, Contacts, Photos, Files, Play Store, Keep).
+  - **Security & privacy hardening**: expanded authenticator/wallet denylist
+    (Okta, Aegis, 2FAS, FreeOTP, Ente Auth, Proton Authenticator, Yubico, Google
+    Wallet) and `OtpAndSecretMask` redaction across `visibleScreenText`,
+    `snapshot` (including cross-node OTP cues), `interactiveNodes`, and the
+    pre-screenshot capture guard in `AgentRuntime.kt`.
+  - **Guide Mode password skip & fuzzy scoring**: `PixelDriveWindows.findNodeByText`
+    now skips `node.isPassword` nodes (after queuing non-password children) and
+    ranks via `labelScore(label, q)` instead of raw substring matching.
+  - **C++20 `text_matcher.cpp` & `screen_diff.cpp` upgrades**: UTF-8 CJK
+    codepoint handling, word-boundary-safe phrase matching, separator-delimited
+    row segment matching (`,`, `|`, `\n`, `·`, `•`), and bounded Levenshtein
+    parity in `text_matcher.cpp`; dialog-opened detection, spatial region-bucket
+    input updates, and `+added` / `-removed` control cues in `screen_diff.cpp`;
+    `NativeCore.fallbackTransitionSummary` enriched via `ScreenChangeVerifier.diff`.
+  - **Transition summaries**: `AgentRuntime.kt` now records
+    `NativeCore.transitionSummary` for `type` and `scroll` actions in addition
+    to `tap`, with `ScreenChangeVerifier.diff` enrichment when `tap` falls back
+    to `"screen changed"`.
+  - **Offline training pipeline scripts**: `tools/train_npu_agent/` distill v2-v4,
+    DPO, RFT (`d1-2B` verifier), AndroidControl import, and MLX local scripts.
+- C++20 host-verified follow-ups (this pass; pending NDK/Gradle + device run):
+  `chrome_fingerprint_fnv1a` and `resolve_app_match` JNI bridges with exact JVM
+  fallbacks in `NativeCore.kt` (ready for `ChromeFingerprint.hashLong` and
+  `PhoneIndex.resolveApp` to adopt); UTF-8 boundary-safe `sanitize_inline`
+  (prevents mid-codepoint truncation before `NewStringUTF`); stride overflow
+  guards in `vision_prep.cpp`; hot-path allocation/lookup speedups across
+  `bpe_tokenizer.cpp`, `ui_ranker.cpp`, and `screen_diff.cpp`.
 - Pixel 11 memory & stability baseline: `1,250-1,568 MiB` `TOTAL PSS` (well under
   the `3,686 MiB` soft cap), `0` crashes, and automated visual+state QA via
   `tools/pd_visual_judge.py --extended`.
 - Local release signing: `scripts/release.sh` expects signing files from
   `PIXELDRIVE_KEY_DIR`; no keys are stored in the repository.
+
+## Open gaps & pending checks
+- Re-run `./gradlew testDebugUnitTest assembleDebug --offline` and merged
+  manifest checks (`INTERNET=0`, `ACCESS_NETWORK_STATE=0`) after `ba05c67` and
+  current worker changes.
+- Re-verify `ba05c67` behaviors live on Pixel 11: `SettledWait` settle timings,
+  `ScrollPathPlanner` multi-stroke scrolls, `PermissionController` /
+  `PackageInstaller` `ConfirmationGate` pauses, `OtpAndSecretMask` redaction +
+  capture block, Guide Mode password skipping, and transition summaries in History.
+- Wire `NativeCore.chromeFingerprintHash` into `ChromeFingerprint.hashLong` and
+  `NativeCore.resolveAppMatch` into `PhoneIndex.resolveApp` once validated on
+  arm64-v8a NDK build.
+- Live device re-checks still pending from `docs/benchmark.md`: Twitter/X feed
+  `look`, WhatsApp full draft → `ConfirmationGate` pause with an exact matching
+  contact, Google Photos `ListNavigation.pickFirst`, and `maxImageEdge`
+  `512` vs `640` vs `768` sweep.
+- Public LiteRT Tensor G6 AOT compilation and runtime NPU LoRA for Gemma 4 are
+  not yet available; custom NPU agent training in `tools/train_npu_agent/`
+  targets `GGML_G6NPU` while keeping `Gemma 4 E2B` `.litertlm` for vision.
 
 ## Known limits
 - Wake phrase / hands-free KWS is intentionally limited to blind-control keywords

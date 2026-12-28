@@ -56,11 +56,90 @@ class PixelDriveWindows : AccessibilityService() {
     companion object {
         var instance: PixelDriveWindows? = null
             private set
+
+        private val WHITESPACE_REGEX = Regex("\\s+")
+        private val DASH_REGEX = Regex("[\\u2010-\\u2015\\u2212]")
+        private val COUNT_REGEX = Regex("^\\d+(?:[.,]\\d+)?[kKmM]?$")
+        private val TIME_REGEX = Regex("^[·\\s]*\\d+\\s*[smhd]$", RegexOption.IGNORE_CASE)
+        private val GENERIC_ACTIONS = setOf(
+            "like", "unlike", "reply", "repost", "retweet", "share", "bookmark", "save", "more",
+            "menu", "options", "follow", "following", "comment", "send", "open", "close",
+            "post", "video", "unmute", "mute", "impressions", "views", "image", "photo", "quote",
+            "ok", "okay", "cancel", "yes", "no", "dismiss", "accept", "allow", "continue", "got it",
+        )
+        private val SCROLL_CONTAINERS = arrayOf(
+            "RecyclerView", "ListView", "ScrollView", "NestedScrollView", "ViewPager", "WebView", "GridView",
+        )
+        private const val FLAG_NODES = 1
+        private const val FLAG_CHROME = 2
+        private const val FLAG_TEXT = 4
+        private const val FLAG_TITLE = 8
+
+        private fun isScrollContainerClass(cls: String): Boolean {
+            for (i in SCROLL_CONTAINERS.indices) {
+                if (cls.contains(SCROLL_CONTAINERS[i])) return true
+            }
+            return false
+        }
+
+        private fun firstNonBlank(a: String?, b: String?, c: String? = null): String? = when {
+            !a.isNullOrBlank() -> a.trim()
+            !b.isNullOrBlank() -> b.trim()
+            !c.isNullOrBlank() -> c.trim()
+            else -> null
+        }
     }
+
+    /** Combined single-pass accessibility snapshot for one agent step. */
+    data class StepSnapshot(
+        val foregroundPackage: String?,
+        val foregroundDenied: Boolean,
+        val keyboardVisible: Boolean,
+        val focusedElement: String?,
+        val screenTitle: String?,
+        val visibleText: String,
+        val chromeHash: String,
+        val nodes: List<PickNode>,
+    )
+
+    private class ContextScratch {
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        val seen = HashSet<String>()
+        var bestLabels = ArrayList<String>()
+        var levelLabels = ArrayList<String>()
+        val rect = Rect()
+        val parentRect = Rect()
+    }
+
+    private class ClickableDescResult(
+        val hasEditable: Boolean,
+        val checkable: AccessibilityNodeInfo?,
+        val checkableRect: Rect?,
+        val hasNamed: Boolean,
+        val label: String,
+    )
+
+    private data class SnapshotHeader(
+        val window: AccessibilityWindowInfo?,
+        val root: AccessibilityNodeInfo?,
+        val rootPackage: String?,
+        val foregroundPackage: String?,
+        val foregroundDenied: Boolean,
+        val keyboardVisible: Boolean,
+        val focusedField: AccessibilityNodeInfo?,
+    )
 
     private val main = Handler(Looper.getMainLooper())
     private val volumeChord = VolumeChordDetector()
     private val capturePolicy = ScreenshotCapturePolicy()
+    @Volatile private var screenshotExecutor: java.util.concurrent.ExecutorService? = null
+
+    private fun ensureScreenshotExecutor(): java.util.concurrent.ExecutorService =
+        screenshotExecutor ?: synchronized(this) {
+            screenshotExecutor ?: java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+                Thread(r, "pixeldrive-screenshot").apply { isDaemon = true }
+            }.also { screenshotExecutor = it }
+        }
 
     /**
      * Android 16/17 A11y metadata reader: checks getLabeledByList(), getSupplementalDescription(),
@@ -148,6 +227,14 @@ class PixelDriveWindows : AccessibilityService() {
         PixelDriveForeground.active?.end()
         MainActivity.update()
         return super.onUnbind(intent)
+    }
+
+    override fun onDestroy() {
+        synchronized(this) {
+            screenshotExecutor?.shutdownNow()
+            screenshotExecutor = null
+        }
+        super.onDestroy()
     }
 
     override fun onInterrupt() { PixelDriveForeground.active?.end() }
@@ -239,8 +326,7 @@ class PixelDriveWindows : AccessibilityService() {
      * In that case resolve the active application window beneath it, never a system window.
      * If our own MainActivity is focused, keep it (and let callers reject our own package).
      */
-    private fun focusedWindowForAgent(): AccessibilityWindowInfo? {
-        val all = windows
+    private fun focusedWindowForAgent(all: List<AccessibilityWindowInfo> = windows): AccessibilityWindowInfo? {
         val focused = all.firstOrNull { it.isFocused } ?: return null
         if (focused.type == AccessibilityWindowInfo.TYPE_APPLICATION) return focused
         // While our overlay or the IME is focused, the underlying app is no longer `isActive`,
@@ -251,11 +337,76 @@ class PixelDriveWindows : AccessibilityService() {
         }.maxByOrNull { it.layer } ?: focused
     }
 
+    private fun resolveSnapshotHeader(): SnapshotHeader {
+        if (instance !== this) {
+            return SnapshotHeader(null, null, null, null, false, false, null)
+        }
+        val km = getSystemService(KeyguardManager::class.java)
+        val pm = getSystemService(PowerManager::class.java)
+        if (km == null || pm == null || km.isKeyguardLocked || !pm.isInteractive) {
+            return SnapshotHeader(null, null, null, null, false, false, null)
+        }
+        val all = windows
+        val kbVisible = all.any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD }
+        val focused = focusedWindowForAgent(all)
+            ?: return SnapshotHeader(null, null, null, null, false, kbVisible, null)
+        val rawRoot = focused.root
+        val rawPkg = rawRoot?.packageName?.toString()
+        val denied = rawPkg != null && SecurityGuardrails.isDeniedPackage(rawPkg)
+        if (focused.displayId != 0) {
+            return SnapshotHeader(focused, null, null, null, denied, kbVisible, null)
+        }
+        if (binding?.window != focused.id) binding = null
+        // A system window must identify itself through its tree, never a stale editor binding.
+        val input = if (rawRoot == null && focused.type == AccessibilityWindowInfo.TYPE_APPLICATION) {
+            val bound = binding
+            val ime = inputMethod
+            val info = ime?.currentInputEditorInfo
+            if (bound != null && ime != null && info != null &&
+                focused.isActive && ime.currentInputStarted && ime.currentInputConnection != null &&
+                bound.matches(focused.id, info.packageName, info.inputType)
+            ) bound else null
+        } else null
+        val pkg = rawPkg ?: input?.app
+        val allowedPkg = pkg != null && pkg != packageName && !denied && navigationAllowed(focused.type, pkg, rawRoot)
+        if (!allowedPkg) {
+            return SnapshotHeader(focused, null, null, null, denied, kbVisible, null)
+        }
+        val field = rawRoot?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
+        val fieldSensitive = field != null && (field.isPassword || PixelDriveEditor.sensitive(field.inputType))
+        val fgPkg = if (fieldSensitive) null else pkg
+        val safeRoot = if (rawRoot != null) rawRoot else null
+        val safeRootPkg = if (rawRoot != null) pkg else null
+        return SnapshotHeader(
+            window = focused,
+            root = safeRoot,
+            rootPackage = safeRootPkg,
+            foregroundPackage = fgPkg,
+            foregroundDenied = denied,
+            keyboardVisible = kbVisible,
+            focusedField = if (fieldSensitive) null else field,
+        )
+    }
+
+    private fun formatFocusedLabel(focused: AccessibilityNodeInfo?): String? {
+        if (focused == null) return null
+        if (focused.isPassword || PixelDriveEditor.sensitive(focused.inputType)) return null
+        val explicit = firstNonBlank(
+            focused.text?.toString(),
+            focused.contentDescription?.toString(),
+            focused.hintText?.toString(),
+        )
+        val label = explicit
+            ?: AccessibilityLabels.humanizeViewId(focused.viewIdResourceName)
+            ?: focused.className?.toString()?.substringAfterLast('.')?.takeIf { it.isNotBlank() && it != "View" }
+        return label?.replace(WHITESPACE_REGEX, " ")?.trim()?.take(80)?.takeIf { it.isNotEmpty() }
+    }
+
     fun target(): Target? {
         if (instance !== this || getSystemService(KeyguardManager::class.java)!!.isKeyguardLocked ||
             !getSystemService(PowerManager::class.java)!!.isInteractive) return null
         val all = windows
-        val focused = focusedWindowForAgent() ?: return null
+        val focused = focusedWindowForAgent(all) ?: return null
         if (focused.displayId != 0) return null
         if (binding?.window != focused.id) binding = null
         val root = focused.root
@@ -288,17 +439,7 @@ class PixelDriveWindows : AccessibilityService() {
     /** Label of the focused input element, without exposing password text. */
     fun focusedElementLabel(): String? = runCatching {
         val (_, root, _) = focusedRootInfo() ?: return@runCatching null
-        val focused = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return@runCatching null
-        if (focused.isPassword || PixelDriveEditor.sensitive(focused.inputType)) return@runCatching null
-        val explicit = listOfNotNull(
-            focused.text?.toString()?.trim(),
-            focused.contentDescription?.toString()?.trim(),
-            focused.hintText?.toString()?.trim(),
-        ).firstOrNull { it.isNotEmpty() }
-        val label = explicit
-            ?: AccessibilityLabels.humanizeViewId(focused.viewIdResourceName)
-            ?: focused.className?.toString()?.substringAfterLast('.')?.takeIf { it.isNotBlank() && it != "View" }
-        label?.replace(Regex("\\s+"), " ")?.trim()?.take(80)?.takeIf { it.isNotEmpty() }
+        formatFocusedLabel(root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT))
     }.getOrNull()
 
     /**
@@ -323,7 +464,7 @@ class PixelDriveWindows : AccessibilityService() {
             val rect = rectOf(node)
             val cls = node.className?.toString().orEmpty()
             val text = if (node.isPassword || PixelDriveEditor.sensitive(node.inputType)) null
-            else node.text?.toString()?.replace(Regex("\\s+"), " ")?.trim()
+            else node.text?.toString()?.replace(WHITESPACE_REGEX, " ")?.trim()
             if (!text.isNullOrEmpty() && text.length in 2..60 && !node.isEditable &&
                 !isSwitchWidget(node) && !rect.isEmpty && rect.top >= geometry.top && rect.top <= topCutoff &&
                 text.any { it.isLetter() }
@@ -341,7 +482,7 @@ class PixelDriveWindows : AccessibilityService() {
             }
             for (i in 0 until minOf(node.childCount, 24)) node.getChild(i)?.let { queue.add(it) }
         }
-        bestHeading ?: bestToolbar ?: window.title?.toString()?.replace(Regex("\\s+"), " ")?.trim()
+        bestHeading ?: bestToolbar ?: window.title?.toString()?.replace(WHITESPACE_REGEX, " ")?.trim()
             ?.takeIf { it.length in 2..60 && it.any(Char::isLetter) }
     }.getOrNull()
 
@@ -954,8 +1095,8 @@ class PixelDriveWindows : AccessibilityService() {
     }
 
     private fun normalizeLabel(raw: String): String = raw.lowercase()
-        .replace(Regex("[\\u2010-\\u2015\\u2212]"), "-")
-        .replace(Regex("\\s+"), " ").trim()
+        .replace(DASH_REGEX, "-")
+        .replace(WHITESPACE_REGEX, " ").trim()
 
     private fun compactLabel(raw: String): String = normalizeLabel(raw).replace("-", "").replace(" ", "")
 
@@ -966,12 +1107,18 @@ class PixelDriveWindows : AccessibilityService() {
         val text = if (node.isPassword || SecurityGuardrails.sensitiveField(false, node.inputType, null)) null
             else node.text?.toString()?.trim()
         val desc = node.contentDescription?.toString()?.trim()
-        val direct = listOfNotNull(text, desc).firstOrNull { it.isNotEmpty() }
+        val direct = firstNonBlank(text, desc)
         if (direct != null) return direct
         return if (includeViewId) AccessibilityLabels.humanizeViewId(node.viewIdResourceName) else null
     }
 
     private fun rectOf(node: AccessibilityNodeInfo): Rect = Rect().also { node.getBoundsInScreen(it) }
+
+    private fun rectOf(node: AccessibilityNodeInfo, out: Rect): Rect {
+        out.setEmpty()
+        node.getBoundsInScreen(out)
+        return out
+    }
 
     private fun isSwitchWidget(node: AccessibilityNodeInfo): Boolean {
         val cls = node.className?.toString().orEmpty()
@@ -1097,7 +1244,7 @@ class PixelDriveWindows : AccessibilityService() {
             for (i in 0 until minOf(n.childCount, 40)) n.getChild(i)?.let { queue.add(it) }
             val rect = rectOf(n)
             if (rect.isEmpty || rect.width() > geometry.width || rect.height() > geometry.height) continue
-            val label = nodeLabel(n, includeViewId = true)?.replace(Regex("\\s+"), " ")?.trim().orEmpty()
+            val label = nodeLabel(n, includeViewId = true)?.replace(WHITESPACE_REGEX, " ")?.trim().orEmpty()
             val id = n.viewIdResourceName.orEmpty().lowercase()
             var score = Int.MAX_VALUE
             if (label.isNotEmpty()) {
@@ -1242,7 +1389,7 @@ class PixelDriveWindows : AccessibilityService() {
             for (i in 0 until minOf(n.childCount, 40)) n.getChild(i)?.let { queue.add(it) }
             val rect = rectOf(n)
             if (rect.isEmpty || rect.width() > geometry.width * 0.45f || rect.height() > geometry.height * 0.25f) continue
-            val label = nodeLabel(n, includeViewId = true)?.replace(Regex("\\s+"), " ")?.trim().orEmpty()
+            val label = nodeLabel(n, includeViewId = true)?.replace(WHITESPACE_REGEX, " ")?.trim().orEmpty()
             val norm = normalizeLabel(label)
             if (n.isSelected || norm in modeTabLabels) continue
             val id = n.viewIdResourceName.orEmpty().lowercase()
@@ -1331,19 +1478,6 @@ class PixelDriveWindows : AccessibilityService() {
         return null
     }
 
-    private fun hasEditableDescendant(node: AccessibilityNodeInfo): Boolean {
-        val queue = ArrayDeque<AccessibilityNodeInfo>()
-        for (i in 0 until minOf(node.childCount, 30)) node.getChild(i)?.let { queue.add(it) }
-        var visited = 0
-        while (queue.isNotEmpty() && visited < 40) {
-            val n = queue.removeFirst()
-            visited++
-            if (n.isEditable) return true
-            for (i in 0 until minOf(n.childCount, 20)) n.getChild(i)?.let { queue.add(it) }
-        }
-        return false
-    }
-
     private fun hasExplicitName(node: AccessibilityNodeInfo): Boolean =
         !node.text.isNullOrBlank() || !node.contentDescription.isNullOrBlank() || !node.hintText.isNullOrBlank() ||
             AccessibilityLabels.humanizeViewId(node.viewIdResourceName) != null
@@ -1395,95 +1529,192 @@ class PixelDriveWindows : AccessibilityService() {
         }
         val ownIdLabel = AccessibilityLabels.humanizeViewId(node.viewIdResourceName)
         val label = firstNonMediaLabel ?: firstLabel ?: own ?: switchLabel ?: ownIdLabel ?: descendantIdLabel
-        if (!label.isNullOrBlank()) return label.replace(Regex("\\s+"), " ").trim().take(60)
+        if (!label.isNullOrBlank()) return label.replace(WHITESPACE_REGEX, " ").trim().take(60)
         return node.className?.toString()?.substringAfterLast('.')?.take(24) ?: "item"
     }
 
-    /** Compact visible clickable/checkable/editable nodes for the NPU screen agent. */
-    fun interactiveNodes(max: Int = 40): List<PickNode> {
-        val (_, root, _) = focusedRootInfo() ?: return emptyList()
-        val geometry = currentGeometry()
-        val out = mutableListOf<PickNode>()
-        val candidateLimit = max * 2
-        val seen = mutableSetOf<String>()
-        val queue = ArrayDeque<AccessibilityNodeInfo>()
-        queue.add(root)
+    private fun inspectClickableDescendants(
+        node: AccessibilityNodeInfo,
+        geometry: ScreenGeometry,
+        ownLabel: String?,
+        ownIsSwitch: Boolean,
+        ownHint: String?,
+        ownHasExplicitName: Boolean,
+        queue: ArrayDeque<AccessibilityNodeInfo>,
+        tmpRect: Rect,
+    ): ClickableDescResult {
+        val needDescLabel = (ownLabel.isNullOrBlank() || ownIsSwitch) && ownHint.isNullOrBlank()
+        queue.clear()
+        val rootChildren = minOf(node.childCount, 30)
+        for (i in 0 until rootChildren) node.getChild(i)?.let { queue.add(it) }
         var visited = 0
-        while (queue.isNotEmpty() && visited < 700 && out.size < candidateLimit) {
-            val node = queue.removeFirst()
+        var checkableEnd = Int.MAX_VALUE
+        var checkDesc: AccessibilityNodeInfo? = null
+        var checkRect: Rect? = null
+        var hasNamed = ownHasExplicitName
+        var firstLabel: String? = null
+        var firstNonMediaLabel: String? = null
+        var switchLabel: String? = null
+        var descendantIdLabel: String? = null
+        while (queue.isNotEmpty() && visited < 60) {
+            val n = queue.removeFirst()
             visited++
-            for (i in 0 until minOf(node.childCount, 40)) node.getChild(i)?.let { queue.add(it) }
-            val rect = rectOf(node)
-            if (rect.isEmpty) continue
-            if (node.isPassword || (node.isEditable && PixelDriveEditor.sensitive(node.inputType))) continue
-            val cls = node.className?.toString().orEmpty()
-            val editable = node.isEditable || cls.contains("EditText") || cls.contains("SearchBar")
-            val checkableLike = node.isCheckable || isSwitchWidget(node) || cls.contains("Switch") ||
-                cls.contains("CheckBox") || cls.contains("RadioButton") || cls.contains("ToggleButton")
-            val clickable = node.isClickable && rect.width() <= geometry.width && rect.height() <= geometry.height
-            if (!(clickable || checkableLike || editable)) continue
-            if (clickable && !editable && rect.width() >= geometry.width && rect.height() >= geometry.height) continue
-            if (clickable && !editable && !checkableLike && hasEditableDescendant(node)) continue
-            var boundsRect = rect
-            var kind = when {
-                editable -> "edit"
-                else -> "tap"
+            val inEditableWindow = visited <= 40
+            val inCheckableWindow = visited <= checkableEnd
+            if (inEditableWindow && n.isEditable) {
+                return ClickableDescResult(
+                    hasEditable = true, checkable = null, checkableRect = null, hasNamed = hasNamed, label = "",
+                )
             }
-            var checked: Boolean? = null
-            var labelNode = node
-            var selectedSource = node
+            if (checkDesc == null && inCheckableWindow && isSwitchWidget(n)) {
+                rectOf(n, tmpRect)
+                if (!tmpRect.isEmpty && tmpRect.width() <= geometry.width && tmpRect.height() <= geometry.height) {
+                    checkDesc = n
+                    checkRect = Rect(tmpRect)
+                    if (visited >= 40 && !needDescLabel) break
+                }
+            }
+            if (!hasNamed && inEditableWindow && hasExplicitName(n)) {
+                hasNamed = true
+            }
+            if (needDescLabel) {
+                val l = nodeLabel(n)
+                if (!l.isNullOrBlank()) {
+                    if (isSwitchWidget(n)) {
+                        if (switchLabel == null) switchLabel = l
+                    } else {
+                        if (firstLabel == null) firstLabel = l
+                        if (firstNonMediaLabel == null && !ListNavigation.isMediaOnlyNode(l, n.viewIdResourceName)) {
+                            firstNonMediaLabel = l
+                        }
+                    }
+                } else if (descendantIdLabel == null) {
+                    descendantIdLabel = AccessibilityLabels.humanizeViewId(n.viewIdResourceName)
+                }
+            }
+            if (visited == 40) {
+                checkableEnd = 40 + queue.size
+                if (!needDescLabel && checkDesc != null) break
+            }
+            if (visited < 40 || (needDescLabel && visited < 50)) {
+                val childCap = minOf(n.childCount, 20)
+                for (i in 0 until childCap) n.getChild(i)?.let { queue.add(it) }
+            }
+        }
+        val label = if (needDescLabel) {
+            val ownIdLabel = AccessibilityLabels.humanizeViewId(node.viewIdResourceName)
+            val chosen = firstNonMediaLabel ?: firstLabel ?: ownLabel ?: switchLabel ?: ownIdLabel ?: descendantIdLabel
+            if (!chosen.isNullOrBlank()) chosen.replace(WHITESPACE_REGEX, " ").trim().take(60)
+            else node.className?.toString()?.substringAfterLast('.')?.take(24) ?: "item"
+        } else {
+            if (!ownLabel.isNullOrBlank() && !ownIsSwitch) ownLabel.take(60) else ownHint.orEmpty().take(60)
+        }
+        return ClickableDescResult(
+            hasEditable = false,
+            checkable = checkDesc,
+            checkableRect = checkRect,
+            hasNamed = hasNamed,
+            label = label,
+        )
+    }
+
+    private fun collectInteractiveNode(
+        node: AccessibilityNodeInfo,
+        rect: Rect,
+        cls: String,
+        editable: Boolean,
+        isClick: Boolean,
+        isSw: Boolean,
+        viewId: String?,
+        geometry: ScreenGeometry,
+        out: MutableList<PickNode>,
+        seen: MutableSet<String>,
+        descQueue: ArrayDeque<AccessibilityNodeInfo>,
+        contextScratch: ContextScratch,
+    ) {
+        val checkableLike = node.isCheckable || isSw || cls.contains("Switch") ||
+            cls.contains("CheckBox") || cls.contains("RadioButton") || cls.contains("ToggleButton")
+        val clickable = isClick && rect.width() <= geometry.width && rect.height() <= geometry.height
+        if (!(clickable || checkableLike || editable)) return
+        if (clickable && !editable && rect.width() >= geometry.width && rect.height() >= geometry.height) return
+        val ownLabel = nodeLabel(node)
+        val ownHasExplicitName = !ownLabel.isNullOrBlank() || !node.hintText.isNullOrBlank() ||
+            AccessibilityLabels.humanizeViewId(viewId) != null
+        var boundsRect = rect
+        var kind = if (editable) "edit" else "tap"
+        var checked: Boolean? = null
+        var selectedSource = node
+        val label: String
+        val usedDescInspect: Boolean
+        val descHasNamed: Boolean
+        if (clickable && !editable && !checkableLike) {
+            val ownHint = if (ownLabel.isNullOrBlank()) {
+                runCatching { node.hintText?.toString()?.trim() }.getOrNull()?.takeIf { it.isNotEmpty() }
+            } else null
+            // Use contextScratch.parentRect so caller's `rect` (referenced by boundsRect) is never overwritten.
+            val desc = inspectClickableDescendants(
+                node, geometry, ownLabel, isSw, ownHint, ownHasExplicitName, descQueue, contextScratch.parentRect,
+            )
+            if (desc.hasEditable) return
+            usedDescInspect = true
+            descHasNamed = desc.hasNamed
+            if (desc.checkable != null) {
+                kind = "switch"
+                checked = desc.checkable.isChecked
+                selectedSource = desc.checkable
+                val cr = desc.checkableRect
+                if (cr != null && !cr.isEmpty) boundsRect = cr
+            }
+            label = desc.label
+        } else {
+            usedDescInspect = false
+            descHasNamed = false
             if (!editable && checkableLike) {
                 kind = "switch"
                 checked = node.isChecked
                 selectedSource = node
-            } else if (clickable && !editable) {
-                val check = findCheckableDescendant(node, geometry)
-                if (check != null) {
-                    kind = "switch"
-                    checked = check.isChecked
-                    selectedSource = check
-                    val cr = rectOf(check)
-                    if (!cr.isEmpty) boundsRect = cr
-                    labelNode = node
-                }
             }
-            val label = interactiveLabel(labelNode)
-            if (label.isBlank()) continue
-            val screenRect = Rect(geometry.left, geometry.top, geometry.right, geometry.bottom)
-            val visibleRect = Rect(boundsRect)
-            if (!visibleRect.intersect(screenRect)) continue
-            val tiny = NodeVisibilityPolicy.isTiny(
-                visibleRect.width(), visibleRect.height(), geometry.width, geometry.height,
-            )
-            val namedControl = hasExplicitName(node) || hasExplicitName(labelNode) ||
-                (tiny && hasNamedDescendant(node))
-            if (!NodeVisibilityPolicy.shouldKeepNode(
-                    kind, namedControl, visibleRect.width(), visibleRect.height(),
-                    geometry.width, geometry.height,
-                )
-            ) continue
-            val bounds = normalizeRect(boundsRect, geometry)
-            val key = label.lowercase() + "|" + kind + "|" + boundsRect.centerX() + "," + boundsRect.centerY()
-            if (!seen.add(key)) continue
-            val selected = when {
-                editable -> null
-                kind == "switch" || checkableLike ->
-                    node.isSelected || selectedSource.isSelected || selectedSource.isChecked
-                clickable -> node.isSelected || selectedSource.isSelected
-                else -> null
-            }
-            val context = if (editable) null else containerContext(node, label, geometry)
-            out.add(PickNode(
-                index = out.size + 1,
-                label = label,
-                kind = kind,
-                checked = checked,
-                selected = selected,
-                context = context,
-                bounds = bounds,
-                viewId = node.viewIdResourceName,
-            ))
+            label = interactiveLabel(node)
         }
+        if (label.isBlank()) return
+        val visibleRect = contextScratch.rect
+        visibleRect.set(boundsRect)
+        if (!visibleRect.intersect(geometry.left, geometry.top, geometry.right, geometry.bottom)) return
+        val tiny = NodeVisibilityPolicy.isTiny(
+            visibleRect.width(), visibleRect.height(), geometry.width, geometry.height,
+        )
+        val namedControl = ownHasExplicitName ||
+            (tiny && (if (usedDescInspect) descHasNamed else hasNamedDescendant(node)))
+        if (!NodeVisibilityPolicy.shouldKeepNode(
+                kind, namedControl, visibleRect.width(), visibleRect.height(),
+                geometry.width, geometry.height,
+            )
+        ) return
+        val bounds = normalizeRect(boundsRect, geometry)
+        val key = label.lowercase() + "|" + kind + "|" + boundsRect.centerX() + "," + boundsRect.centerY()
+        if (!seen.add(key)) return
+        val selected = when {
+            editable -> null
+            kind == "switch" || checkableLike ->
+                node.isSelected || selectedSource.isSelected || selectedSource.isChecked
+            clickable -> node.isSelected || selectedSource.isSelected
+            else -> null
+        }
+        val context = if (editable) null else containerContext(node, label, geometry, contextScratch)
+        out.add(PickNode(
+            index = out.size + 1,
+            label = label,
+            kind = kind,
+            checked = checked,
+            selected = selected,
+            context = context,
+            bounds = bounds,
+            viewId = viewId,
+        ))
+    }
+
+    private fun finalizePickNodes(out: List<PickNode>, max: Int): List<PickNode> {
+        if (max <= 0 || out.isEmpty()) return emptyList()
         // Deprioritize headerless feed action bars clipped at the top edge (scrolled-off posts).
         val ordered = out.sortedBy { n ->
             val clippedHeaderless = n.bounds.top < 190 && n.context.isNullOrBlank() &&
@@ -1501,26 +1732,289 @@ class PixelDriveWindows : AccessibilityService() {
         }
     }
 
-    /** Short parent card/row/dialog context (up to 96 chars) without bleeding across sibling cards. */
-    private fun containerContext(node: AccessibilityNodeInfo, ownLabel: String, geometry: ScreenGeometry): String? {
-        val own = normalizeLabel(ownLabel)
-        val genericActions = setOf(
-            "like", "unlike", "reply", "repost", "retweet", "share", "bookmark", "save", "more",
-            "menu", "options", "follow", "following", "comment", "send", "open", "close",
-            "post", "video", "unmute", "mute", "impressions", "views", "image", "photo", "quote",
-            "ok", "okay", "cancel", "yes", "no", "dismiss", "accept", "allow", "continue", "got it",
+    private fun interactiveNodesFromRoot(
+        root: AccessibilityNodeInfo,
+        geometry: ScreenGeometry,
+        max: Int,
+    ): List<PickNode> {
+        val out = mutableListOf<PickNode>()
+        val candidateLimit = max * 2
+        val seen = HashSet<String>()
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        val descQueue = ArrayDeque<AccessibilityNodeInfo>()
+        val contextScratch = ContextScratch()
+        val tmpRect = Rect()
+        queue.add(root)
+        var visited = 0
+        while (queue.isNotEmpty() && visited < 700 && out.size < candidateLimit) {
+            val node = queue.removeFirst()
+            visited++
+            val childCap = minOf(node.childCount, 40)
+            for (i in 0 until childCap) node.getChild(i)?.let { queue.add(it) }
+            val rect = rectOf(node, tmpRect)
+            if (rect.isEmpty) continue
+            val isEd = node.isEditable
+            if (node.isPassword || (isEd && PixelDriveEditor.sensitive(node.inputType))) continue
+            val cls = node.className?.toString().orEmpty()
+            val editable = isEd || cls.contains("EditText") || cls.contains("SearchBar")
+            collectInteractiveNode(
+                node, rect, cls, editable, node.isClickable, isSwitchWidget(node),
+                node.viewIdResourceName, geometry, out, seen, descQueue, contextScratch,
+            )
+        }
+        return finalizePickNodes(out, max)
+    }
+
+    /** Single header resolution plus interactive nodes, avoiding duplicate window IPCs during settle polls. */
+    fun foregroundAndInteractiveNodes(max: Int = 40): Pair<String?, List<PickNode>> {
+        val header = resolveSnapshotHeader()
+        val root = header.root ?: return header.foregroundPackage to emptyList()
+        return header.foregroundPackage to interactiveNodesFromRoot(root, currentGeometry(), max)
+    }
+
+    /**
+     * Single-pass accessibility snapshot collecting foreground/denial/IME/focus metadata,
+     * chrome fingerprint, screen title, visible non-clickable text, and interactive nodes
+     * in one BFS walk over the focused window root.
+     */
+    fun captureStepSnapshot(
+        maxNodes: Int = 40,
+        includeNodes: Boolean = true,
+        includeText: Boolean = true,
+        maxTextChars: Int = ScreenTextExtractor.DEFAULT_MAX_CHARS,
+    ): StepSnapshot {
+        val header = resolveSnapshotHeader()
+        val root = header.root
+            ?: return StepSnapshot(
+                foregroundPackage = header.foregroundPackage,
+                foregroundDenied = header.foregroundDenied,
+                keyboardVisible = header.keyboardVisible,
+                focusedElement = null,
+                screenTitle = null,
+                visibleText = "",
+                chromeHash = "",
+                nodes = emptyList(),
+            )
+        val window = header.window
+        val pkg = header.rootPackage ?: ""
+        val geometry = currentGeometry()
+        val focusedLabel = formatFocusedLabel(header.focusedField)
+        val chromeEnabled = window != null &&
+            window.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD &&
+            window.type != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY
+        val wantNodes = includeNodes && maxNodes > 0
+        val candidateLimit = if (wantNodes) maxNodes * 2 else 0
+        val topCutoff = geometry.top + (geometry.height * 0.36f).toInt()
+
+        val out = ArrayList<PickNode>(if (wantNodes) minOf(candidateLimit, 80) else 0)
+        val seen = HashSet<String>()
+        val chromeNodes = ArrayList<ChromeFingerprint.ChromeNode>(if (chromeEnabled) 32 else 0)
+        val textItems = ArrayList<ScreenTextItem>(if (includeText) 48 else 0)
+        val descQueue = ArrayDeque<AccessibilityNodeInfo>()
+        val contextScratch = ContextScratch()
+        val tmpRect = Rect()
+
+        var bestHeading: String? = null
+        var bestHeadingY = Int.MAX_VALUE
+        var bestToolbar: String? = null
+        var bestToolbarY = Int.MAX_VALUE
+
+        val qNodes = ArrayList<AccessibilityNodeInfo>(128)
+        var qFlags = IntArray(256)
+        var head = 0
+        val initialFlags =
+            (if (wantNodes) FLAG_NODES else 0) or
+            (if (chromeEnabled) FLAG_CHROME else 0) or
+            (if (includeText) FLAG_TEXT else 0) or
+            FLAG_TITLE
+        qNodes.add(root)
+        qFlags[0] = initialFlags
+
+        var nodesVisited = 0
+        var chromeVisited = 0
+        var textVisited = 0
+        var titleVisited = 0
+
+        while (head < qNodes.size) {
+            val needNodes = wantNodes && nodesVisited < 700 && out.size < candidateLimit
+            val needChrome = chromeEnabled && chromeVisited < 260 && chromeNodes.size < 120
+            val needText = includeText && textVisited < 260 && textItems.size < 80
+            val needTitle = titleVisited < 120
+            if (!needNodes && !needChrome && !needText && !needTitle) break
+
+            val node = qNodes[head]
+            val flags = qFlags[head]
+            head++
+            val doNodes = needNodes && (flags and FLAG_NODES) != 0
+            val doChrome = needChrome && (flags and FLAG_CHROME) != 0
+            val doText = needText && (flags and FLAG_TEXT) != 0
+            val doTitle = needTitle && (flags and FLAG_TITLE) != 0
+            if (!doNodes && !doChrome && !doText && !doTitle) continue
+
+            if (doNodes) nodesVisited++
+            if (doChrome) chromeVisited++
+            if (doText) textVisited++
+            if (doTitle) titleVisited++
+
+            val isPwd = node.isPassword
+            val inputType = node.inputType
+            val isEd = node.isEditable
+            val isPwdOrEdSensitive = isPwd || (isEd && PixelDriveEditor.sensitive(inputType))
+            val isSensitiveText = if (doText) {
+                isPwdOrEdSensitive || SecurityGuardrails.sensitiveField(false, inputType, null)
+            } else isPwdOrEdSensitive
+            val cls = node.className?.toString().orEmpty()
+            val scrollable = if (doChrome) node.isScrollable else false
+            val chromeKeepChildren = doChrome && !ChromeFingerprint.isExcludedScrollable(cls, "", scrollable)
+            val textKeepChildren = doText && !isSensitiveText
+            val nodesKeepChildren = doNodes && nodesVisited < 700 && out.size < candidateLimit
+            val titleKeepChildren = doTitle && titleVisited < 120
+
+            val baseChildFlags =
+                (if (nodesKeepChildren) FLAG_NODES else 0) or
+                (if (chromeKeepChildren && chromeVisited < 260 && chromeNodes.size < 120) FLAG_CHROME else 0) or
+                (if (textKeepChildren && textVisited < 260 && textItems.size < 80) FLAG_TEXT else 0) or
+                (if (titleKeepChildren) FLAG_TITLE else 0)
+
+            if (baseChildFlags != 0) {
+                val maxCap = when {
+                    (baseChildFlags and FLAG_NODES) != 0 -> 40
+                    (baseChildFlags and (FLAG_CHROME or FLAG_TEXT)) != 0 -> 30
+                    else -> 24
+                }
+                val count = minOf(node.childCount, maxCap)
+                for (i in 0 until count) {
+                    val child = node.getChild(i) ?: continue
+                    var cf = baseChildFlags
+                    if (i >= 30) cf = cf and (FLAG_CHROME or FLAG_TEXT).inv()
+                    if (i >= 24) cf = cf and FLAG_TITLE.inv()
+                    if (cf != 0) {
+                        val idx = qNodes.size
+                        if (idx >= qFlags.size) qFlags = qFlags.copyOf(qFlags.size * 2)
+                        qNodes.add(child)
+                        qFlags[idx] = cf
+                    }
+                }
+            }
+
+            val rect = rectOf(node, tmpRect)
+            if (rect.isEmpty) continue
+            val onScreen = rect.right > geometry.left && rect.left < geometry.right &&
+                rect.bottom > geometry.top && rect.top < geometry.bottom
+
+            val isClick = if (doTitle || doText || doNodes) node.isClickable else false
+            val isSw = if (doTitle || doText || doNodes) isSwitchWidget(node) else false
+            val rawText = if (!isPwdOrEdSensitive && (doChrome || doTitle || doText)) node.text?.toString() else null
+            val rawDesc = if (!isPwdOrEdSensitive && doChrome) node.contentDescription?.toString() else null
+            val viewId = if (doChrome || doTitle || doNodes) node.viewIdResourceName else null
+
+            if (chromeKeepChildren && onScreen && node.isVisibleToUser) {
+                val nr = normalizeRect(rect, geometry)
+                if (nr.top <= 180 || nr.bottom >= 850) {
+                    val label = firstNonBlank(rawDesc, rawText).orEmpty()
+                    if (label.isNotBlank() || !viewId.isNullOrBlank()) {
+                        chromeNodes.add(
+                            ChromeFingerprint.ChromeNode(
+                                role = cls.substringAfterLast('.'),
+                                viewId = viewId,
+                                label = label,
+                                bounds = nr,
+                                isScrollable = scrollable,
+                                isSelected = node.isSelected,
+                                className = cls,
+                                isTransientWindow = false,
+                            )
+                        )
+                    }
+                }
+            }
+
+            if (doTitle && !isPwdOrEdSensitive && !isEd && !isSw && rect.top >= geometry.top && rect.top <= topCutoff) {
+                val cleanTitle = rawText?.replace(WHITESPACE_REGEX, " ")?.trim()
+                if (!cleanTitle.isNullOrEmpty() && cleanTitle.length in 2..60 && cleanTitle.any { it.isLetter() }) {
+                    val idLower = viewId.orEmpty().lowercase()
+                    val isToolbarTitle = idLower.contains("title") || idLower.contains("header") || idLower.contains("toolbar")
+                    val isHeading = node.isHeading || (cls.endsWith("TextView") && !isClick && isToolbarTitle)
+                    if (isHeading && rect.top < bestHeadingY) {
+                        bestHeading = cleanTitle
+                        bestHeadingY = rect.top
+                    } else if (isToolbarTitle && rect.top < bestToolbarY) {
+                        bestToolbar = cleanTitle
+                        bestToolbarY = rect.top
+                    }
+                }
+            }
+
+            if (textKeepChildren && onScreen && !isEd && !isClick && !isSw) {
+                val trimmed = rawText?.trim()
+                if (!trimmed.isNullOrEmpty()) {
+                    textItems.add(
+                        ScreenTextItem(
+                            text = trimmed,
+                            isClickable = false,
+                            isEditable = false,
+                            isPassword = false,
+                            isSensitive = false,
+                        )
+                    )
+                }
+            }
+
+            if (doNodes && !isPwdOrEdSensitive) {
+                val editable = isEd || cls.contains("EditText") || cls.contains("SearchBar")
+                collectInteractiveNode(
+                    node, rect, cls, editable, isClick, isSw, viewId,
+                    geometry, out, seen, descQueue, contextScratch,
+                )
+            }
+        }
+
+        val screenTitle = bestHeading ?: bestToolbar ?: window?.title?.toString()?.replace(WHITESPACE_REGEX, " ")?.trim()
+            ?.takeIf { it.length in 2..60 && it.any(Char::isLetter) }
+        val chromeHash = if (chromeEnabled) ChromeFingerprint.hash(pkg, chromeNodes) else ""
+        val visibleText = if (includeText && textItems.isNotEmpty()) {
+            OtpAndSecretMask.maskSecretsInText(ScreenTextExtractor.extract(textItems, maxTextChars))
+        } else ""
+        val nodes = finalizePickNodes(out, maxNodes)
+        return StepSnapshot(
+            foregroundPackage = header.foregroundPackage,
+            foregroundDenied = header.foregroundDenied,
+            keyboardVisible = header.keyboardVisible,
+            focusedElement = focusedLabel,
+            screenTitle = screenTitle,
+            visibleText = visibleText,
+            chromeHash = chromeHash,
+            nodes = nodes,
         )
-        val countRegex = Regex("^\\d+(?:[.,]\\d+)?[kKmM]?$")
-        val timeRegex = Regex("^[·\\s]*\\d+\\s*[smhd]$", RegexOption.IGNORE_CASE)
-        val scrollContainers = listOf("RecyclerView", "ListView", "ScrollView", "NestedScrollView", "ViewPager", "WebView", "GridView")
-        var bestLabels: List<String> = emptyList()
+    }
+
+    /** Compact visible clickable/checkable/editable nodes for the NPU screen agent. */
+    fun interactiveNodes(max: Int = 40): List<PickNode> {
+        val (_, root, _) = focusedRootInfo() ?: return emptyList()
+        return interactiveNodesFromRoot(root, currentGeometry(), max)
+    }
+
+    /** Short parent card/row/dialog context (up to 96 chars) without bleeding across sibling cards. */
+    private fun containerContext(
+        node: AccessibilityNodeInfo,
+        ownLabel: String,
+        geometry: ScreenGeometry,
+        scratch: ContextScratch? = null,
+    ): String? {
+        val own = normalizeLabel(ownLabel)
+        val sc = scratch ?: ContextScratch()
+        var bestLabels = sc.bestLabels.also { it.clear() }
+        var levelLabels = sc.levelLabels.also { it.clear() }
+        val seen = sc.seen
+        val queue = sc.queue
+        val parentRect = sc.parentRect
         var bestTitle: String? = null
         var parent = node.parent
         var level = 0
         while (parent != null && level < 5) {
-            val pr = rectOf(parent)
+            val pr = rectOf(parent, parentRect)
             val pCls = parent.className?.toString().orEmpty()
-            val isScrollContainer = scrollContainers.any { pCls.contains(it) }
+            val isScrollContainer = isScrollContainerClass(pCls)
             val heightRatio = if (geometry.height > 0) pr.height().toDouble() / geometry.height else 1.0
             if (isScrollContainer || heightRatio > 0.65) {
                 // Never cross a list/feed scroll boundary or pull context from sibling cards.
@@ -1531,26 +2025,27 @@ class PixelDriveWindows : AccessibilityService() {
                 continue
             }
             if (!pr.isEmpty && pr.width() <= geometry.width && heightRatio <= 0.60) {
-                val levelLabels = mutableListOf<String>()
+                levelLabels.clear()
+                seen.clear()
+                queue.clear()
                 var levelTitle: String? = null
-                val seen = mutableSetOf<String>()
-                val queue = ArrayDeque<AccessibilityNodeInfo>()
                 queue.add(parent)
                 var visited = 0
                 while (queue.isNotEmpty() && visited < 100 && levelLabels.size < 16) {
                     val n = queue.removeFirst()
                     visited++
                     val nCls = n.className?.toString().orEmpty()
-                    if (n !== parent && scrollContainers.any { nCls.contains(it) }) continue
-                    for (i in 0 until minOf(n.childCount, 40)) n.getChild(i)?.let { queue.add(it) }
+                    if (n !== parent && isScrollContainerClass(nCls)) continue
+                    val childCap = minOf(n.childCount, 40)
+                    for (i in 0 until childCap) n.getChild(i)?.let { queue.add(it) }
                     if (n.isPassword || SecurityGuardrails.sensitiveField(false, n.inputType, null)) continue
                     val text = n.text?.toString()?.trim()
                     val desc = if (text.isNullOrEmpty()) n.contentDescription?.toString()?.trim() else null
-                    val raw = (text ?: desc)?.replace(Regex("\\s+"), " ")?.trim().orEmpty()
+                    val raw = (text ?: desc)?.replace(WHITESPACE_REGEX, " ")?.trim().orEmpty()
                     if (raw.length < 2 || raw.length > 300) continue
-                    if (countRegex.matches(raw) || timeRegex.matches(raw)) continue
+                    if (COUNT_REGEX.matches(raw) || TIME_REGEX.matches(raw)) continue
                     val norm = normalizeLabel(raw)
-                    if (norm.isEmpty() || norm == own || norm in genericActions) continue
+                    if (norm.isEmpty() || norm == own || norm in GENERIC_ACTIONS) continue
                     if (raw.contains("with grok", ignoreCase = true) || norm == "post options") continue
                     if (!seen.add(norm)) continue
                     val id = n.viewIdResourceName.orEmpty().lowercase()
@@ -1560,10 +2055,12 @@ class PixelDriveWindows : AccessibilityService() {
                     levelLabels.add(raw)
                 }
                 if (levelTitle != null || levelLabels.isNotEmpty()) {
-                    bestLabels = levelLabels
-                    bestTitle = levelTitle ?: bestTitle
                     val hasAuthor = levelLabels.any { it.startsWith("@") && it.length <= 31 } ||
                         levelLabels.any { it.length in 2..28 && !it.startsWith("@") && !it.endsWith(".") }
+                    val tmp = bestLabels
+                    bestLabels = levelLabels
+                    levelLabels = tmp
+                    bestTitle = levelTitle ?: bestTitle
                     if (levelTitle != null || hasAuthor || heightRatio >= 0.42) break
                 }
             }
@@ -1579,7 +2076,7 @@ class PixelDriveWindows : AccessibilityService() {
                 if (name != null && name != handle) add(name)
                 if (snippet != null && snippet != handle && snippet != name) add(snippet)
             }
-            return parts.joinToString(" ").replace(Regex("\\s+"), " ").trim().take(96).ifEmpty { null }
+            return parts.joinToString(" ").replace(WHITESPACE_REGEX, " ").trim().take(96).ifEmpty { null }
         }
         return null
     }
@@ -1600,7 +2097,7 @@ class PixelDriveWindows : AccessibilityService() {
             val rect = rectOf(node)
             if (rect.isEmpty) continue
             for (part in listOfNotNull(node.text?.toString(), node.contentDescription?.toString())) {
-                val clean = part.replace(Regex("\\s+"), " ").trim()
+                val clean = part.replace(WHITESPACE_REGEX, " ").trim()
                 if (clean.length in 2..48 && seen.add(clean.lowercase())) {
                     out.add(clean)
                     if (out.size >= max) break
@@ -1623,15 +2120,17 @@ class PixelDriveWindows : AccessibilityService() {
             val accepted = runCatching {
                 takeScreenshot(
                     Display.DEFAULT_DISPLAY,
-                    mainExecutor,
+                    ensureScreenshotExecutor(),
                     object : TakeScreenshotCallback {
                         override fun onSuccess(result: ScreenshotResult) {
                             val copy = runCatching {
                                 val buffer = result.hardwareBuffer
-                                val wrapped = Bitmap.wrapHardwareBuffer(buffer, result.colorSpace)
-                                val bitmap = wrapped?.copy(Bitmap.Config.ARGB_8888, false)
-                                buffer.close()
-                                bitmap
+                                try {
+                                    val wrapped = Bitmap.wrapHardwareBuffer(buffer, result.colorSpace)
+                                    wrapped?.copy(Bitmap.Config.ARGB_8888, false)
+                                } finally {
+                                    runCatching { buffer.close() }
+                                }
                             }.getOrNull()
                             onResult(copy)
                         }

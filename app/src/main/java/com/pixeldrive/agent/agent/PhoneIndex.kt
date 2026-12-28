@@ -73,6 +73,14 @@ class PhoneIndex(
     val settingsDestinations: List<SettingsDestination> = settingsDestinations.sortedBy { it.label.lowercase() }
 
     private val appsByPackage: Map<String, PhoneApp> = this.apps.associateBy { it.packageName }
+    private val indexedApps: List<IndexedApp> = this.apps.map { app ->
+        IndexedApp(
+            app = app,
+            normalizedPackage = normalizeQuery(app.packageName),
+            packageTokens = packageTokens(app.packageName),
+            candidates = candidateStrings(app),
+        )
+    }
     private val deepLinksByScheme: Map<String, List<Pair<PhoneApp, DeepLinkPattern>>> = run {
         val map = HashMap<String, MutableList<Pair<PhoneApp, DeepLinkPattern>>>()
         for (app in this.apps) {
@@ -83,7 +91,7 @@ class PhoneIndex(
         }
         map
     }
-    fun appLabels(): List<String> = apps.map { it.label }.distinctBy { it.lowercase() }
+    fun appLabels(): List<String> = apps.map { it.label }.distinctBy { it.lowercase(Locale.ROOT) }
 
     /** Distinct deep-link schemes discovered for one installed package. */
     fun deepLinkSchemesFor(packageName: String): List<String> =
@@ -135,7 +143,7 @@ class PhoneIndex(
         val colon = trimmed.indexOf(':')
         if (colon <= 0) return null
         val scheme = trimmed.substring(0, colon).lowercase(Locale.ROOT)
-        if (!scheme.matches(Regex("[a-z][a-z0-9+.-]*"))) return null
+        if (!DEEP_LINK_SCHEME_REGEX.matches(scheme)) return null
         val rest = trimmed.substring(colon + 1)
         val host = if (rest.startsWith("//")) {
             val authority = rest.removePrefix("//")
@@ -151,12 +159,11 @@ class PhoneIndex(
     private fun deepLinkHostScore(patternHost: String?, uriHost: String?): Int {
         val pattern = patternHost?.trim()?.lowercase(Locale.ROOT)?.takeIf { it.isNotEmpty() } ?: return 1
         if (uriHost.isNullOrBlank()) return -1
-        val host = uriHost.lowercase(Locale.ROOT)
         if (pattern.startsWith("*.")) {
             val suffix = pattern.removePrefix("*.")
-            return if (suffix.isNotEmpty() && host.endsWith(".$suffix")) 2 else -1
+            return if (suffix.isNotEmpty() && uriHost.endsWith(".$suffix")) 2 else -1
         }
-        return if (host == pattern) 3 else -1
+        return if (uriHost == pattern) 3 else -1
     }
 
     fun settingsFor(page: SettingsPage): SettingsDestination? =
@@ -168,48 +175,56 @@ class PhoneIndex(
         embedder: ((String) -> FloatArray)? = null,
         isDenied: (String) -> Boolean = { false },
     ): AppMatch? {
-        val qNorm = normalizeQuery(query)
+        val queryTrimmed = query.trim()
+        val qNorm = normalizeQuery(queryTrimmed)
         val qCompact = compact(qNorm)
         if (qNorm.isEmpty() || qCompact.isEmpty()) return null
-        val pool = apps.filterNot { isDenied(it.packageName) }
+        val pool = indexedApps.filterNot { isDenied(it.app.packageName) }
         if (pool.isEmpty()) return null
 
         // 1. Exact label, alias, package name or package tail.
-        pool.firstOrNull { app ->
-            val candidates = candidateStrings(app)
-            candidates.any { cand ->
-                cand.normalized == qNorm || cand.compact == qCompact ||
-                    app.packageName.equals(query.trim(), ignoreCase = true) ||
-                    normalizeQuery(app.packageName) == qNorm
-            }
-        }?.let { return AppMatch(it, AppMatchKind.EXACT, 1f) }
+        pool.firstOrNull { entry ->
+            entry.candidates.isNotEmpty() && (
+                entry.app.packageName.equals(queryTrimmed, ignoreCase = true) ||
+                    entry.normalizedPackage == qNorm ||
+                    entry.candidates.any { cand -> cand.normalized == qNorm || cand.compact == qCompact }
+                )
+        }?.let { return AppMatch(it.app, AppMatchKind.EXACT, 1f) }
 
         // 1b. Exact match after stripping a common platform/vendor prefix (e.g. "Google Maps" -> "Maps").
-        val unprefixed = qNorm.replaceFirst(Regex("^(?:google|android|samsung|microsoft)\\s+"), "").trim()
+        val unprefixed = VENDOR_PREFIX_REGEX.replaceFirst(qNorm, "").trim()
         if (unprefixed.isNotEmpty() && unprefixed != qNorm) {
             val uCompact = compact(unprefixed)
-            pool.firstOrNull { app ->
-                candidateStrings(app).any { cand -> cand.normalized == unprefixed || cand.compact == uCompact }
-            }?.let { return AppMatch(it, AppMatchKind.EXACT, 0.98f) }
+            pool.firstOrNull { entry ->
+                entry.candidates.any { cand -> cand.normalized == unprefixed || cand.compact == uCompact }
+            }?.let { return AppMatch(it.app, AppMatchKind.EXACT, 0.98f) }
         }
 
         // 1c. Exact match on a distinctive package-name segment (e.g. "twitter" -> com.twitter.android).
         if (qNorm.length >= 3 && !qNorm.contains(' ')) {
-            pool.firstOrNull { app ->
-                packageTokens(app.packageName).any { it == qNorm || it == qCompact }
-            }?.let { return AppMatch(it, AppMatchKind.EXACT, 0.96f) }
+            pool.firstOrNull { entry ->
+                entry.packageTokens.any { it == qNorm || it == qCompact }
+            }?.let { return AppMatch(it.app, AppMatchKind.EXACT, 0.96f) }
         }
 
         // 2. High-confidence fuzzy label/alias/package matching only (>= 0.80).
-        return pool.mapNotNull { app ->
-            val best = candidateStrings(app).maxOfOrNull { cand -> fuzzyScore(qNorm, qCompact, cand) } ?: 0f
-            if (best >= FUZZY_MIN) AppMatch(app, AppMatchKind.FUZZY, best) else null
+        val qTokens = splitNonEmptySpaces(qNorm)
+        return pool.mapNotNull { entry ->
+            val best = entry.candidates.maxOfOrNull { cand -> fuzzyScore(qNorm, qCompact, qTokens, cand) } ?: 0f
+            if (best >= FUZZY_MIN) AppMatch(entry.app, AppMatchKind.FUZZY, best) else null
         }.sortedWith(
             compareByDescending<AppMatch> { it.score }.thenBy { it.app.label.length }.thenBy { it.app.label },
         ).firstOrNull()
     }
 
-    private data class Candidate(val normalized: String, val compact: String)
+    private class IndexedApp(
+        val app: PhoneApp,
+        val normalizedPackage: String,
+        val packageTokens: List<String>,
+        val candidates: List<Candidate>,
+    )
+
+    private class Candidate(val normalized: String, val compact: String, val tokens: List<String>)
 
     private fun candidateStrings(app: PhoneApp): List<Candidate> {
         val strings = buildSet {
@@ -220,11 +235,11 @@ class PhoneIndex(
         }
         return strings.mapNotNull { raw ->
             val n = normalizeQuery(raw)
-            if (n.isEmpty()) null else Candidate(n, compact(n))
+            if (n.isEmpty()) null else Candidate(n, compact(n), splitNonEmptySpaces(n))
         }
     }
 
-    private fun fuzzyScore(qNorm: String, qCompact: String, cand: Candidate): Float {
+    private fun fuzzyScore(qNorm: String, qCompact: String, qTokens: List<String>, cand: Candidate): Float {
         val cNorm = cand.normalized
         val cCompact = cand.compact
         if (cNorm.isEmpty() || cCompact.isEmpty()) return 0f
@@ -235,10 +250,8 @@ class PhoneIndex(
         if (cCompact.length >= 3 && qCompact.startsWith(cCompact)) return 0.82f
         if (qCompact.length >= 3 && cCompact.contains(qCompact)) return 0.80f
 
-        val qTokens = qNorm.split(' ').filter { it.isNotEmpty() }
-        val cTokens = cNorm.split(' ').filter { it.isNotEmpty() }
-        if (qTokens.isNotEmpty() && cTokens.isNotEmpty()) {
-            val hits = qTokens.count { it in cTokens }
+        if (qTokens.isNotEmpty() && cand.tokens.isNotEmpty()) {
+            val hits = qTokens.count { it in cand.tokens }
             if (hits == qTokens.size) return 0.86f
         }
 
@@ -252,6 +265,81 @@ class PhoneIndex(
         private const val TAG = "PixelDriveApps"
         private const val MAX_DEEP_LINKS_PER_APP = 64
         private const val FUZZY_MIN = 0.80f
+
+        private val DEEP_LINK_SCHEME_REGEX = Regex("[a-z][a-z0-9+.-]*")
+        private val VENDOR_PREFIX_REGEX = Regex("^(?:google|android|samsung|microsoft)\\s+")
+        private val NON_ALNUM_REGEX = Regex("[^a-z0-9]+")
+        private val STOP_WORDS_REGEX = Regex("\\b(?:the|app|application|please|open|launch|start)\\b")
+        private val ALIAS_BRAND_REGEX = Regex("(?i)\\b(?:google|samsung|android|official|mobile|app)\\b")
+        private val CAMEL_BOUNDARY_REGEX = Regex("(?<=[a-z0-9])(?=[A-Z])")
+        private val PKG_SEP_REGEX = Regex("[_\\-.]+")
+
+        private val GENERIC_SETTINGS_LABELS = setOf(
+            "settings", "display", "sound", "apps", "battery", "location", "notifications",
+        )
+
+        private val DEFAULT_SETTINGS: List<SettingsDestination> = listOf(
+            SettingsDestination("Wi-Fi", Settings.ACTION_WIFI_SETTINGS, SettingsPage.WIFI, listOf("wifi", "wi-fi", "wireless", "internet")),
+            SettingsDestination("Bluetooth", Settings.ACTION_BLUETOOTH_SETTINGS, SettingsPage.BLUETOOTH, listOf("bluetooth")),
+            SettingsDestination("Display", Settings.ACTION_DISPLAY_SETTINGS, SettingsPage.DISPLAY, listOf("display", "screen", "brightness", "dark mode", "dark theme")),
+            SettingsDestination("Sound", Settings.ACTION_SOUND_SETTINGS, SettingsPage.SOUND, listOf("sound", "volume", "speaker")),
+            SettingsDestination("Battery", Intent.ACTION_POWER_USAGE_SUMMARY, SettingsPage.BATTERY, listOf("battery", "battery usage")),
+            SettingsDestination("Battery saver", Settings.ACTION_BATTERY_SAVER_SETTINGS, SettingsPage.BATTERY_SAVER, listOf("battery saver", "power saving")),
+            SettingsDestination("Apps", Settings.ACTION_APPLICATION_SETTINGS, SettingsPage.APPS, listOf("apps", "applications", "app info")),
+            SettingsDestination("Settings", Settings.ACTION_SETTINGS, SettingsPage.GENERAL, listOf("settings", "system settings", "preferences")),
+            SettingsDestination("Location", Settings.ACTION_LOCATION_SOURCE_SETTINGS, SettingsPage.LOCATION, listOf("location", "gps", "location services")),
+            SettingsDestination("Security", Settings.ACTION_SECURITY_SETTINGS, SettingsPage.SECURITY, listOf("security", "lock screen")),
+            SettingsDestination("Accessibility", Settings.ACTION_ACCESSIBILITY_SETTINGS, SettingsPage.ACCESSIBILITY, listOf("accessibility")),
+            SettingsDestination("About phone", Settings.ACTION_DEVICE_INFO_SETTINGS, SettingsPage.ABOUT_PHONE, listOf("about phone", "about device", "device info")),
+            SettingsDestination("Data usage", Settings.ACTION_DATA_USAGE_SETTINGS, SettingsPage.DATA_USAGE, listOf("data usage", "mobile data", "network usage")),
+            SettingsDestination("Night display", Settings.ACTION_NIGHT_DISPLAY_SETTINGS, SettingsPage.NIGHT_DISPLAY, listOf("night display", "night light", "blue light")),
+            SettingsDestination("NFC", Settings.ACTION_NFC_SETTINGS, SettingsPage.NFC, listOf("nfc")),
+        )
+
+        private class SettingsAliasIndex(
+            val page: SettingsPage,
+            val normalized: List<String>,
+            val compact: List<String>,
+            val goalAliases: List<String>,
+        )
+
+        private val SETTINGS_ALIASES: List<SettingsAliasIndex> = DEFAULT_SETTINGS
+            .filter { it.page != SettingsPage.GENERAL }
+            .map { dest ->
+                val normalized = dest.aliases.map { NON_ALNUM_REGEX.replace(it.lowercase(Locale.ROOT), " ").trim() }
+                SettingsAliasIndex(
+                    page = dest.page,
+                    normalized = normalized,
+                    compact = normalized.map { it.replace(" ", "") },
+                    goalAliases = normalized.filter { it.length >= 3 },
+                )
+            }
+
+        private val KEYWORD_ALIASES: List<Pair<String, List<String>>> = listOf(
+            "camera" to listOf("camera", "cam"),
+            "camcorder" to listOf("camera", "camcorder"),
+            "clock" to listOf("clock", "alarm", "timer"),
+            "photo" to listOf("photos", "photo", "gallery"),
+            "gallery" to listOf("gallery", "photos", "photo"),
+            "map" to listOf("maps", "map", "navigation"),
+            "message" to listOf("messages", "message", "messaging", "sms", "texts"),
+            "sms" to listOf("messages", "message", "sms"),
+            "phone" to listOf("phone", "dialer"),
+            "dialer" to listOf("dialer", "phone"),
+            "setting" to listOf("settings", "settings app"),
+            "calendar" to listOf("calendar", "events"),
+            "contact" to listOf("contacts", "people"),
+            "calculator" to listOf("calculator", "calc"),
+            "file" to listOf("files", "file manager", "documents"),
+            "browser" to listOf("browser", "internet"),
+            "chrome" to listOf("browser", "chrome"),
+            "music" to listOf("music", "music player"),
+            "youtube" to listOf("youtube", "videos"),
+            "twitter" to listOf("twitter", "x"),
+            "instagram" to listOf("instagram", "insta"),
+            "whatsapp" to listOf("whatsapp", "whats app"),
+            "spotify" to listOf("spotify", "music"),
+        )
 
         @Volatile private var cached: PhoneIndex? = null
         private val refreshExecutor = Executors.newSingleThreadExecutor { r ->
@@ -383,39 +471,22 @@ class PhoneIndex(
             }
         }
 
-        internal fun defaultSettings(): List<SettingsDestination> = listOf(
-            SettingsDestination("Wi-Fi", Settings.ACTION_WIFI_SETTINGS, SettingsPage.WIFI, listOf("wifi", "wi-fi", "wireless", "internet")),
-            SettingsDestination("Bluetooth", Settings.ACTION_BLUETOOTH_SETTINGS, SettingsPage.BLUETOOTH, listOf("bluetooth")),
-            SettingsDestination("Display", Settings.ACTION_DISPLAY_SETTINGS, SettingsPage.DISPLAY, listOf("display", "screen", "brightness", "dark mode", "dark theme")),
-            SettingsDestination("Sound", Settings.ACTION_SOUND_SETTINGS, SettingsPage.SOUND, listOf("sound", "volume", "speaker")),
-            SettingsDestination("Battery", Intent.ACTION_POWER_USAGE_SUMMARY, SettingsPage.BATTERY, listOf("battery", "battery usage")),
-            SettingsDestination("Battery saver", Settings.ACTION_BATTERY_SAVER_SETTINGS, SettingsPage.BATTERY_SAVER, listOf("battery saver", "power saving")),
-            SettingsDestination("Apps", Settings.ACTION_APPLICATION_SETTINGS, SettingsPage.APPS, listOf("apps", "applications", "app info")),
-            SettingsDestination("Settings", Settings.ACTION_SETTINGS, SettingsPage.GENERAL, listOf("settings", "system settings", "preferences")),
-            SettingsDestination("Location", Settings.ACTION_LOCATION_SOURCE_SETTINGS, SettingsPage.LOCATION, listOf("location", "gps", "location services")),
-            SettingsDestination("Security", Settings.ACTION_SECURITY_SETTINGS, SettingsPage.SECURITY, listOf("security", "lock screen")),
-            SettingsDestination("Accessibility", Settings.ACTION_ACCESSIBILITY_SETTINGS, SettingsPage.ACCESSIBILITY, listOf("accessibility")),
-            SettingsDestination("About phone", Settings.ACTION_DEVICE_INFO_SETTINGS, SettingsPage.ABOUT_PHONE, listOf("about phone", "about device", "device info")),
-            SettingsDestination("Data usage", Settings.ACTION_DATA_USAGE_SETTINGS, SettingsPage.DATA_USAGE, listOf("data usage", "mobile data", "network usage")),
-            SettingsDestination("Night display", Settings.ACTION_NIGHT_DISPLAY_SETTINGS, SettingsPage.NIGHT_DISPLAY, listOf("night display", "night light", "blue light")),
-            SettingsDestination("NFC", Settings.ACTION_NFC_SETTINGS, SettingsPage.NFC, listOf("nfc")),
-        )
+        internal fun defaultSettings(): List<SettingsDestination> = DEFAULT_SETTINGS
 
         /**
          * Maps a single toggle target (for example "dark mode", "wi-fi", "bluetooth")
          * to its universal Android Settings destination using [defaultSettings] aliases.
          */
         fun settingsPageForToggleTarget(rawLabel: String): SettingsPage? {
-            val norm = rawLabel.lowercase().replace(Regex("[^a-z0-9]+"), " ").trim()
+            val norm = NON_ALNUM_REGEX.replace(rawLabel.lowercase(Locale.ROOT), " ").trim()
             if (norm.isEmpty()) return null
             val compact = norm.replace(" ", "")
-            return defaultSettings()
-                .firstOrNull { dest ->
-                    dest.page != SettingsPage.GENERAL && dest.aliases.any { alias ->
-                        val a = alias.lowercase().replace(Regex("[^a-z0-9]+"), " ").trim()
-                        a == norm || a.replace(" ", "") == compact
-                    }
-                }?.page
+            for (entry in SETTINGS_ALIASES) {
+                for (i in entry.normalized.indices) {
+                    if (entry.normalized[i] == norm || entry.compact[i] == compact) return entry.page
+                }
+            }
+            return null
         }
 
         /**
@@ -423,26 +494,32 @@ class PhoneIndex(
          * (e.g. "find Display and open Dark theme") without naming another installed app.
          */
         fun settingsPageForGoal(goal: String, installedLabels: List<String> = emptyList()): SettingsPage? {
-            val norm = goal.lowercase().replace(Regex("[^a-z0-9]+"), " ").trim()
+            val norm = NON_ALNUM_REGEX.replace(goal.lowercase(Locale.ROOT), " ").trim()
             if (norm.isEmpty()) return null
-            val otherAppNamed = installedLabels.any { raw ->
-                val app = raw.lowercase().replace(Regex("[^a-z0-9]+"), " ").trim()
-                app.length >= 4 && app != "settings" && app != "display" && app != "sound" && app != "apps" &&
-                    app != "battery" && app != "location" && app != "notifications" &&
-                    Regex("""(?:^|\s)${Regex.escape(app)}(?:$|\s)""").containsMatchIn(norm)
+            for (raw in installedLabels) {
+                val app = NON_ALNUM_REGEX.replace(raw.lowercase(Locale.ROOT), " ").trim()
+                if (app.length >= 4 && app !in GENERIC_SETTINGS_LABELS && containsWordPhrase(norm, app)) {
+                    return null
+                }
             }
-            if (otherAppNamed) return null
-            val ordered = defaultSettings().filter { it.page != SettingsPage.GENERAL }
-            for (dest in ordered) {
-                if (dest.aliases.any { alias ->
-                        val a = alias.lowercase().replace(Regex("[^a-z0-9]+"), " ").trim()
-                        a.length >= 3 && Regex("""(?:^|\s)${Regex.escape(a)}(?:$|\s)""").containsMatchIn(norm)
-                    }
-                ) {
-                    return dest.page
+            for (entry in SETTINGS_ALIASES) {
+                if (entry.goalAliases.any { containsWordPhrase(norm, it) }) {
+                    return entry.page
                 }
             }
             return null
+        }
+
+        private fun containsWordPhrase(haystack: String, phrase: String): Boolean {
+            var idx = haystack.indexOf(phrase)
+            while (idx >= 0) {
+                val startOk = idx == 0 || haystack[idx - 1] == ' '
+                val end = idx + phrase.length
+                val endOk = end == haystack.length || haystack[end] == ' '
+                if (startOk && endOk) return true
+                idx = haystack.indexOf(phrase, idx + 1)
+            }
+            return false
         }
 
         /**
@@ -464,7 +541,7 @@ class PhoneIndex(
                 if (normalized.isNotEmpty()) out.add(normalized)
             }
             add(label)
-            add(label.replace(Regex("(?i)\\b(?:google|samsung|android|official|mobile|app)\\b"), " ").trim())
+            add(ALIAS_BRAND_REGEX.replace(label, " ").trim())
             add(packageWords(packageName))
             add(packageName.substringAfterLast('.'))
             val pkgLower = packageName.lowercase(Locale.ROOT)
@@ -474,33 +551,8 @@ class PhoneIndex(
             if (pkgLower == "com.zhiliaoapp.musically" || pkgLower == "com.ss.android.ugc.trill") {
                 add("tiktok"); add("tik tok")
             }
-            val haystack = listOf(label, packageName).joinToString(" ").lowercase()
-            val keywordAliases = listOf(
-                "camera" to listOf("camera", "cam"),
-                "camcorder" to listOf("camera", "camcorder"),
-                "clock" to listOf("clock", "alarm", "timer"),
-                "photo" to listOf("photos", "photo", "gallery"),
-                "gallery" to listOf("gallery", "photos", "photo"),
-                "map" to listOf("maps", "map", "navigation"),
-                "message" to listOf("messages", "message", "messaging", "sms", "texts"),
-                "sms" to listOf("messages", "message", "sms"),
-                "phone" to listOf("phone", "dialer"),
-                "dialer" to listOf("dialer", "phone"),
-                "setting" to listOf("settings", "settings app"),
-                "calendar" to listOf("calendar", "events"),
-                "contact" to listOf("contacts", "people"),
-                "calculator" to listOf("calculator", "calc"),
-                "file" to listOf("files", "file manager", "documents"),
-                "browser" to listOf("browser", "internet"),
-                "chrome" to listOf("browser", "chrome"),
-                "music" to listOf("music", "music player"),
-                "youtube" to listOf("youtube", "videos"),
-                "twitter" to listOf("twitter", "x"),
-                "instagram" to listOf("instagram", "insta"),
-                "whatsapp" to listOf("whatsapp", "whats app"),
-                "spotify" to listOf("spotify", "music"),
-            )
-            for ((needle, aliases) in keywordAliases) {
+            val haystack = "${label.lowercase(Locale.ROOT)} $pkgLower"
+            for ((needle, aliases) in KEYWORD_ALIASES) {
                 if (haystack.contains(needle)) aliases.forEach(::add)
             }
             return out.toList()
@@ -517,16 +569,18 @@ class PhoneIndex(
                 .filter { it.length >= 3 && it !in boilerplatePackageTokens }
 
         private fun packageWords(packageName: String): String =
-            packageName.substringAfterLast('.')
-                .replace(Regex("(?<=[a-z0-9])(?=[A-Z])"), " ")
-                .replace(Regex("[_\\-.]+"), " ")
-                .trim()
+            PKG_SEP_REGEX.replace(
+                CAMEL_BOUNDARY_REGEX.replace(packageName.substringAfterLast('.'), " "),
+                " ",
+            ).trim()
 
         private fun normalizeQuery(raw: String): String {
-            val stripped = raw.trim().lowercase()
-                .replace(Regex("\\b(?:the|app|application|please|open|launch|start)\\b"), " ")
-            return stripped.replace(Regex("[^a-z0-9]+"), " ").trim()
+            val stripped = STOP_WORDS_REGEX.replace(raw.trim().lowercase(Locale.ROOT), " ")
+            return NON_ALNUM_REGEX.replace(stripped, " ").trim()
         }
+
+        private fun splitNonEmptySpaces(value: String): List<String> =
+            if (value.isEmpty()) emptyList() else value.split(' ').filter { it.isNotEmpty() }
 
         private fun compact(value: String): String = value.replace(" ", "")
 
@@ -557,8 +611,9 @@ private class AndroidPhoneIndexSource(context: Context) : PhoneIndexSource {
 
     override fun launcherApps(): List<LauncherAppEntry> {
         val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        @Suppress("DEPRECATION")
-        val resolved = runCatching { pm.queryIntentActivities(launcher, 0) }.getOrDefault(emptyList())
+        val resolved = runCatching {
+            pm.queryIntentActivities(launcher, PackageManager.ResolveInfoFlags.of(0L))
+        }.getOrDefault(emptyList())
         return resolved.mapNotNull { ri ->
             val info = ri.activityInfo ?: return@mapNotNull null
             val pkg = info.packageName ?: return@mapNotNull null
@@ -570,14 +625,17 @@ private class AndroidPhoneIndexSource(context: Context) : PhoneIndexSource {
     }
 
     override fun applicationLabel(packageName: String): String = runCatching {
-        pm.getApplicationLabel(pm.getApplicationInfo(packageName, 0)).toString().trim()
+        val appInfo = pm.getApplicationInfo(packageName, PackageManager.ApplicationInfoFlags.of(0L))
+        pm.getApplicationLabel(appInfo).toString().trim()
     }.getOrNull().orEmpty()
 
     override fun resolveDeepLink(queryUri: String, category: String): List<ResolvedDeepLinkActivity> {
         val intent = Intent(Intent.ACTION_VIEW, Uri.parse(queryUri)).addCategory(category)
-        @Suppress("DEPRECATION")
         val resolved = runCatching {
-            pm.queryIntentActivities(intent, PackageManager.GET_RESOLVED_FILTER)
+            pm.queryIntentActivities(
+                intent,
+                PackageManager.ResolveInfoFlags.of(PackageManager.GET_RESOLVED_FILTER.toLong()),
+            )
         }.getOrDefault(emptyList())
         return resolved.mapNotNull { ri ->
             val info = ri.activityInfo ?: return@mapNotNull null
@@ -624,22 +682,43 @@ data class ContactRecord(
  * local ContactsContract provider only when READ_CONTACTS is granted.
  */
 class ContactIndex(val contacts: List<ContactRecord> = emptyList()) {
-    fun displayNames(): List<String> = contacts
-        .map { it.displayName }
-        .filter { it.isNotBlank() }
-        .distinctBy { normalize(it) }
+    private class IndexedContact(
+        val record: ContactRecord,
+        val normalized: String,
+        val tokens: List<String>,
+    )
+
+    private val indexed: List<IndexedContact> = contacts.map { record ->
+        val norm = normalize(record.displayName)
+        IndexedContact(record, norm, splitSpaces(norm))
+    }
+
+    private val maxContactWords: Int = indexed
+        .maxOfOrNull { it.normalized.count { ch -> ch == ' ' } + 1 }
+        ?.coerceIn(1, 6) ?: 1
+
+    fun displayNames(): List<String> {
+        val seen = HashSet<String>(indexed.size)
+        val out = ArrayList<String>(indexed.size)
+        for (entry in indexed) {
+            if (entry.record.displayName.isNotBlank() && seen.add(entry.normalized)) {
+                out.add(entry.record.displayName)
+            }
+        }
+        return out
+    }
 
     fun resolve(query: String): ContactRecord? {
         val q = normalize(query)
         if (q.isEmpty()) return null
-        val qTokens = q.split(' ').filter { it.isNotEmpty() }
+        val qTokens = splitSpaces(q)
         var best: ContactRecord? = null
         var bestScore = 0
-        for (contact in contacts) {
-            val score = resolveScore(contact, q, qTokens)
+        for (entry in indexed) {
+            val score = resolveScore(entry, q, qTokens)
             if (score > bestScore) {
                 bestScore = score
-                best = contact
+                best = entry.record
             }
         }
         return best
@@ -649,15 +728,15 @@ class ContactIndex(val contacts: List<ContactRecord> = emptyList()) {
     fun resolveUnique(query: String): ContactRecord? {
         val q = normalize(query)
         if (q.isEmpty()) return null
-        val qTokens = q.split(' ').filter { it.isNotEmpty() }
+        val qTokens = splitSpaces(q)
         var best: ContactRecord? = null
         var bestScore = 0
         var tied = false
-        for (contact in contacts) {
-            val score = resolveScore(contact, q, qTokens)
+        for (entry in indexed) {
+            val score = resolveScore(entry, q, qTokens)
             if (score > bestScore) {
                 bestScore = score
-                best = contact
+                best = entry.record
                 tied = false
             } else if (score > 0 && score == bestScore) {
                 tied = true
@@ -666,10 +745,10 @@ class ContactIndex(val contacts: List<ContactRecord> = emptyList()) {
         return if (bestScore > 0 && !tied) best else null
     }
 
-    private fun resolveScore(contact: ContactRecord, q: String, qTokens: List<String>): Int {
-        val n = normalize(contact.displayName)
+    private fun resolveScore(entry: IndexedContact, q: String, qTokens: List<String>): Int {
+        val n = entry.normalized
         if (n.isEmpty()) return 0
-        val nTokens = n.split(' ').filter { it.isNotEmpty() }
+        val nTokens = entry.tokens
         return when {
             n == q -> 100
             n.startsWith("$q ") -> 80
@@ -680,10 +759,10 @@ class ContactIndex(val contacts: List<ContactRecord> = emptyList()) {
         }
     }
 
-    private fun prefixMatchScore(contact: ContactRecord, q: String, qTokens: List<String>): Int {
-        val n = normalize(contact.displayName)
+    private fun prefixMatchScore(entry: IndexedContact, q: String, qTokens: List<String>): Int {
+        val n = entry.normalized
         if (n.isEmpty()) return 0
-        val nTokens = n.split(' ').filter { it.isNotEmpty() }
+        val nTokens = entry.tokens
         return when {
             n == q -> 100
             n.startsWith("$q ") -> 80
@@ -708,23 +787,21 @@ class ContactIndex(val contacts: List<ContactRecord> = emptyList()) {
 
     /** Splits "Sam Carter hello there" into the longest uniquely matching contact and the rest. */
     fun longestPrefixMatch(text: String): Pair<ContactRecord, String>? {
-        val words = text.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
-        if (words.isEmpty() || contacts.isEmpty()) return null
-        val maxWords = contacts.maxOfOrNull { normalize(it.displayName).split(' ').size }
-            ?.coerceIn(1, 6) ?: 1
-        for (n in minOf(maxWords, words.size) downTo 1) {
+        val words = text.trim().split(WHITESPACE_REGEX).filter { it.isNotEmpty() }
+        if (words.isEmpty() || indexed.isEmpty()) return null
+        for (n in minOf(maxContactWords, words.size) downTo 1) {
             val candidate = words.take(n).joinToString(" ")
             val q = normalize(candidate)
             if (q.isEmpty()) continue
-            val qTokens = q.split(' ').filter { it.isNotEmpty() }
+            val qTokens = splitSpaces(q)
             var best: ContactRecord? = null
             var bestScore = 0
             var tied = false
-            for (contact in contacts) {
-                val score = prefixMatchScore(contact, q, qTokens)
+            for (entry in indexed) {
+                val score = prefixMatchScore(entry, q, qTokens)
                 if (score > bestScore) {
                     bestScore = score
-                    best = contact
+                    best = entry.record
                     tied = false
                 } else if (score > 0 && score == bestScore) {
                     tied = true
@@ -742,16 +819,23 @@ class ContactIndex(val contacts: List<ContactRecord> = emptyList()) {
     companion object {
         val EMPTY = ContactIndex(emptyList())
 
+        private val WHITESPACE_REGEX = Regex("\\s+")
+        private val DIACRITICS_REGEX = Regex("\\p{M}+")
+        private val NON_UNICODE_ALNUM_REGEX = Regex("[^\\p{L}\\p{N}]+")
+        private val PHONE_REGEX = Regex("""^[+\d][\d\s\-()]{4,}$""")
+
+        private fun splitSpaces(value: String): List<String> =
+            if (value.isEmpty()) emptyList() else value.split(' ').filter { it.isNotEmpty() }
+
         internal fun normalize(raw: String): String {
-            val folded = Normalizer.normalize(raw, Normalizer.Form.NFD)
-                .replace(Regex("\\p{M}+"), "")
-            return folded.lowercase(Locale.ROOT)
-                .replace(Regex("[^\\p{L}\\p{N}]+"), " ")
-                .trim()
+            val folded = NON_UNICODE_ALNUM_REGEX.replace(
+                DIACRITICS_REGEX.replace(Normalizer.normalize(raw, Normalizer.Form.NFD), "").lowercase(Locale.ROOT),
+                " ",
+            )
+            return folded.trim()
         }
 
-        private fun looksLikePhone(raw: String): Boolean =
-            Regex("""^[+\d][\d\s\-()]{4,}$""").matches(raw)
+        private fun looksLikePhone(raw: String): Boolean = PHONE_REGEX.matches(raw)
     }
 }
 
@@ -759,6 +843,7 @@ class ContactIndex(val contacts: List<ContactRecord> = emptyList()) {
 object ContactStore {
     private const val TAG = "PixelDriveApps"
     private const val MAX_CONTACTS = 100
+    private val WHITESPACE_REGEX = Regex("\\s+")
 
     @Volatile private var cached: ContactIndex? = null
     @Volatile private var dirty = true
@@ -848,6 +933,8 @@ object ContactStore {
         data class Row(val id: Long, val name: String, val starred: Int, val times: Int)
         val rows = mutableListOf<Row>()
         runCatching {
+            // Keep TIMES_CONTACTED for compatibility with providers that still populate it.
+            @Suppress("DEPRECATION")
             val projection = arrayOf(
                 ContactsContract.Contacts._ID,
                 ContactsContract.Contacts.DISPLAY_NAME,
@@ -864,10 +951,11 @@ object ContactStore {
                 val idIdx = c.getColumnIndex(ContactsContract.Contacts._ID)
                 val nameIdx = c.getColumnIndex(ContactsContract.Contacts.DISPLAY_NAME)
                 val starIdx = c.getColumnIndex(ContactsContract.Contacts.STARRED)
+                @Suppress("DEPRECATION")
                 val timesIdx = c.getColumnIndex(ContactsContract.Contacts.TIMES_CONTACTED)
                 while (c.moveToNext() && rows.size < 1000) {
                     if (idIdx < 0 || nameIdx < 0) continue
-                    val name = c.getString(nameIdx)?.replace(Regex("\\s+"), " ")?.trim().orEmpty()
+                    val name = c.getString(nameIdx)?.let { WHITESPACE_REGEX.replace(it, " ") }?.trim().orEmpty()
                     if (name.isEmpty()) continue
                     rows.add(
                         Row(
@@ -944,6 +1032,11 @@ object ContactStore {
 
 /** Pure view-id tail humanizer used by accessibility nodes without text/description. */
 object AccessibilityLabels {
+    private val CAMEL_BOUNDARY_REGEX = Regex("(?<=[a-z0-9])(?=[A-Z])")
+    private val ACRONYM_BOUNDARY_REGEX = Regex("(?<=[A-Z])(?=[A-Z][a-z])")
+    private val VIEW_ID_SEP_REGEX = Regex("[_\\-.]+")
+    private val WHITESPACE_REGEX = Regex("\\s+")
+
     private val genericViewIds = setOf(
         "icon", "image", "img", "view", "item", "layout", "container", "root", "content",
         "group", "list", "recycler", "cell", "parent", "child", "widget", "button",
@@ -954,13 +1047,16 @@ object AccessibilityLabels {
         if (raw.isEmpty()) return null
         val tail = raw.substringAfterLast('/').substringAfterLast(':')
         if (tail.isEmpty()) return null
-        val spaced = tail
-            .replace(Regex("(?<=[a-z0-9])(?=[A-Z])"), " ")
-            .replace(Regex("(?<=[A-Z])(?=[A-Z][a-z])"), " ")
-            .replace(Regex("[_\\-.]+"), " ")
-            .replace(Regex("\\s+"), " ")
-            .trim()
-            .lowercase()
+        val spaced = WHITESPACE_REGEX.replace(
+            VIEW_ID_SEP_REGEX.replace(
+                ACRONYM_BOUNDARY_REGEX.replace(
+                    CAMEL_BOUNDARY_REGEX.replace(tail, " "),
+                    " ",
+                ),
+                " ",
+            ),
+            " ",
+        ).trim().lowercase(Locale.ROOT)
         if (spaced.isEmpty() || spaced.all { it.isDigit() }) return null
         if (spaced in genericViewIds) return null
         return spaced.take(64)
@@ -969,6 +1065,9 @@ object AccessibilityLabels {
 
 /** Pure helpers for generic list navigation synonyms ("open the first one", "next"). */
 object ListNavigation {
+    private val TRAILING_BRACKET_REGEX = Regex("\\s*\\[[^\\]]*]\\s*$")
+    private val NON_ALNUM_REGEX = Regex("[^a-z0-9]+")
+
     fun isLauncherPackage(packageName: String?): Boolean {
         val pkg = packageName?.lowercase(Locale.ROOT)?.trim().orEmpty()
         if (pkg.isEmpty()) return false
@@ -1003,7 +1102,10 @@ object ListNavigation {
     enum class NextGesture { VERTICAL_FORWARD, HORIZONTAL_FORWARD }
 
     private fun norm(label: String): String =
-        label.lowercase().replace(Regex("\\s*\\[[^\\]]*]\\s*$"), "").replace(Regex("[^a-z0-9]+"), " ").trim()
+        NON_ALNUM_REGEX.replace(
+            TRAILING_BRACKET_REGEX.replace(label.lowercase(Locale.ROOT), ""),
+            " ",
+        ).trim()
 
     fun isChromeLabel(label: String): Boolean {
         val n = norm(label)
@@ -1118,8 +1220,7 @@ object ListNavigation {
         val pool = inViewport.ifEmpty { scoped }
         return pool.sortedWith(
             compareBy<PickNode> {
-                val clippedTop = if (it.bounds.top < 160) 1 else 0
-                clippedTop
+                if (it.bounds.top < 160) 1 else 0
             }.thenBy {
                 val height = (it.bounds.bottom - it.bounds.top).coerceAtLeast(0)
                 val area = (it.bounds.right - it.bounds.left).coerceAtLeast(0) * height
@@ -1147,9 +1248,9 @@ object ListNavigation {
     }
 
     private fun actionVerbMatches(verb: String, node: PickNode): Boolean {
-        val v = verb.lowercase()
+        val v = verb.lowercase(Locale.ROOT)
         val n = norm(node.label)
-        val base = n.split(' ').firstOrNull().orEmpty()
+        val base = n.substringBefore(' ')
         return when (v) {
             "like" -> base == "like" && node.selected != true && node.checked != true && !n.contains("liked")
             "unlike" -> base == "unlike" || n.contains("unlike") || n.contains("liked") ||
@@ -1298,6 +1399,7 @@ object TweetClickPolicy {
     private val inlineTimestampSuffixRegex = Regex(
         """(?i)\s*[·•]\s*\d+\s*(?:s|m|h|d|w)\s*$"""
     )
+    private val whitespaceRegex = Regex("\\s+")
 
     fun isAuthorOrHeaderViewId(viewId: String?): Boolean {
         val id = viewId.orEmpty()
@@ -1318,13 +1420,13 @@ object TweetClickPolicy {
         hasTextBelow: Boolean,
         knownAuthor: String? = null,
     ): Boolean {
-        val t = text.replace(Regex("\\s+"), " ").trim()
+        val t = whitespaceRegex.replace(text, " ").trim()
         if (t.isEmpty()) return true
         if (t.startsWith("@") && !t.contains(' ')) return true
         if (isTimestampOnly(t)) return true
         if (!knownAuthor.isNullOrBlank()) {
-            val ka = knownAuthor.lowercase().replace(Regex("\\s+"), " ").trim()
-            val tl = t.lowercase().replace(inlineTimestampSuffixRegex, "").trim()
+            val ka = whitespaceRegex.replace(knownAuthor.lowercase(Locale.ROOT), " ").trim()
+            val tl = inlineTimestampSuffixRegex.replace(t.lowercase(Locale.ROOT), "").trim()
             if (ka.length in 2..42 && !ka.contains('.') && (tl == ka || tl.startsWith("$ka @") || tl.startsWith("$ka ·"))) {
                 return true
             }
@@ -1349,7 +1451,7 @@ object TweetClickPolicy {
         val cardHeight = (cardBounds.bottom - cardBounds.top).coerceAtLeast(1)
         val headerCutoffY = cardBounds.top + (cardHeight * 0.22).toInt()
         val safePool = candidates.filter { c ->
-            val txt = c.text.replace(Regex("\\s+"), " ").trim()
+            val txt = whitespaceRegex.replace(c.text, " ").trim()
             txt.length >= 3 &&
                 !ListNavigation.isMediaOnlyNode(txt, c.viewId) &&
                 !ListNavigation.isChromeLabel(txt) &&

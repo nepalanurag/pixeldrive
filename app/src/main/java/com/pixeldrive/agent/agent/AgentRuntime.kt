@@ -78,6 +78,8 @@ class AgentRuntime(
         private const val MAX_VLM_STEPS = 6
         private const val MAX_NPU_STEPS = 10
         private const val MAX_LOOK_STEPS = AgentLoopPolicy.MAX_LOOKS_PER_GOAL
+        private const val CONTENT_REFRESH_THROTTLE_MS = 400L
+        private const val VISION_STANDBY_DEFER_MS = 1_000L
 
         private val allowedSkillActions = setOf(
             "TAP", "CLICK", "DOUBLE_TAP", "LONG_PRESS", "TYPE", "SWIPE",
@@ -202,15 +204,17 @@ class AgentRuntime(
     private val audioManager by lazy { ax.getSystemService(AudioManager::class.java) }
     private val silence = SilenceTracker(AgentSettings.quietTimeoutSeconds(ax) * 1000L)
     private val kwsCooldown = BlindAppPolicy.KwsCooldown(600L)
-    private val frameGate = FrameDiffGate()
     private var lastVisionGray: ByteArray? = null
     private val policyEngine by lazy { CandidatePolicyEngine(ax) }
     private val main = android.os.Handler(Looper.getMainLooper())
 
-    private var processJob: Job? = null
+    @Volatile private var processJob: Job? = null
     private var micResumeJob: Job? = null
     private var countdownJob: Job? = null
     private var silenceJob: Job? = null
+    @Volatile private var standbyTextWarmJob: Job? = null
+    @Volatile private var standbyVisionWarmJob: Job? = null
+    @Volatile private var lastContentRefreshAtMs: Long = 0L
     @Volatile private var running = false
     @Volatile private var generation = 0L
     @Volatile private var micPausedForAction = false
@@ -263,6 +267,7 @@ class AgentRuntime(
         )
         silence.start(SystemClock.uptimeMillis())
         DebugTraceRecorder.init(ax)
+        lastContentRefreshAtMs = 0L
         refreshVoiceMode(force = true)
         runCatching { ContactStore.refreshAsync(ax) }
         // Warm Gemma 4 E2B on the Tensor NPU in the background so the first complex
@@ -280,16 +285,17 @@ class AgentRuntime(
             val embedOk = runCatching { router.warmEmbeddingEngine() }.getOrDefault(false)
             if (embedOk) Log.i(TAG, "EmbeddingGemma pre-warm ready in ${SystemClock.elapsedRealtime() - embedStarted} ms (background)")
             else Log.i(TAG, "EmbeddingGemma pre-warm skipped in ${SystemClock.elapsedRealtime() - embedStarted} ms")
-            if (!running || !visionAvailable()) return@launch
+            if (!running || !visionAvailable() || processJob?.isActive == true || takeover.isActive() || Gemma4SharedEngine.isAbortRequested()) {
+                return@launch
+            }
             val vStarted = SystemClock.elapsedRealtime()
             val vOk = runCatching { npuVision.warmStandbyVisionConversation() }.getOrDefault(false)
             Log.i(TAG, "Vision standby pre-warm ok=$vOk in ${SystemClock.elapsedRealtime() - vStarted} ms")
         }
-        // Tick idle unloads and the configurable quiet auto-dismiss (default 12 s).
+        // Tick the configurable quiet auto-dismiss (default 12 s); idle model unloads run on AgentApplication's background ticker.
         silenceJob = scope.launch {
             while (running && isActive) {
                 delay(250)
-                runCatching { AgentModels.residency.tick() }
                 val now = SystemClock.uptimeMillis()
                 // Waiting on a confirmation or a user-paused mic is not active work:
                 // let a long-unanswered gate or paused session auto-dismiss cleanly.
@@ -628,13 +634,26 @@ class AgentRuntime(
                 }
             }
         }
-        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
-            event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED ||
-            event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
-            refreshVoiceMode(force = false)
+        val isWindowChange = event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
+            event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED
+        val isContentChange = event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED
+        if (isWindowChange || isContentChange) {
+            if (isContentChange && event.packageName?.toString() == ax.packageName) return
             val pending = pendingConfirm
-            if (pending != null && pending.packageName != null && pending.packageName != ax.foregroundPackage()) {
-                resolveConfirm(false)
+            if (pending != null && pending.packageName != null) {
+                val fgNow = ax.foregroundPackage()
+                if (pending.packageName != fgNow) {
+                    resolveConfirm(false)
+                }
+                val now = SystemClock.uptimeMillis()
+                if (!micPausedForAction && (isWindowChange || now - lastContentRefreshAtMs >= CONTENT_REFRESH_THROTTLE_MS)) {
+                    refreshVoiceMode(force = false, precomputedPkg = fgNow)
+                }
+            } else if (!micPausedForAction) {
+                val now = SystemClock.uptimeMillis()
+                if (isWindowChange || now - lastContentRefreshAtMs >= CONTENT_REFRESH_THROTTLE_MS) {
+                    refreshVoiceMode(force = false)
+                }
             }
         }
     }
@@ -684,12 +703,15 @@ class AgentRuntime(
         lastExecutedSteps.clear()
         lastTapPoint = null
         currentGoalTaintedByRecovery = false
-        currentGoalChromeHash = runCatching { ax.computeChromeHash() }.getOrDefault("")
+        val submitSnap = runCatching {
+            ax.captureStepSnapshot(maxNodes = 0, includeNodes = false, includeText = false)
+        }.getOrNull()
+        currentGoalChromeHash = submitSnap?.chromeHash.orEmpty()
         voice?.noteSubmittedCommand(text)
         overlay.clearAnswer()
         overlay.showTranscript(text)
         currentGoal = text
-        currentForeground = ax.foregroundPackage()
+        currentForeground = submitSnap?.foregroundPackage ?: initialFg
         if (!pendingConfirmWasFromVoice) {
             lastCompletedVoiceCommand = null
             lastCompletedVoiceAtMs = 0L
@@ -706,17 +728,17 @@ class AgentRuntime(
             source = traceSource,
             text = text,
             foregroundPkg = currentForeground,
-            screenTitle = runCatching { ax.screenTitle() }.getOrNull(),
+            screenTitle = submitSnap?.screenTitle,
         )
         val token = takeover.beginAction(SystemClock.uptimeMillis())
         processJob = scope.launch {
             val started = SystemClock.elapsedRealtime()
             try {
-                if (ax.isForegroundDenied()) {
+                if (submitSnap?.foregroundDenied == true || (submitSnap == null && ax.isForegroundDenied())) {
                     finish(token, false, "Blocked: restricted app.", "")
                     return@launch
                 }
-                var foreground = ax.foregroundPackage()
+                var foreground = submitSnap?.foregroundPackage ?: initialFg
                 // Prefer RAM snapshots so the first command never queries contacts or SQLite on Main.
                 val contacts = runCatching {
                     ContactStore.snapshot(ax) ?: withContext(Dispatchers.IO) { ContactStore.get(ax) }
@@ -1330,26 +1352,34 @@ class AgentRuntime(
             return false
         }
 
-        suspend fun afterActionNodes(waitMs: Long, baselineSig: String? = null): Pair<String, List<PickNode>> {
+        suspend fun afterActionNodes(
+            waitMs: Long,
+            baselineSig: String? = null,
+            quietMs: Long = 120L,
+        ): Pair<String, List<PickNode>> {
             if (baselineSig == null) {
                 delay(waitMs)
-                val fgAfter = ax.foregroundPackage() ?: lastForeground
-                val postNodes = awaitNpuNodes(NpuAgentPrompt.MAX_ELEMENTS)
+                val (fgAfterRaw, postNodes) = withContext(Dispatchers.Default) {
+                    runCatching { ax.foregroundAndInteractiveNodes(NpuAgentPrompt.MAX_ELEMENTS) }
+                        .getOrDefault(null to emptyList())
+                }
+                val fgAfter = fgAfterRaw ?: lastForeground
                 return screenSignatureOf(fgAfter, postNodes) to postNodes
             }
             val settled = SettledWait().await(
                 baseline = baselineSig,
                 maxWaitMs = (waitMs + 200L).coerceAtLeast(360L),
                 firstChangeMs = waitMs.coerceAtLeast(180L),
-                quietMs = 120L,
-                sampleMs = 45L,
+                quietMs = quietMs,
+                sampleMs = SettledWait.DEFAULT_SAMPLE_MS,
             ) {
                 if (!kotlinx.coroutines.currentCoroutineContext().isActive || !takeover.isCurrent(token)) return@await null
-                val fg = ax.foregroundPackage() ?: lastForeground
-                val currentNodes = withContext(Dispatchers.Default) {
-                    runCatching { ax.interactiveNodes(NpuAgentPrompt.MAX_ELEMENTS) }.getOrDefault(emptyList())
+                val (fgRaw, currentNodes) = withContext(Dispatchers.Default) {
+                    runCatching { ax.foregroundAndInteractiveNodes(NpuAgentPrompt.MAX_ELEMENTS) }
+                        .getOrDefault(null to emptyList())
                 }
-                if (currentNodes.isEmpty()) null else SettledWait.Snapshot(screenSignatureOf(fg, currentNodes), currentNodes)
+                if (currentNodes.isEmpty()) null
+                else SettledWait.Snapshot(screenSignatureOf(fgRaw ?: lastForeground, currentNodes), currentNodes)
             }
             val postNodes = settled.value ?: awaitNpuNodes(NpuAgentPrompt.MAX_ELEMENTS)
             val sig = settled.signature ?: screenSignatureOf(ax.foregroundPackage() ?: lastForeground, postNodes)
@@ -1359,29 +1389,46 @@ class AgentRuntime(
         suspend fun afterActionSignature(waitMs: Long, baselineSig: String? = null): String =
             afterActionNodes(waitMs, baselineSig).first
 
-        /** Switch taps poll briefly so checked-state updates and Activity redraws settle. */
+        /** Switch taps poll adaptively so checked-state updates return immediately while slow redraws still settle. */
         suspend fun afterSwitchNodes(before: PickNode, beforeSig: String): Pair<String, List<PickNode>> {
             val settleStarted = SystemClock.elapsedRealtime()
-            delay(AgentLoopPolicy.SWITCH_SETTLE_INITIAL_MS)
-            var previousSig: String? = null
-            var stablePolls = 0
-            var fgAfter = ax.foregroundPackage() ?: lastForeground
-            var postNodes = awaitNpuNodes(NpuAgentPrompt.MAX_ELEMENTS)
-            var sig = screenSignatureOf(fgAfter, postNodes)
+            delay(60L)
+            var lastGoodFg: String? = lastForeground
+            var lastGoodNodes: List<PickNode> = emptyList()
+            var lastGoodSig: String? = null
+            var stableSinceMs = settleStarted
             while (kotlinx.coroutines.currentCoroutineContext().isActive && takeover.isCurrent(token)) {
-                val elapsed = SystemClock.elapsedRealtime() - settleStarted
-                val switchChanged = switchEffect(before, postNodes) != null
-                val changedFromBefore = sig != beforeSig
-                val stable = if (previousSig != null && sig == previousSig) stablePolls + 1 else 0
-                if (AgentLoopPolicy.stopSwitchSettle(elapsed, switchChanged, changedFromBefore, stable)) break
-                stablePolls = stable
-                previousSig = sig
-                delay(AgentLoopPolicy.SWITCH_SETTLE_POLL_MS)
-                fgAfter = ax.foregroundPackage() ?: lastForeground
-                postNodes = awaitNpuNodes(NpuAgentPrompt.MAX_ELEMENTS)
-                sig = screenSignatureOf(fgAfter, postNodes)
+                val (fgRaw, polledNodes) = withContext(Dispatchers.Default) {
+                    runCatching { ax.foregroundAndInteractiveNodes(NpuAgentPrompt.MAX_ELEMENTS) }
+                        .getOrDefault(null to emptyList())
+                }
+                val now = SystemClock.elapsedRealtime()
+                val elapsed = now - settleStarted
+                if (polledNodes.isNotEmpty()) {
+                    val fgNow = fgRaw ?: lastGoodFg
+                    val sigNow = screenSignatureOf(fgNow, polledNodes)
+                    if (sigNow != lastGoodSig) {
+                        lastGoodSig = sigNow
+                        lastGoodFg = fgNow
+                        lastGoodNodes = polledNodes
+                        stableSinceMs = now
+                    }
+                    val switchChanged = switchEffect(before, lastGoodNodes) != null
+                    val changedFromBefore = sigNow != beforeSig
+                    if (switchChanged || (changedFromBefore && now - stableSinceMs >= 120L) ||
+                        elapsed >= AgentLoopPolicy.SWITCH_SETTLE_MAX_MS
+                    ) {
+                        return sigNow to lastGoodNodes
+                    }
+                } else if (elapsed >= AgentLoopPolicy.SWITCH_SETTLE_MAX_MS) {
+                    break
+                }
+                val remainingMs = (AgentLoopPolicy.SWITCH_SETTLE_MAX_MS - elapsed).coerceAtLeast(1L)
+                delay(minOf(SettledWait.DEFAULT_SAMPLE_MS, remainingMs))
             }
-            return sig to postNodes
+            val finalNodes = if (lastGoodNodes.isNotEmpty()) lastGoodNodes else awaitNpuNodes(NpuAgentPrompt.MAX_ELEMENTS)
+            val finalSig = lastGoodSig ?: screenSignatureOf(ax.foregroundPackage() ?: lastGoodFg, finalNodes)
+            return finalSig to finalNodes
         }
 
         suspend fun executeLook(summary: String): LookOutcome {
@@ -1485,8 +1532,20 @@ class AgentRuntime(
 
         while (steps < MAX_NPU_STEPS) {
             if (!kotlinx.coroutines.currentCoroutineContext().isActive || !takeover.isCurrent(token)) return
-            val fgNow = ax.foregroundPackage()
-            if (ax.isForegroundDenied() || SecurityGuardrails.isDeniedPackage(fgNow)) {
+            var stepSnap = withContext(Dispatchers.Default) {
+                runCatching {
+                    ax.captureStepSnapshot(
+                        maxNodes = NpuAgentPrompt.MAX_ELEMENTS,
+                        includeNodes = !informational,
+                        includeText = !informational,
+                    )
+                }.getOrNull()
+            }
+            val fgNow = stepSnap?.foregroundPackage ?: ax.foregroundPackage()
+            if (stepSnap?.foregroundDenied == true ||
+                (stepSnap == null && ax.isForegroundDenied()) ||
+                SecurityGuardrails.isDeniedPackage(fgNow)
+            ) {
                 finish(token, false, "Blocked: restricted app.", "")
                 return
             }
@@ -1496,11 +1555,33 @@ class AgentRuntime(
                 return
             }
             if (fgNow != null) lastForeground = fgNow
-            val nodes = if (informational) emptyList() else awaitNpuNodes(NpuAgentPrompt.MAX_ELEMENTS)
+            val nodes = if (informational) {
+                emptyList()
+            } else {
+                val initialNodes = stepSnap?.nodes.orEmpty()
+                if (initialNodes.isNotEmpty()) {
+                    initialNodes
+                } else {
+                    val retried = awaitNpuNodes(NpuAgentPrompt.MAX_ELEMENTS)
+                    if (retried.isNotEmpty() && stepSnap != null) {
+                        stepSnap = withContext(Dispatchers.Default) {
+                            runCatching {
+                                ax.captureStepSnapshot(
+                                    maxNodes = NpuAgentPrompt.MAX_ELEMENTS,
+                                    includeNodes = true,
+                                    includeText = true,
+                                )
+                            }.getOrNull()
+                        } ?: stepSnap
+                    }
+                    stepSnap?.nodes?.takeIf { it.isNotEmpty() } ?: retried
+                }
+            }
             val screenSignature = screenSignatureOf(fgNow ?: lastForeground, nodes)
             if (initialScreenSig == null) initialScreenSig = screenSignature
             val screenHash = java.lang.Long.toUnsignedString(NativeCore.screenHash(fgNow ?: lastForeground, nodes), 16)
-            val chromeHash = runCatching { ax.computeChromeHash() }.getOrDefault("").ifEmpty { screenHash }
+            val chromeHash = (stepSnap?.chromeHash ?: runCatching { ax.computeChromeHash() }.getOrDefault(""))
+                .ifEmpty { screenHash }
             currentGoalChromeHash = chromeHash
             actionLoopTracker.onChromeTransition(chromeHash)
             if (steps > 0 && AgentLoopPolicy.detectScreenCycle(visitedScreenHashes, screenHash) && !switchFlipped) {
@@ -1514,10 +1595,13 @@ class AgentRuntime(
             val stepStartedMs = SystemClock.elapsedRealtime()
             val phoneState = PhoneState(
                 foregroundPackage = lastForeground,
-                keyboardVisible = runCatching { ax.keyboardVisible() }.getOrDefault(false),
-                focusedElement = runCatching { ax.focusedElementLabel() }.getOrNull(),
-                screenTitle = runCatching { ax.screenTitle() }.getOrNull(),
-                visibleText = if (informational) null else runCatching { ax.visibleScreenText() }.getOrNull()?.takeIf { it.isNotEmpty() },
+                keyboardVisible = stepSnap?.keyboardVisible ?: runCatching { ax.keyboardVisible() }.getOrDefault(false),
+                focusedElement = if (stepSnap != null) stepSnap.focusedElement else runCatching { ax.focusedElementLabel() }.getOrNull(),
+                screenTitle = if (stepSnap != null) stepSnap.screenTitle else runCatching { ax.screenTitle() }.getOrNull(),
+                visibleText = if (informational) null else {
+                    val raw = if (stepSnap != null) stepSnap.visibleText else runCatching { ax.visibleScreenText() }.getOrNull()
+                    raw?.takeIf { it.isNotEmpty() }
+                },
                 workingNote = workingNote,
                 incident = activeIncident,
                 activeContext = episodicMemory.formatBlock(
@@ -1866,7 +1950,10 @@ class AgentRuntime(
                         beforeNodes = nodes,
                         afterNodes = postNodes,
                     )
-                    val effect = if (changed && switchChange == null && baseEffect == "screen changed") {
+                    val packageDiffers = fgBefore != null && postPkg != null && !fgBefore.equals(postPkg, ignoreCase = true)
+                    val effect = if (changed && switchChange == null && baseEffect == "screen changed" &&
+                        (NativeCore.isLoaded || packageDiffers)
+                    ) {
                         val diffReport = ScreenChangeVerifier.diff(
                             beforePackage = fgBefore,
                             afterPackage = postPkg,
@@ -2044,12 +2131,19 @@ class AgentRuntime(
                         } || typeText(typedText)
                     }
                     var submitted: Boolean? = null
+                    var submitBaselineSig: String? = null
                     if (ok && pick.submit) {
                         delay(120)
+                        val (preSubmitFg, preSubmitNodes) = withContext(Dispatchers.Default) {
+                            runCatching { ax.foregroundAndInteractiveNodes(NpuAgentPrompt.MAX_ELEMENTS) }
+                                .getOrDefault(null to emptyList())
+                        }
+                        if (preSubmitNodes.isNotEmpty()) {
+                            submitBaselineSig = screenSignatureOf(preSubmitFg ?: fgBefore, preSubmitNodes)
+                        }
                         submitted = withContext(Dispatchers.Default) {
                             ax.accessibilitySubmitSearch(lastTapPoint?.first, lastTapPoint?.second)
                         } || typeKey("enter")
-                        if (submitted == true) delay(950)
                     }
                     if (ok) {
                         lastExecutedSteps.add("type:${typedText.take(48)}${if (pick.submit) "|submit" else ""}")
@@ -2063,7 +2157,15 @@ class AgentRuntime(
                         if (recordNoProgress(screenSignature, "type_failed")) return
                         continue
                     }
-                    val (postSig, postNodes) = afterActionNodes(260, screenSignature)
+                    val (postSig, postNodes) = if (submitted == true) {
+                        afterActionNodes(
+                            waitMs = 950L,
+                            baselineSig = submitBaselineSig ?: screenSignature,
+                            quietMs = 200L,
+                        )
+                    } else {
+                        afterActionNodes(260L, screenSignature)
+                    }
                     val changed = postSig != screenSignature
                     if (changed) {
                         anyVerifiedSideEffect = true
@@ -2391,9 +2493,9 @@ class AgentRuntime(
             quietMs = 120L,
             sampleMs = 45L,
         ) {
-            val fg = ax.foregroundPackage()
-            val nodes = withContext(Dispatchers.Default) {
-                runCatching { ax.interactiveNodes(NpuAgentPrompt.MAX_ELEMENTS) }.getOrDefault(emptyList())
+            val (fg, nodes) = withContext(Dispatchers.Default) {
+                runCatching { ax.foregroundAndInteractiveNodes(NpuAgentPrompt.MAX_ELEMENTS) }
+                    .getOrDefault(null to emptyList())
             }
             if ((expectedPkg == null || fg == expectedPkg) && nodes.isNotEmpty()) {
                 SettledWait.Snapshot(screenSignatureOf(fg, nodes), nodes)
@@ -3368,9 +3470,36 @@ class AgentRuntime(
                         listOf("shutter_button", "ComposeShutter"),
                         2200L,
                     ) ?: return fail("Could not find the shutter button.")
+                    val preShutterSig = if (!actions.contains(CameraAction.DELETE_LAST_PHOTO)) {
+                        val (fg, nodes) = withContext(Dispatchers.Default) {
+                            runCatching { ax.foregroundAndInteractiveNodes(NpuAgentPrompt.MAX_ELEMENTS) }
+                                .getOrDefault(null to emptyList())
+                        }
+                        if (nodes.isNotEmpty()) screenSignatureOf(fg, nodes) else null
+                    } else null
                     if (!tapCameraControl(match, "shutter")) return fail("Could not take the photo.")
                     tookPhoto = true
-                    delay(1400)
+                    if (actions.contains(CameraAction.DELETE_LAST_PHOTO)) {
+                        // Keep conservative full shutter wait when delete follows so we never open the prior photo.
+                        delay(1400)
+                    } else {
+                        SettledWait().await(
+                            baseline = preShutterSig,
+                            maxWaitMs = 1400L,
+                            firstChangeMs = 650L,
+                            quietMs = 200L,
+                            sampleMs = 60L,
+                        ) {
+                            if (!kotlinx.coroutines.currentCoroutineContext().isActive || !takeover.isCurrent(token)) {
+                                return@await SettledWait.Snapshot("abort", Unit)
+                            }
+                            val (fg, nodes) = withContext(Dispatchers.Default) {
+                                runCatching { ax.foregroundAndInteractiveNodes(NpuAgentPrompt.MAX_ELEMENTS) }
+                                    .getOrDefault(null to emptyList())
+                            }
+                            if (nodes.isEmpty()) null else SettledWait.Snapshot(screenSignatureOf(fg, nodes), Unit)
+                        }
+                    }
                     Log.i(TAG, "Camera sequence shutter captured in ${SystemClock.elapsedRealtime() - started} ms")
                 }
                 CameraAction.DELETE_LAST_PHOTO -> {
@@ -3428,6 +3557,11 @@ class AgentRuntime(
             Log.w(TAG, "Gallery delete control not found foreground=${ax.foregroundPackage()}")
             return false
         }
+        val (preTrashFg, preTrashNodes) = withContext(Dispatchers.Default) {
+            runCatching { ax.foregroundAndInteractiveNodes(NpuAgentPrompt.MAX_ELEMENTS) }
+                .getOrDefault(null to emptyList())
+        }
+        val preTrashSig = if (preTrashNodes.isNotEmpty()) screenSignatureOf(preTrashFg, preTrashNodes) else null
         if (!tapCameraControl(trash, "gallery delete")) return false
         var confirm: PixelDriveWindows.NodeMatch? = null
         val confirmDeadline = SystemClock.elapsedRealtime() + 2200
@@ -3448,13 +3582,32 @@ class AgentRuntime(
             }
             delay(120)
         }
+        val preDeleteSig: String?
         if (confirm != null) {
+            val (preConfirmFg, preConfirmNodes) = withContext(Dispatchers.Default) {
+                runCatching { ax.foregroundAndInteractiveNodes(NpuAgentPrompt.MAX_ELEMENTS) }
+                    .getOrDefault(null to emptyList())
+            }
+            preDeleteSig = if (preConfirmNodes.isNotEmpty()) screenSignatureOf(preConfirmFg, preConfirmNodes) else preTrashSig
             if (!tapCameraControl(confirm, "gallery delete confirm")) return false
             Log.i(TAG, "Camera sequence delete confirm='${confirm.label.take(40)}'")
         } else {
+            preDeleteSig = preTrashSig
             Log.i(TAG, "Camera sequence delete had no confirmation dialog")
         }
-        delay(650)
+        SettledWait().await(
+            baseline = preDeleteSig,
+            maxWaitMs = 650L,
+            firstChangeMs = 450L,
+            quietMs = 120L,
+            sampleMs = SettledWait.DEFAULT_SAMPLE_MS,
+        ) {
+            val (fg, nodes) = withContext(Dispatchers.Default) {
+                runCatching { ax.foregroundAndInteractiveNodes(NpuAgentPrompt.MAX_ELEMENTS) }
+                    .getOrDefault(null to emptyList())
+            }
+            if (nodes.isEmpty()) null else SettledWait.Snapshot(screenSignatureOf(fg, nodes), Unit)
+        }
         return true
     }
 
@@ -3819,7 +3972,7 @@ class AgentRuntime(
             var pkg = ax.foregroundPackage()
             var waits = 0
             while (pkg == null && waits < 4) {
-                Thread.sleep(40)
+                delay(40)
                 pkg = ax.foregroundPackage()
                 waits++
             }
@@ -3889,8 +4042,6 @@ class AgentRuntime(
             val prevGray = lastVisionGray
             val mae = if (prevGray != null && prevGray.size == gray.size) NativeCore.frameDiffMae(prevGray, gray) else 0f
             lastVisionGray = gray
-            frameGate.submit(gray)
-            frameGate.reset()
             val prepMs = (System.nanoTime() - prepStartNs) / 1_000_000.0
             Log.i(TAG, "vision_prep native=$nativeUsed ms=${String.format(java.util.Locale.US, "%.2f", prepMs)} mae=${String.format(java.util.Locale.US, "%.2f", mae)} src=${state.geometry.width}x${state.geometry.height} dst=${scaled.width}x${scaled.height}")
             return CapturedFrame(scaled, state, ocrText)
@@ -3917,7 +4068,8 @@ class AgentRuntime(
     private suspend fun dispatchTapAwait(x: Float, y: Float, durationMs: Long = 45): Boolean {
         overlay.setPassthrough(true)
         try {
-            delay(100)
+            // Allow WindowManager to commit FLAG_NOT_TOUCHABLE before injecting the gesture (3 frames at 60 Hz).
+            delay(48)
             val ok = withTimeoutOrNull(1600) {
                 suspendCancellableCoroutine<Boolean> { cont ->
                     val accepted = ax.dispatchTap(x, y, durationMs) { result ->
@@ -3927,7 +4079,7 @@ class AgentRuntime(
                     if (!accepted && cont.isActive) cont.resume(false)
                 }
             } ?: false
-            delay(120)
+            delay(40)
             return ok
         } finally {
             overlay.setPassthrough(false)
@@ -4123,6 +4275,10 @@ class AgentRuntime(
         processJob = null
         micResumeJob?.cancel()
         micResumeJob = null
+        standbyTextWarmJob?.cancel()
+        standbyTextWarmJob = null
+        standbyVisionWarmJob?.cancel()
+        standbyVisionWarmJob = null
         if (Looper.myLooper() == Looper.getMainLooper()) {
             runCatching { npuVision.abort() }
         } else {
@@ -4222,14 +4378,27 @@ class AgentRuntime(
             voice?.abandonCommandAudioFocus()
             voice?.stop()
         }
+        standbyTextWarmJob?.cancel()
+        standbyVisionWarmJob?.cancel()
+        standbyTextWarmJob = null
+        standbyVisionWarmJob = null
         if (running && router.hasRouterModel) {
-            scope.launch(Dispatchers.IO) {
+            val textJob = scope.launch(Dispatchers.IO) {
                 delay(120L)
-                if (running && processJob?.isActive != true) {
-                    runCatching { router.warmStandbyConversation() }
-                    if (visionAvailable()) {
-                        runCatching { npuVision.warmStandbyVisionConversation() }
+                if (!running || !isActive || processJob?.isActive == true || Gemma4SharedEngine.isAbortRequested()) return@launch
+                runCatching { router.warmStandbyConversation() }
+            }
+            standbyTextWarmJob = textJob
+            if (visionAvailable()) {
+                standbyVisionWarmJob = scope.launch(Dispatchers.IO) {
+                    // Defer vision standby init past text warmup and a follow-up grace window
+                    // so rapid follow-up text commands are never blocked on ModelBusScheduler.
+                    delay(VISION_STANDBY_DEFER_MS)
+                    textJob.join()
+                    if (!running || !isActive || processJob?.isActive == true || takeover.isActive() || Gemma4SharedEngine.isAbortRequested()) {
+                        return@launch
                     }
+                    runCatching { npuVision.warmStandbyVisionConversation() }
                 }
             }
         }
@@ -4277,17 +4446,21 @@ class AgentRuntime(
         refreshVoiceMode(force = true)
     }
 
-    private fun refreshVoiceMode(force: Boolean) {
+    private fun refreshVoiceMode(force: Boolean, precomputedPkg: String? = null) {
         if (micPausedForAction) return
         val v = voice ?: return
-        val pkg = ax.foregroundPackage()
+        val now = SystemClock.uptimeMillis()
+        lastContentRefreshAtMs = now
+        val pkg = precomputedPkg ?: ax.foregroundPackage()
         val handsFree = VoiceModePolicy.useBlindKws(pkg, AgentSettings.handsFreeKwsEnabled(ax))
         val openMicDefault = AgentSettings.openMicDefaultEnabled(ax)
-        val followUpActive = followUpUntilMs > SystemClock.uptimeMillis()
+        val followUpActive = followUpUntilMs > now
+        val speakerMedia = if (handsFree) false else isMusicActive()
+        val headset = if (handsFree) false else isHeadsetConnected()
         val wakeOnly = !handsFree && WakeWordIdlePolicy.shouldUseWakeOnly(
             openMicDefault = openMicDefault,
-            speakerMediaActive = isMusicActive(),
-            headsetConnected = isHeadsetConnected(),
+            speakerMediaActive = speakerMedia,
+            headsetConnected = headset,
             explicitlyInvoked = explicitVoiceActive,
             followUpActive = followUpActive,
         )
@@ -4306,7 +4479,7 @@ class AgentRuntime(
             }
             wakeOnly -> {
                 if (v.currentMode() != VoiceEngine.Mode.WAKE_KWS) {
-                    val reason = if (isMusicActive() && !isHeadsetConnected()) "speaker media" else "idle default"
+                    val reason = if (speakerMedia && !headset) "speaker media" else "idle default"
                     Log.i(TAG, "Switching to wake-word-only KWS ($reason)")
                     v.abandonCommandAudioFocus()
                     v.startWakeKws()

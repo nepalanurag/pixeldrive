@@ -326,7 +326,43 @@ object ChromeFingerprint {
     fun hash(packageName: String?, nodes: List<ChromeNode>): String =
         java.lang.Long.toUnsignedString(hashLong(packageName, nodes), 16).padStart(16, '0')
 
+    private val inNativeHash = ThreadLocal.withInitial { false }
+
+    private fun isAsciiForNative(s: String?): Boolean {
+        if (s == null) return true
+        for (i in 0 until s.length) {
+            val code = s[i].code
+            if (code >= 0x80 || (code < 0x20 && code != 0x09 && code != 0x0A && code != 0x0D)) {
+                return false
+            }
+        }
+        return true
+    }
+
+    private fun canUseNativeHash(packageName: String?, nodes: List<ChromeNode>): Boolean {
+        if (!NativeCore.isLoaded || nodes.isEmpty()) return false
+        if (!isAsciiForNative(packageName)) return false
+        for (n in nodes) {
+            if (!isAsciiForNative(n.role) || !isAsciiForNative(n.viewId) ||
+                !isAsciiForNative(n.label) || !isAsciiForNative(n.className)
+            ) return false
+        }
+        return true
+    }
+
     fun hashLong(packageName: String?, nodes: List<ChromeNode>): Long {
+        if (inNativeHash.get() != true && canUseNativeHash(packageName, nodes)) {
+            inNativeHash.set(true)
+            try {
+                return NativeCore.chromeFingerprintHash(packageName, nodes)
+            } finally {
+                inNativeHash.set(false)
+            }
+        }
+        return hashLongKotlin(packageName, nodes)
+    }
+
+    private fun hashLongKotlin(packageName: String?, nodes: List<ChromeNode>): Long {
         val tuples = nodes
             .asSequence()
             .filterNot { it.isTransientWindow }
@@ -2306,6 +2342,8 @@ class TpuRouter internal constructor(
         private set
     @Volatile var lastDynamicSchemaFallback: Boolean = false
         private set
+    private var dynamicSchemaUnsupportedPath: String? = null
+    private var dynamicSchemaUnsupportedGeneration: Long = -1L
     @Volatile var lastPromptChars: Int = 0
         private set
     @Volatile var lastNote: String? = null
@@ -2370,8 +2408,8 @@ class TpuRouter internal constructor(
         return candidates.firstOrNull { it.isFile && it.length() > 0 }
     }
 
-    private fun embedCached(text: String): FloatArray {
-        val key = text.lowercase().replace(Regex("\\s+"), " ").trim()
+    internal fun embedCached(text: String): FloatArray {
+        val key = text.lowercase().replace(whitespaceRegex, " ").trim()
         if (key.isEmpty()) return FloatArray(0)
         synchronized(nodeEmbeddingCache) { nodeEmbeddingCache[key]?.let { return it } }
         val vec = runCatching { embedder.embed(key) }.getOrDefault(FloatArray(0))
@@ -2402,7 +2440,7 @@ class TpuRouter internal constructor(
         }
         val budget = EmbeddingBudget(MAX_UNCACHED_EMBEDDINGS)
         val embed: (String) -> FloatArray = { text ->
-            val key = text.lowercase().replace(Regex("\\s+"), " ").trim()
+            val key = text.lowercase().replace(whitespaceRegex, " ").trim()
             val cached = if (key.isEmpty()) null else synchronized(nodeEmbeddingCache) { nodeEmbeddingCache[key] }
             when {
                 cached != null -> cached
@@ -2429,6 +2467,7 @@ class TpuRouter internal constructor(
         phoneState: PhoneState? = null,
         canLook: Boolean = true,
         foregroundAppLabel: String? = null,
+        precomputedShortlist: List<PickNode>? = null,
     ): RouterPick? {
         val file = resolvePreferredRouterModel() ?: return null
         return withContext(Dispatchers.IO) {
@@ -2437,7 +2476,11 @@ class TpuRouter internal constructor(
                 AgentModels.scheduler.runExclusive(BusTask.TPU_ROUTER) {
                     val started = SystemClock.elapsedRealtime()
                     val shortlistStarted = SystemClock.elapsedRealtime()
-                    val shortlist = if (NpuAgentPrompt.isInformationalQuestion(goal)) emptyList() else shortlist(goal, nodes)
+                    val shortlist = if (NpuAgentPrompt.isInformationalQuestion(goal)) {
+                        emptyList()
+                    } else {
+                        precomputedShortlist ?: shortlist(goal, nodes)
+                    }
                     val shortlistMs = SystemClock.elapsedRealtime() - shortlistStarted
                     val rankerUs = NativeCore.lastRankerUs
                     val hasEditable = nodes.any { it.kind == "edit" }
@@ -2453,24 +2496,26 @@ class TpuRouter internal constructor(
                         activeContext = phoneState?.activeContext,
                         appTip = phoneState?.appTip,
                     )
-                    val prompt = NpuAgentPrompt.prompt(
-                        goal, displayForeground, shortlist, history, installedApps, recentTurns, state,
-                    )
-                    val deltaPrompt = NpuAgentPrompt.deltaPrompt(displayForeground, shortlist, history, state, goal)
                     val stepNumber = history.size + 1
                     val dynamicFormat = NpuAgentPrompt.responseFormat(shortlist, hasEditable = hasEditable, canLook = canLook)
                     val staticFormat = NpuAgentPrompt.responseFormat()
                     val npuStarted = SystemClock.elapsedRealtime()
-                    val raw = generate(
-                        file,
-                        prompt,
-                        dynamicFormat,
+                    val raw = generateWithProviders(
+                        file = file,
+                        promptProvider = {
+                            NpuAgentPrompt.prompt(
+                                goal, displayForeground, shortlist, history, installedApps, recentTurns, state,
+                            )
+                        },
+                        responseFormat = dynamicFormat,
                         maxOutputTokens = 160,
                         systemPrompt = NpuAgentPrompt.systemPrompt(),
                         continueConversation = true,
-                        conversationKey = goal.trim().replace(Regex("\\s+"), " ").lowercase(),
+                        conversationKey = goal.trim().replace(whitespaceRegex, " ").lowercase(),
                         stepNumber = stepNumber,
-                        deltaPrompt = deltaPrompt,
+                        deltaPromptProvider = {
+                            NpuAgentPrompt.deltaPrompt(displayForeground, shortlist, history, state, goal)
+                        },
                         fallbackResponseFormat = staticFormat,
                     )
                     val npuMs = SystemClock.elapsedRealtime() - npuStarted
@@ -2553,6 +2598,30 @@ class TpuRouter internal constructor(
         stepNumber: Int = 1,
         deltaPrompt: String? = null,
         fallbackResponseFormat: ResponseFormat? = null,
+    ): String? = generateWithProviders(
+        file = file,
+        promptProvider = { prompt },
+        responseFormat = responseFormat,
+        maxOutputTokens = maxOutputTokens,
+        systemPrompt = systemPrompt,
+        continueConversation = continueConversation,
+        conversationKey = conversationKey,
+        stepNumber = stepNumber,
+        deltaPromptProvider = { deltaPrompt },
+        fallbackResponseFormat = fallbackResponseFormat,
+    )
+
+    private fun generateWithProviders(
+        file: File,
+        promptProvider: () -> String,
+        responseFormat: ResponseFormat? = null,
+        maxOutputTokens: Int? = null,
+        systemPrompt: String? = null,
+        continueConversation: Boolean = false,
+        conversationKey: String? = null,
+        stepNumber: Int = 1,
+        deltaPromptProvider: (() -> String?)? = null,
+        fallbackResponseFormat: ResponseFormat? = null,
     ): String? {
         // Leaf-lock discipline: ALWAYS acquire/ensure the shared engine OUTSIDE TpuRouter.lock
         // because Gemma4SharedEngine.beforeRelease invokes releaseRouterEngine() which acquires lock.
@@ -2587,8 +2656,32 @@ class TpuRouter internal constructor(
             )
             return null
         }
+        var builtPrompt: String? = null
+        var builtDelta: String? = null
+        var deltaComputed = false
+        fun fullPrompt(): String = builtPrompt ?: promptProvider().also { builtPrompt = it }
+        fun deltaOrFull(): String {
+            if (!deltaComputed) {
+                deltaComputed = true
+                builtDelta = deltaPromptProvider?.invoke()
+            }
+            return builtDelta ?: fullPrompt()
+        }
         return synchronized(lock) {
             try {
+                val engineGeneration = Gemma4SharedEngine.generation
+                val hasDistinctFallback = fallbackResponseFormat != null && fallbackResponseFormat !== responseFormat
+                val schemaLatched = hasDistinctFallback &&
+                    dynamicSchemaUnsupportedPath == file.absolutePath &&
+                    dynamicSchemaUnsupportedGeneration == engineGeneration
+                val primaryFormat = if (schemaLatched) {
+                    lastDynamicSchemaFallback = true
+                    fallbackResponseFormat
+                } else {
+                    responseFormat
+                }
+                val secondaryFormat = if (schemaLatched) null else fallbackResponseFormat
+
                 val warm = continueConversation && conversationKey != null
                 var reuse = false
                 if (warm) {
@@ -2596,7 +2689,7 @@ class TpuRouter internal constructor(
                     reuse = decision.reuse && activeConversation != null &&
                         activeConversationPath == file.absolutePath && activeConversationSystem == systemPrompt
                     if (reuse) {
-                        val deltaTurn = NpuAgentPrompt.turnPrompt(useWarmReuse = true, fullPrompt = prompt, deltaPrompt = deltaPrompt)
+                        val deltaTurn = deltaOrFull()
                         val usedTokens = runCatching { activeConversation?.getTokenCount() ?: 0 }.getOrDefault(0)
                         // Conservative char-to-token estimate (~3 chars/token) + max output headroom.
                         val estimatedTurnTokens = (deltaTurn.length / 3) + (maxOutputTokens ?: 160) + 64
@@ -2619,9 +2712,16 @@ class TpuRouter internal constructor(
                 }
                 if (reuse) {
                     try {
-                        val turn = NpuAgentPrompt.turnPrompt(useWarmReuse = true, fullPrompt = prompt, deltaPrompt = deltaPrompt)
+                        val turn = deltaOrFull()
                         lastPromptChars = turn.length
-                        val text = sendWithSchemaFallbackLocked(activeConversation!!, turn, responseFormat, fallbackResponseFormat)
+                        val text = sendWithSchemaFallbackLocked(
+                            activeConversation!!,
+                            turn,
+                            primaryFormat,
+                            secondaryFormat,
+                            file.absolutePath,
+                            engineGeneration,
+                        )
                         lastWarmReuse = true
                         warmTracker.markReused()
                         return text
@@ -2660,6 +2760,7 @@ class TpuRouter internal constructor(
                     newConversation()
                 }
                 val ephemeral = !warm
+                var conversationReplaced = false
                 if (warm) {
                     activeConversation = conversation
                     activeConversationPath = file.absolutePath
@@ -2667,18 +2768,22 @@ class TpuRouter internal constructor(
                     warmTracker.markConversation(conversationKey)
                 }
                 // Fresh conversation (first step or warm fallback) always gets the full prompt.
-                val turn = NpuAgentPrompt.turnPrompt(useWarmReuse = false, fullPrompt = prompt, deltaPrompt = deltaPrompt)
+                val turn = fullPrompt()
                 lastPromptChars = turn.length
                 try {
                     return try {
-                        sendConversationLocked(conversation, turn, responseFormat)
+                        sendConversationLocked(conversation, turn, primaryFormat)
                     } catch (schemaErr: Throwable) {
-                        if (fallbackResponseFormat == null || fallbackResponseFormat === responseFormat) throw schemaErr
+                        if (secondaryFormat == null || secondaryFormat === primaryFormat) throw schemaErr
+                        if (Gemma4SharedEngine.isAbortRequested() || schemaErr is java.util.concurrent.CancellationException) {
+                            throw schemaErr
+                        }
                         android.util.Log.w(
                             "PixelDriveRouter",
                             "Dynamic schema rejected by LiteRT-LM; retrying fresh conversation with static schema: ${schemaErr.javaClass.simpleName}: ${schemaErr.message}",
                         )
                         lastDynamicSchemaFallback = true
+                        conversationReplaced = true
                         if (warm) {
                             closeActiveConversationLocked()
                         } else {
@@ -2692,13 +2797,17 @@ class TpuRouter internal constructor(
                             warmTracker.markConversation(conversationKey)
                         }
                         try {
-                            sendConversationLocked(retryConv, turn, fallbackResponseFormat)
+                            sendConversationLocked(retryConv, turn, secondaryFormat).also {
+                                // Latch only after static schema succeeds so transient faults never disable dynamic schemas.
+                                dynamicSchemaUnsupportedPath = file.absolutePath
+                                dynamicSchemaUnsupportedGeneration = engineGeneration
+                            }
                         } finally {
                             if (ephemeral) runCatching { retryConv.close() }
                         }
                     }
                 } finally {
-                    if (ephemeral && !lastDynamicSchemaFallback) runCatching { conversation.close() }
+                    if (ephemeral && !conversationReplaced) runCatching { conversation.close() }
                 }
             } catch (err: Throwable) {
                 closeActiveConversationLocked()
@@ -2719,17 +2828,23 @@ class TpuRouter internal constructor(
         prompt: String,
         responseFormat: ResponseFormat?,
         fallbackResponseFormat: ResponseFormat?,
+        modelPath: String,
+        engineGeneration: Long,
     ): String {
         return try {
             sendConversationLocked(conversation, prompt, responseFormat)
         } catch (e: Throwable) {
             if (fallbackResponseFormat == null || fallbackResponseFormat === responseFormat) throw e
+            if (Gemma4SharedEngine.isAbortRequested() || e is java.util.concurrent.CancellationException) throw e
             android.util.Log.w(
                 "PixelDriveRouter",
                 "Dynamic schema rejected by LiteRT-LM; falling back to static schema: ${e.javaClass.simpleName}: ${e.message}",
             )
             lastDynamicSchemaFallback = true
-            sendConversationLocked(conversation, prompt, fallbackResponseFormat)
+            sendConversationLocked(conversation, prompt, fallbackResponseFormat).also {
+                dynamicSchemaUnsupportedPath = modelPath
+                dynamicSchemaUnsupportedGeneration = engineGeneration
+            }
         }
     }
 
@@ -2819,6 +2934,7 @@ class TpuRouter internal constructor(
                     val conv = e.createConversation(
                         ConversationConfig(
                             systemInstruction = Contents.of(Content.Text(sys)),
+                            prefillPrefaceOnInit = true,
                             enableResponseFormat = true,
                             maxOutputToken = 160,
                             thinkingConfig = ThinkingConfig(enableThinking = false),
@@ -2909,6 +3025,7 @@ class TpuRouter internal constructor(
 
     companion object {
         private const val MAX_UNCACHED_EMBEDDINGS = 4
+        private val whitespaceRegex = Regex("\\s+")
 
         /**
          * Ensures key affordances (edit, switch, search, send, delete, camera controls)

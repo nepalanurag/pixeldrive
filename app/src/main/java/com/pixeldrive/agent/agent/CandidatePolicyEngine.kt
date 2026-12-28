@@ -156,55 +156,20 @@ object LayaCandidateFormatter {
         val attentionMask = IntArray(maxSeqLen)
         val markerPos = IntArray(maxCandidates)
         val markerMask = IntArray(maxCandidates)
-
-        val headTokens = ArrayList<Int>(256)
-        headTokens.add(EOS_ID)
         val insIds = encode("choice question: $instruction")
-        for (id in insIds) headTokens.add(id)
-        headTokens.add(EOS_ID)
-
-        val limitOpts = minOf(options.size, maxCandidates)
-        var recordedCandidates = 0
-        for (i in 0 until limitOpts) {
-            if (headTokens.size >= maxSeqLen - 1) break
-            val mPos = headTokens.size
-            headTokens.add(MASK_ID)
-            markerPos[i] = mPos
-            markerMask[i] = 1
-            recordedCandidates++
-            val optIds = encode(" ${options[i]}")
-            val room = (maxSeqLen - 1) - headTokens.size
-            val copyLen = minOf(optIds.size, room)
-            for (j in 0 until copyLen) headTokens.add(optIds[j])
-        }
-        if (headTokens.size < maxSeqLen) {
-            headTokens.add(EOS_ID)
-        }
-
         val stateIds = encode(stateJson)
-        val stateRoom = (maxSeqLen - 1 - headTokens.size).coerceAtLeast(0)
-        val usedState = minOf(stateIds.size, stateRoom)
-        val truncated = usedState < stateIds.size
-
-        var cursor = 0
-        for (id in headTokens) {
-            if (cursor >= maxSeqLen) break
-            inputIds[cursor] = id
-            attentionMask[cursor] = 1
-            cursor++
-        }
-        for (i in 0 until usedState) {
-            if (cursor >= maxSeqLen - 1) break
-            inputIds[cursor] = stateIds[i]
-            attentionMask[cursor] = 1
-            cursor++
-        }
-        if (cursor < maxSeqLen) {
-            inputIds[cursor] = EOS_ID
-            attentionMask[cursor] = 1
-            cursor++
-        }
-
+        val (cursor, recordedCandidates, truncated) = packLayaSequenceInto(
+            encode = encode,
+            instructionIds = insIds,
+            options = options,
+            stateIds = stateIds,
+            outInputIds = inputIds,
+            outAttentionMask = attentionMask,
+            outMarkerPos = markerPos,
+            outMarkerMask = markerMask,
+            maxSeqLen = maxSeqLen,
+            maxCandidates = maxCandidates,
+        )
         return PackedLayaInput(
             inputIds = inputIds,
             attentionMask = attentionMask,
@@ -215,6 +180,177 @@ object LayaCandidateFormatter {
             candidateCount = recordedCandidates,
             truncated = truncated,
         )
+    }
+
+    /** Pre-packs the static prefix (`[1] + instructionIds + [1] + ([4] + optIds)* + [1]`) for reuse across steps. */
+    internal class CachedLayaHeader(
+        val headerIds: IntArray,
+        val markerPos: IntArray,
+        val markerMask: IntArray,
+        val candidateCount: Int,
+    )
+
+    internal fun packLayaHeader(
+        encode: (String) -> IntArray,
+        instructionIds: IntArray,
+        options: List<String>,
+        maxSeqLen: Int = MAX_SEQ_LEN,
+        maxCandidates: Int = MAX_CANDIDATES,
+    ): CachedLayaHeader {
+        val tmpIds = IntArray(maxSeqLen)
+        val markerPos = IntArray(maxCandidates)
+        val markerMask = IntArray(maxCandidates)
+        val (headLen, recordedCandidates) = writeHeaderInto(
+            encode = encode,
+            instructionIds = instructionIds,
+            options = options,
+            outInputIds = tmpIds,
+            outAttentionMask = null,
+            outMarkerPos = markerPos,
+            outMarkerMask = markerMask,
+            maxSeqLen = maxSeqLen,
+            maxCandidates = maxCandidates,
+        )
+        return CachedLayaHeader(
+            headerIds = tmpIds.copyOf(headLen),
+            markerPos = markerPos,
+            markerMask = markerMask,
+            candidateCount = recordedCandidates,
+        )
+    }
+
+    /** Writes a cached header plus pre-encoded `stateIds` and trailing `[1]` directly into caller scratch buffers. */
+    internal fun packLayaWithCachedHeader(
+        header: CachedLayaHeader,
+        stateIds: IntArray,
+        outInputIds: IntArray,
+        outAttentionMask: IntArray,
+        maxSeqLen: Int = MAX_SEQ_LEN,
+    ): Int {
+        val headLen = minOf(header.headerIds.size, maxSeqLen)
+        System.arraycopy(header.headerIds, 0, outInputIds, 0, headLen)
+        outAttentionMask.fill(1, 0, headLen)
+        val stateRoom = (maxSeqLen - 1 - headLen).coerceAtLeast(0)
+        val usedState = minOf(stateIds.size, stateRoom)
+        if (usedState > 0) {
+            System.arraycopy(stateIds, 0, outInputIds, headLen, usedState)
+            outAttentionMask.fill(1, headLen, headLen + usedState)
+        }
+        var cursor = headLen + usedState
+        if (cursor < maxSeqLen) {
+            outInputIds[cursor] = EOS_ID
+            outAttentionMask[cursor] = 1
+            cursor++
+        }
+        if (cursor < maxSeqLen) {
+            outInputIds.fill(0, cursor, maxSeqLen)
+            outAttentionMask.fill(0, cursor, maxSeqLen)
+        }
+        return cursor
+    }
+
+    /** Writes a packed sequence directly into caller-owned scratch arrays without intermediate boxing. */
+    internal fun packLayaSequenceInto(
+        encode: (String) -> IntArray,
+        instructionIds: IntArray,
+        options: List<String>,
+        stateIds: IntArray,
+        outInputIds: IntArray,
+        outAttentionMask: IntArray,
+        outMarkerPos: IntArray,
+        outMarkerMask: IntArray,
+        maxSeqLen: Int = MAX_SEQ_LEN,
+        maxCandidates: Int = MAX_CANDIDATES,
+    ): Triple<Int, Int, Boolean> {
+        val (headLen, recordedCandidates) = writeHeaderInto(
+            encode = encode,
+            instructionIds = instructionIds,
+            options = options,
+            outInputIds = outInputIds,
+            outAttentionMask = outAttentionMask,
+            outMarkerPos = outMarkerPos,
+            outMarkerMask = outMarkerMask,
+            maxSeqLen = maxSeqLen,
+            maxCandidates = maxCandidates,
+        )
+        if (recordedCandidates < maxCandidates) {
+            outMarkerPos.fill(0, recordedCandidates, maxCandidates)
+            outMarkerMask.fill(0, recordedCandidates, maxCandidates)
+        }
+        val stateRoom = (maxSeqLen - 1 - headLen).coerceAtLeast(0)
+        val usedState = minOf(stateIds.size, stateRoom)
+        val truncated = usedState < stateIds.size
+        if (usedState > 0) {
+            System.arraycopy(stateIds, 0, outInputIds, headLen, usedState)
+            outAttentionMask.fill(1, headLen, headLen + usedState)
+        }
+        var cursor = headLen + usedState
+        if (cursor < maxSeqLen) {
+            outInputIds[cursor] = EOS_ID
+            outAttentionMask[cursor] = 1
+            cursor++
+        }
+        if (cursor < maxSeqLen) {
+            outInputIds.fill(0, cursor, maxSeqLen)
+            outAttentionMask.fill(0, cursor, maxSeqLen)
+        }
+        return Triple(cursor, recordedCandidates, truncated)
+    }
+
+    private fun writeHeaderInto(
+        encode: (String) -> IntArray,
+        instructionIds: IntArray,
+        options: List<String>,
+        outInputIds: IntArray,
+        outAttentionMask: IntArray?,
+        outMarkerPos: IntArray,
+        outMarkerMask: IntArray,
+        maxSeqLen: Int,
+        maxCandidates: Int,
+    ): Pair<Int, Int> {
+        var headLen = 0
+        if (headLen < maxSeqLen) {
+            outInputIds[headLen] = EOS_ID
+            if (outAttentionMask != null) outAttentionMask[headLen] = 1
+            headLen++
+        }
+        val insCopy = minOf(instructionIds.size, maxSeqLen - headLen)
+        if (insCopy > 0) {
+            System.arraycopy(instructionIds, 0, outInputIds, headLen, insCopy)
+            outAttentionMask?.fill(1, headLen, headLen + insCopy)
+            headLen += insCopy
+        }
+        if (headLen < maxSeqLen) {
+            outInputIds[headLen] = EOS_ID
+            if (outAttentionMask != null) outAttentionMask[headLen] = 1
+            headLen++
+        }
+
+        val limitOpts = minOf(options.size, maxCandidates)
+        var recordedCandidates = 0
+        for (i in 0 until limitOpts) {
+            if (headLen >= maxSeqLen - 1) break
+            outMarkerPos[i] = headLen
+            outMarkerMask[i] = 1
+            outInputIds[headLen] = MASK_ID
+            if (outAttentionMask != null) outAttentionMask[headLen] = 1
+            headLen++
+            recordedCandidates++
+            val optIds = encode(" ${options[i]}")
+            val room = (maxSeqLen - 1) - headLen
+            val copyLen = minOf(optIds.size, room)
+            if (copyLen > 0) {
+                System.arraycopy(optIds, 0, outInputIds, headLen, copyLen)
+                outAttentionMask?.fill(1, headLen, headLen + copyLen)
+                headLen += copyLen
+            }
+        }
+        if (headLen < maxSeqLen) {
+            outInputIds[headLen] = EOS_ID
+            if (outAttentionMask != null) outAttentionMask[headLen] = 1
+            headLen++
+        }
+        return headLen to recordedCandidates
     }
 }
 
@@ -273,21 +409,59 @@ interface CandidatePolicyBackend : AutoCloseable {
 class CandidatePolicyEngine internal constructor(
     private val modelFileProvider: () -> File?,
     private val backendFactory: (File) -> CandidatePolicyBackend? = { null },
+    private val cacheInvalidator: (() -> Unit)? = null,
 ) : AutoCloseable {
-    constructor(context: Context) : this(
-        modelFileProvider = {
-            resolveCompanionFile(context, ModelPaths.UI_POLICY)?.takeIf {
-                resolveCompanionFile(context, ModelPaths.UI_POLICY_TOKENIZER) != null
-            }
-        },
+    constructor(context: Context) : this(CompanionFileCache(context.applicationContext ?: context))
+
+    private constructor(cache: CompanionFileCache) : this(
+        modelFileProvider = { cache.resolveModel() },
         backendFactory = { modelFile ->
-            resolveCompanionFile(context, ModelPaths.UI_POLICY_TOKENIZER)?.let { tokFile ->
-                LiteRtCandidatePolicyBackend.create(context, modelFile, tokFile)
+            cache.resolveTokenizer()?.let { tokFile ->
+                LiteRtCandidatePolicyBackend.create(cache.context, modelFile, tokFile)
             }
         },
+        cacheInvalidator = { cache.invalidate() },
     )
 
+    private class CompanionFileCache(val context: Context) {
+        private val lock = Any()
+        private var checkedAtMs = 0L
+        private var hasChecked = false
+        private var cachedModel: File? = null
+        private var cachedTokenizer: File? = null
+
+        fun resolveModel(): File? {
+            val nowMs = System.nanoTime() / 1_000_000L
+            synchronized(lock) {
+                if (hasChecked && nowMs - checkedAtMs in 0 until COMPANION_CACHE_TTL_MS) {
+                    return cachedModel
+                }
+            }
+            val model = resolveCompanionFile(context, ModelPaths.UI_POLICY)
+            val tok = if (model != null) resolveCompanionFile(context, ModelPaths.UI_POLICY_TOKENIZER) else null
+            val resolved = if (model != null && tok != null) model else null
+            synchronized(lock) {
+                checkedAtMs = nowMs
+                hasChecked = true
+                cachedModel = resolved
+                cachedTokenizer = if (resolved != null) tok else null
+            }
+            return resolved
+        }
+
+        fun resolveTokenizer(): File? = synchronized(lock) { cachedTokenizer }
+
+        fun invalidate() = synchronized(lock) {
+            hasChecked = false
+            cachedModel = null
+            cachedTokenizer = null
+            checkedAtMs = 0L
+        }
+    }
+
     companion object {
+        private const val COMPANION_CACHE_TTL_MS = 30_000L
+
         fun resolveCompanionFile(context: Context, relativePath: String): File? =
             listOfNotNull(
                 File(context.filesDir, relativePath),
@@ -302,6 +476,11 @@ class CandidatePolicyEngine internal constructor(
     val isAvailable: Boolean
         get() = !closed && modelFileProvider() != null
 
+    /** Clears any cached companion-file lookup so newly added or removed model files are re-checked immediately. */
+    fun invalidateAvailabilityCache() {
+        cacheInvalidator?.invoke()
+    }
+
     fun decide(
         goal: String,
         foregroundPackage: String?,
@@ -314,7 +493,10 @@ class CandidatePolicyEngine internal constructor(
             if (closed) return null
             backend ?: if (backendAttempted) null else {
                 backendAttempted = true
-                runCatching { backendFactory(file) }.getOrNull().also { backend = it }
+                runCatching { backendFactory(file) }.getOrNull().also {
+                    backend = it
+                    if (it == null) cacheInvalidator?.invoke()
+                }
             }
         } ?: return null
 
@@ -335,6 +517,7 @@ class CandidatePolicyEngine internal constructor(
 
     override fun close() {
         closed = true
+        cacheInvalidator?.invoke()
         val old = synchronized(this) {
             val b = backend
             backend = null

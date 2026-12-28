@@ -11,7 +11,6 @@ import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.drawable.Icon
 import android.net.Uri
-import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -29,10 +28,10 @@ import android.widget.Toast
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import androidx.activity.ComponentActivity
+import androidx.activity.result.contract.ActivityResultContracts
 import com.pixeldrive.agent.art.HomeView
 import com.pixeldrive.agent.art.SetupView
 import com.pixeldrive.agent.art.WelcomeView
-import com.pixeldrive.agent.system.AgentOverlay
 import com.pixeldrive.agent.system.PixelDriveForeground
 import com.pixeldrive.agent.system.PixelDriveWindows
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -48,6 +47,29 @@ class MainActivity : ComponentActivity() {
     private val main = Handler(Looper.getMainLooper())
     private val reconnectTimeout = Runnable { refresh() }
     private val back = OnBackInvokedCallback { goBack() }
+    private val requestVoicePermissionsLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { results ->
+            val names = results.keys.toTypedArray()
+            val grants = IntArray(names.size) { i ->
+                if (results[names[i]] == true) PackageManager.PERMISSION_GRANTED
+                else PackageManager.PERMISSION_DENIED
+            }
+            val result = VoicePermissionPolicy.permissionResult(
+                requestCodeMatches = true,
+                pendingStart = pendingStart,
+                recordsAudioGranted = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED,
+                names = names,
+                grants = grants,
+            )
+            if (!result.handle) return@registerForActivityResult
+            if (result.startSession) {
+                startSession()
+            } else {
+                pendingStart = false
+                message = "Allow microphone access to start a voice session."
+                refresh()
+            }
+        }
     private lateinit var container: ScrollView
     private lateinit var pages: FrameLayout
     private val current get() = pages.getChildAt(pages.childCount - 1)
@@ -61,8 +83,8 @@ class MainActivity : ComponentActivity() {
     private var popup: PopupMenu? = null
     private var dialog: AlertDialog? = null
 
-    override fun onCreate(state: Bundle?) {
-        super.onCreate(state)
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
         container = ScrollView(this).apply {
             isFillViewport = true
             isVerticalScrollBarEnabled = false
@@ -77,12 +99,12 @@ class MainActivity : ComponentActivity() {
         pages = FrameLayout(this)
         container.addView(pages, MATCH_PARENT, MATCH_PARENT)
         setContentView(container)
-        unwrapped = state?.getBoolean("unwrapped") == true
-        accessStep = state?.getString("accessStep")?.let(AccessStep::valueOf) ?: AccessStep.INTRO
-        pendingStart = state?.getBoolean("pendingStart") == true
-        controlsWait.deadline = state?.getLong("controlsDeadline") ?: 0L
-        widgetStart = state?.getBoolean("widgetStart") ?: isWidgetStart(intent)
-        val saved = state?.getString("page")?.let(Page::valueOf)
+        unwrapped = savedInstanceState?.getBoolean("unwrapped") == true
+        accessStep = savedInstanceState?.getString("accessStep")?.let(AccessStep::valueOf) ?: AccessStep.INTRO
+        pendingStart = savedInstanceState?.getBoolean("pendingStart") == true
+        controlsWait.deadline = savedInstanceState?.getLong("controlsDeadline") ?: 0L
+        widgetStart = savedInstanceState?.getBoolean("widgetStart") ?: isWidgetStart(intent)
+        val saved = savedInstanceState?.getString("page")?.let(Page::valueOf)
         show(when {
             live -> Page.HOME
             saved != null -> saved
@@ -92,14 +114,14 @@ class MainActivity : ComponentActivity() {
         })
     }
 
-    override fun onSaveInstanceState(out: Bundle) {
-        super.onSaveInstanceState(out)
-        out.putString("page", page.name)
-        out.putBoolean("unwrapped", (current as? WelcomeView)?.unwrapped ?: unwrapped)
-        out.putString("accessStep", accessStep.name)
-        out.putBoolean("widgetStart", widgetStart)
-        out.putBoolean("pendingStart", pendingStart)
-        out.putLong("controlsDeadline", controlsWait.deadline)
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString("page", page.name)
+        outState.putBoolean("unwrapped", (current as? WelcomeView)?.unwrapped ?: unwrapped)
+        outState.putString("accessStep", accessStep.name)
+        outState.putBoolean("widgetStart", widgetStart)
+        outState.putBoolean("pendingStart", pendingStart)
+        outState.putLong("controlsDeadline", controlsWait.deadline)
     }
 
     private fun show(next: Page, rebuild: Boolean = false) {
@@ -158,11 +180,11 @@ class MainActivity : ComponentActivity() {
         when (val view = current) {
             is SetupView -> {
                 val title = "I can use any app you ask me to"
-                val controls = getString(R.string.controls_name)
-                if (controlsEnabled) view.show(title, "You can turn off $controls in Accessibility at any time.", "Continue")
+                val controlsName = getString(R.string.controls_name)
+                if (controlsEnabled) view.show(title, "You can turn off $controlsName in Accessibility at any time.", "Continue")
                 else if (accessStep != AccessStep.INTRO)
                     view.showAccessHelp(accessStep == AccessStep.RETRY, ::openAppInfo, ::showAccessGuide)
-                else view.show(title, getString(R.string.enable_controls, controls),
+                else view.show(title, getString(R.string.enable_controls, controlsName),
                     "Enable app access", canSkip = true)
             }
             is HomeView -> {
@@ -282,8 +304,8 @@ class MainActivity : ComponentActivity() {
         }
         options.menu.add("Quiet auto-dismiss: ${AgentSettings.quietTimeoutSeconds(this)} s (tap to change)")
             .setOnMenuItemClickListener {
-                val current = AgentSettings.quietTimeoutSeconds(this)
-                val next = listOf(10, 12, 15, 30).firstOrNull { it > current } ?: 10
+                val currentSeconds = AgentSettings.quietTimeoutSeconds(this)
+                val next = listOf(10, 12, 15, 30).firstOrNull { it > currentSeconds } ?: 10
                 AgentSettings.setQuietTimeoutSeconds(this, next)
                 Toast.makeText(this, "Quiet auto-dismiss: $next s", Toast.LENGTH_SHORT).show()
                 true
@@ -333,7 +355,7 @@ class MainActivity : ComponentActivity() {
             setup.edit().putBoolean(CONTACTS_PROMPTED, true).apply()
         }
         if (plan.permissionsToRequest.isNotEmpty()) {
-            requestPermissions(plan.permissionsToRequest.toTypedArray(), PERMISSIONS)
+            requestVoicePermissionsLauncher.launch(plan.permissionsToRequest.toTypedArray())
         } else startSession()
     }
 
@@ -348,25 +370,6 @@ class MainActivity : ComponentActivity() {
         message = ""
         startForegroundService(Intent(this, PixelDriveForeground::class.java))
         refresh()
-    }
-
-    override fun onRequestPermissionsResult(code: Int, names: Array<String>, grants: IntArray) {
-        super.onRequestPermissionsResult(code, names, grants)
-        val result = VoicePermissionPolicy.permissionResult(
-            requestCodeMatches = code == PERMISSIONS,
-            pendingStart = pendingStart,
-            recordsAudioGranted = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED,
-            names = names,
-            grants = grants,
-        )
-        if (!result.handle) return
-        if (result.startSession) {
-            startSession()
-        } else {
-            pendingStart = false
-            message = "Allow microphone access to start a voice session."
-            refresh()
-        }
     }
 
     // Only the private widget alias may request Start. Recents and ordinary launches just open the UI.
@@ -412,7 +415,6 @@ class MainActivity : ComponentActivity() {
             return enabled?.split(':')?.any { ComponentName.unflattenFromString(it) == service } == true
         }
 
-        private const val PERMISSIONS = 1
         private const val CONTACTS_PROMPTED = "contactsPrompted"
         private val visible = MutableStateFlow<MainActivity?>(null)
         private var message = ""
