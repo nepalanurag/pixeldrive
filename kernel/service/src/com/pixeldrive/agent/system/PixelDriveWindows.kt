@@ -45,6 +45,7 @@ import com.pixeldrive.agent.agent.NodeVisibilityPolicy
 import com.pixeldrive.agent.agent.PickNode
 import com.pixeldrive.agent.agent.ScreenTextExtractor
 import com.pixeldrive.agent.agent.ScreenTextItem
+import com.pixeldrive.agent.agent.OtpAndSecretMask
 import com.pixeldrive.agent.agent.ScreenshotCapturePolicy
 import com.pixeldrive.agent.agent.SecurityGuardrails
 import com.pixeldrive.agent.agent.VolumeChordDetector
@@ -169,7 +170,7 @@ class PixelDriveWindows : AccessibilityService() {
         if (!busy) return false
         val decision = VolumeDownKillSwitch.evaluate(isBusy = true, keyCode = event.keyCode, action = event.action)
         if (decision.consume) {
-            if (decision.triggerAbort) runtime?.emergencyAbort()
+            if (decision.triggerAbort) runtime.emergencyAbort()
             return true
         }
         return false
@@ -473,7 +474,7 @@ class PixelDriveWindows : AccessibilityService() {
                 node.getChild(i)?.let { queue.add(it) }
             }
         }
-        ScreenTextExtractor.extract(items, maxChars)
+        OtpAndSecretMask.maskSecretsInText(ScreenTextExtractor.extract(items, maxChars))
     }.getOrDefault("")
 
     /** True when the focused root package (or the app under our typing overlay) is on the denylist. */
@@ -536,8 +537,8 @@ class PixelDriveWindows : AccessibilityService() {
             if (!rect.isEmpty) {
                 val normalized = normalizeRect(rect, geometry)
                 val text = if (node.isPassword || SecurityGuardrails.sensitiveField(false, node.inputType, null)) null
-                    else node.text?.toString()?.take(160)
-                val desc = node.contentDescription?.toString()?.take(160)
+                    else node.text?.toString()?.take(160)?.let { OtpAndSecretMask.maskSecretsInText(it) }
+                val desc = node.contentDescription?.toString()?.take(160)?.let { OtpAndSecretMask.maskSecretsInText(it) }
                 val viewId = node.viewIdResourceName?.take(160)
                 if ((text != null && text.isNotBlank()) || (desc != null && desc.isNotBlank()) ||
                     viewId != null || node.isClickable || node.isEditable
@@ -572,11 +573,24 @@ class PixelDriveWindows : AccessibilityService() {
                 node.getChild(i)?.let { queue.add(it) }
             }
         }
+        // Cross-node OTP redaction: if any sibling node has an OTP cue, redact numeric codes across all nodes.
+        val otpCue = nodes.firstOrNull { OtpAndSecretMask.hasOtpCue(it.text) || OtpAndSecretMask.hasOtpCue(it.contentDescription) }
+            ?.let { it.text ?: it.contentDescription }
+        val maskedNodes = if (otpCue != null) {
+            nodes.map { n ->
+                n.copy(
+                    text = n.text?.let { OtpAndSecretMask.maskSecretsInText(it, otpCue) },
+                    contentDescription = n.contentDescription?.let { OtpAndSecretMask.maskSecretsInText(it, otpCue) },
+                    context = n.context?.let { OtpAndSecretMask.maskSecretsInText(it, otpCue) },
+                )
+            }
+        } else nodes
         val hashHex = hash.digest().take(8).joinToString("") { "%02x".format(it) }
         val focusedText = runCatching {
             root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.text?.toString()
+                ?.let { OtpAndSecretMask.maskSecretsInText(it, otpCue) }
         }.getOrNull()
-        return UiSnapshot(pkg, versionCode, hashHex, nodes, focusedText)
+        return UiSnapshot(pkg, versionCode, hashHex, maskedNodes, focusedText)
     }
 
     private fun normalizeRect(rect: Rect, geometry: ScreenGeometry): NormalizedRect {
@@ -615,7 +629,7 @@ class PixelDriveWindows : AccessibilityService() {
     /** Find a visible node for Guide Mode ("Where is NFC?") without tapping. */
     fun findNodeByText(query: String): Rect? {
         val (_, root, _) = focusedRootInfo() ?: return null
-        val q = query.trim().lowercase()
+        val q = query.trim()
         if (q.isEmpty()) return null
         val geometry = currentGeometry()
         var best: Rect? = null
@@ -626,22 +640,20 @@ class PixelDriveWindows : AccessibilityService() {
         while (queue.isNotEmpty() && visited < 600) {
             val node = queue.removeFirst()
             visited++
+            for (i in 0 until minOf(node.childCount, 40)) node.getChild(i)?.let { queue.add(it) }
+            if (node.isPassword) continue
             val rect = Rect()
             node.getBoundsInScreen(rect)
             if (!rect.isEmpty && rect.width() < geometry.width && rect.height() < geometry.height) {
                 val labels = listOfNotNull(node.text?.toString(), node.contentDescription?.toString())
                 for (label in labels) {
-                    val l = label.lowercase()
-                    if (l == q || l.contains(q)) {
-                        val score = if (l == q) 0 else 100 + l.length
-                        if (score < bestScore) {
-                            bestScore = score
-                            best = Rect(rect)
-                        }
+                    val score = labelScore(label, q) ?: continue
+                    if (score < bestScore) {
+                        bestScore = score
+                        best = Rect(rect)
                     }
                 }
             }
-            for (i in 0 until minOf(node.childCount, 40)) node.getChild(i)?.let { queue.add(it) }
         }
         return best
     }
@@ -1478,7 +1490,15 @@ class PixelDriveWindows : AccessibilityService() {
                 ListNavigation.isFeedActionLabel(n.label, n.viewId)
             if (clippedHeaderless) 1 else 0
         }.take(max)
-        return ordered.mapIndexed { idx, n -> n.copy(index = idx + 1) }
+        val pickOtpCue = ordered.firstOrNull { OtpAndSecretMask.hasOtpCue(it.label) || OtpAndSecretMask.hasOtpCue(it.context) }
+            ?.let { if (OtpAndSecretMask.hasOtpCue(it.label)) it.label else it.context }
+        return ordered.mapIndexed { idx, n ->
+            n.copy(
+                index = idx + 1,
+                label = OtpAndSecretMask.maskSecretsInText(n.label, pickOtpCue),
+                context = n.context?.let { OtpAndSecretMask.maskSecretsInText(it, pickOtpCue) },
+            )
+        }
     }
 
     /** Short parent card/row/dialog context (up to 96 chars) without bleeding across sibling cards. */

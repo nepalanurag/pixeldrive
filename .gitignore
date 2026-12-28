@@ -33,4 +33,6 @@ docs/verify/
 eval_suite/recorded/
 tools/train_npu_agent/data/
 tools/train_npu_agent/out/
+.venv_mlx/
+__pycache__/
 *.gguf

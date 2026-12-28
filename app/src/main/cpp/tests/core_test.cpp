@@ -153,6 +153,25 @@ static void test_screen_diff_and_hash() {
     };
     assert(summarize_transition(true, "", false, "Chats", "Chats", list_before, chat_after) ==
            "screen changed; now in chat");
+
+    // Dialog opened detection in C++20.
+    std::vector<NodeInput> dialog_after = {
+        {1, "Move to trash", "tap", "", "", 520, 560, 860, 640},
+        {2, "Cancel", "tap", "", "", 140, 560, 480, 640},
+    };
+    const std::string dlg = summarize_transition(true, "", false, "Photos", "Photos", after_dismiss, dialog_after);
+    assert(dlg.find("dialog opened") == 0);
+    assert(dlg.find("Move to trash") != std::string::npos);
+
+    // Input updated detection in C++20.
+    std::vector<NodeInput> edit_before = {
+        {1, "Search settings", "edit", "", "", 60, 120, 940, 200},
+    };
+    std::vector<NodeInput> edit_after = {
+        {1, "Dark theme", "edit", "", "", 60, 120, 940, 200},
+    };
+    assert(summarize_transition(true, "", false, "Settings", "Settings", edit_before, edit_after) ==
+           "input updated (Dark theme)");
     std::cout << "[PASS] screen_diff & FNV-1a hash\n";
 }
 
@@ -162,8 +181,14 @@ static void test_text_matcher() {
     assert(text_match_score("OK", "okay") == 0);
     assert(text_match_score("Okay", "ok") == 0);
     assert(text_match_score("Wi-Fi", "wifi") == 5);
+    assert(text_match_score("Wi-Fi, Connected", "Wi-Fi") == 5);
+    assert(text_match_score("Battery \xE2\x80\xA2 84%", "Battery") == 5);
     assert(text_match_score("Dark theme", "dark") == 16);
     assert(text_match_score("Use dark theme", "dark") >= 30);
+    assert(text_match_score("Unfollow", "Follow") == -1);
+    assert(text_match_score("Uninstall", "Install") == -1);
+    assert(text_match_score("\xE8\xA8\xAD\xE5\xAE\x9A", "\xE8\xA8\xAD\xE5\xAE\x9A") == 0); // 設定
+    assert(text_match_score("\xE8\xA8\xAD\xE5\xAE\x9A\xE3\x82\x92\xE9\x96\x8B\xE3\x81\x8F", "\xE8\xA8\xAD\xE5\xAE\x9A") == 13); // 設定を開く
     assert(text_match_score("Wireless debugging", "dark mode") == -1);
     assert(bounded_levenshtein("bluetooth", "bluetoth", 2) == 1);
     assert(bounded_levenshtein("wireless", "dark", 2) > 2);

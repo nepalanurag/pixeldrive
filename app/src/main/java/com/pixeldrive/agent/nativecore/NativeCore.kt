@@ -8,6 +8,7 @@ import com.pixeldrive.agent.agent.AgentLoopPolicy
 import com.pixeldrive.agent.agent.ElementZonePolicy
 import com.pixeldrive.agent.agent.NormalizedRect
 import com.pixeldrive.agent.agent.PickNode
+import com.pixeldrive.agent.agent.ScreenChangeVerifier
 import com.pixeldrive.agent.agent.SemanticShortlist
 
 /** Output of native C++20 spatial clustering, zone classification, and hybrid ranking. */
@@ -481,19 +482,42 @@ object NativeCore {
                     bLabels, bKinds, bBounds, aLabels, aKinds, aBounds,
                 )
             }.getOrElse {
-                AgentLoopPolicy.formatTransitionEffect(
-                    changed, switchChange, repeatedTap, beforeTitle, afterTitle,
-                    beforeNodes.any { it.kind == "edit" }, afterNodes.any { it.kind == "edit" },
+                fallbackTransitionSummary(
+                    changed, switchChange, repeatedTap, beforeTitle, afterTitle, beforeNodes, afterNodes,
                 )
             }
         } else {
-            AgentLoopPolicy.formatTransitionEffect(
-                changed, switchChange, repeatedTap, beforeTitle, afterTitle,
-                beforeNodes.any { it.kind == "edit" }, afterNodes.any { it.kind == "edit" },
+            fallbackTransitionSummary(
+                changed, switchChange, repeatedTap, beforeTitle, afterTitle, beforeNodes, afterNodes,
             )
         }
         lastScreenDiffUs = (System.nanoTime() - t0) / 1000L
         return summary
+    }
+
+    private fun fallbackTransitionSummary(
+        changed: Boolean,
+        switchChange: String?,
+        repeatedTap: Boolean,
+        beforeTitle: String?,
+        afterTitle: String?,
+        beforeNodes: List<PickNode>,
+        afterNodes: List<PickNode>,
+    ): String {
+        val base = AgentLoopPolicy.formatTransitionEffect(
+            changed, switchChange, repeatedTap, beforeTitle, afterTitle,
+            beforeNodes.any { it.kind == "edit" }, afterNodes.any { it.kind == "edit" },
+        )
+        if (!changed || switchChange != null || base != "screen changed") return base
+        val diff = ScreenChangeVerifier.diff(
+            beforePackage = null,
+            afterPackage = null,
+            beforeTitle = beforeTitle,
+            afterTitle = afterTitle,
+            beforeNodes = beforeNodes,
+            afterNodes = afterNodes,
+        )
+        return if (diff.hadEffect) diff.compactSummary() else base
     }
 
     /** Fast ASCII-folded label match score with Kotlin fallback. */

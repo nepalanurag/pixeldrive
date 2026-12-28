@@ -4,7 +4,7 @@ enum class ActionKind(val label: String) {
     POST("Post"), TWEET("Post"), SEND_MESSAGE("Send message"), WHATSAPP_SEND("WhatsApp send"),
     CALL("Call"), WHATSAPP_CALL("WhatsApp call"), PAY("Pay"), BUY("Buy"), DELETE("Delete"),
     UPLOAD("Upload"), INSTALL("Install"), UNINSTALL("Uninstall"), TRANSFER("Transfer"),
-    OTHER_EXTERNAL("External action")
+    PERMISSION_GRANT("Grant permission"), OTHER_EXTERNAL("External action")
 }
 
 data class ConfirmationRequest(
@@ -86,6 +86,31 @@ object ConfirmationPolicy {
     private val benignSearchClearUiRegex = Regex(
         """(?i)^(?:clear|clear\s+(?:text|query|search|input|all)|reset\s+filters?)$"""
     )
+    private val safeDismissSystemButtonRegex = Regex(
+        """(?i)^(?:cancel|deny|don't\s+allow|dont\s+allow|never|no|close|dismiss|back|not\s+now|done|open)$"""
+    )
+
+    /**
+     * System-screen classifier adapted from fullselfbrowsing/FSB `safety/EffectClassifier.kt` (MIT License).
+     * Catches unlabeled confirmation buttons on Android's PermissionController and PackageInstaller
+     * (for example "While using the app", "Only this time", "Update", or uninstall "OK").
+     */
+    fun systemScreenKind(packageName: String?, nodeText: String? = null): ActionKind? {
+        val pkg = packageName?.trim()?.lowercase().orEmpty()
+        if (pkg.isEmpty()) return null
+        val text = nodeText?.replace(Regex("\\s+"), " ")?.trim().orEmpty()
+        if (text.isNotEmpty() && safeDismissSystemButtonRegex.matches(text)) return null
+        return when {
+            pkg.endsWith(".permissioncontroller") || pkg.contains("permissioncontroller") ->
+                ActionKind.PERMISSION_GRANT
+            pkg.endsWith(".packageinstaller") || pkg.contains("packageinstaller") ->
+                if (text.contains("uninstall", ignoreCase = true) || text.contains("remove", ignoreCase = true))
+                    ActionKind.UNINSTALL
+                else
+                    ActionKind.INSTALL
+            else -> null
+        }
+    }
 
     /** Classify a risky UI node. Used before tapping or replaying a compiled step. */
     fun detectUi(nodeText: String?, viewId: String?, packageName: String? = null): ConfirmationRequest? {
@@ -97,6 +122,10 @@ object ConfirmationPolicy {
             if (externalUploadUiRegex.containsMatchIn(rawText)) {
                 return ConfirmationRequest(ActionKind.UPLOAD, ActionKind.UPLOAD.label, nodeText ?: viewId ?: "Upload")
             }
+        }
+        systemScreenKind(packageName, rawText)?.let { sysKind ->
+            val label = rawText.takeIf { it.isNotEmpty() } ?: sysKind.label
+            return ConfirmationRequest(sysKind, sysKind.label, label)
         }
         val keyword = NonLlmUiMatcher.riskyKeyword(nodeText) ?: NonLlmUiMatcher.riskyId(viewId) ?: return null
         val kind = when (keyword) {

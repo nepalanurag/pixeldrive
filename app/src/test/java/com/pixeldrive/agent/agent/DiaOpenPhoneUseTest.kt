@@ -47,7 +47,8 @@ class DiaOpenPhoneUseTest {
         assertTrue(firstWa.contains("Search or New chat"))
         assertNull(tracker.consume("com.whatsapp"))
 
-        assertNull(tracker.consume("com.android.settings"))
+        assertNotNull(tracker.consume("com.android.settings"))
+        assertNull(tracker.consume("com.example.unknownapp"))
         tracker.reset()
         assertNotNull(tracker.consume("com.whatsapp"))
     }

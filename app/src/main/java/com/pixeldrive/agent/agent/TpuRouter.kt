@@ -195,6 +195,7 @@ object SearchInAppMacro {
  * app-specific guidance once per package per run instead of bloating the global prompt.
  */
 object AppTipsProvider {
+    // Stock Android app hints adapted from fullselfbrowsing/FSB `record/PackageGuides.kt` (MIT License).
     private const val MAPS_TIP =
         "Maps: Prefer place Menu tab/chip over Overflow menu; stop immediately once active nav (Exit navigation/ETA bar) appears."
     private const val CHAT_TIP =
@@ -207,6 +208,24 @@ object AppTipsProvider {
         "Gmail: Tap Compose for new email or Search in mail to find threads; verify recipient before Send."
     private const val YOUTUBE_TIP =
         "YouTube: Tap Search icon to query videos; tap video title/card to play and emit done once playing."
+    private const val SETTINGS_TIP =
+        "Settings: Use Search settings at the top for buried toggles; tap row text to open a sub-page and the switch widget only to toggle."
+    private const val CLOCK_TIP =
+        "Clock: Switch bottom tabs (Alarm, Clock, Timer, Stopwatch) first; use the '+' FAB to add an alarm or timer."
+    private const val CALCULATOR_TIP =
+        "Calculator: Tap digit and operator buttons in sequence, then '=' to evaluate and read the result from Text."
+    private const val CALENDAR_TIP =
+        "Calendar: Use the '+' FAB to create an event or Search to find existing events; verify date/time before Save."
+    private const val CONTACTS_TIP =
+        "Contacts: Use Search contacts at the top to find a person before tapping Call or Message."
+    private const val PHOTOS_TIP =
+        "Photos: Tap a photo thumbnail to open it; use Search tab for people/places/dates; Delete requires Move to trash confirm."
+    private const val FILES_TIP =
+        "Files: Use Browse categories (Downloads, Images, Documents) or Search at the top to locate files."
+    private const val PLAY_STORE_TIP =
+        "Play Store: Tap Search tab or search bar, type the app name with submit=true, and confirm before Install/Uninstall."
+    private const val KEEP_TIP =
+        "Keep: Tap '+' or Take a note at the bottom to create a note; use Search your notes at the top to find existing notes."
 
     fun tipForPackage(packageName: String?): String? {
         val pkg = packageName.orEmpty().lowercase(java.util.Locale.ROOT)
@@ -217,6 +236,15 @@ object AppTipsProvider {
             pkg == "com.zhiliaoapp.musically" || pkg == "com.ss.android.ugc.trill" -> TIKTOK_TIP
             pkg == "com.google.android.gm" -> GMAIL_TIP
             pkg == "com.google.android.youtube" || pkg == "app.revanced.android.youtube" -> YOUTUBE_TIP
+            pkg == "com.android.settings" -> SETTINGS_TIP
+            pkg == "com.google.android.deskclock" || pkg.endsWith(".deskclock") -> CLOCK_TIP
+            pkg == "com.google.android.calculator" || pkg.endsWith(".calculator2") -> CALCULATOR_TIP
+            pkg == "com.google.android.calendar" -> CALENDAR_TIP
+            pkg == "com.google.android.contacts" -> CONTACTS_TIP
+            pkg == "com.google.android.apps.photos" -> PHOTOS_TIP
+            pkg == "com.google.android.apps.nbu.files" || pkg == "com.android.documentsui" || pkg == "com.google.android.documentsui" -> FILES_TIP
+            pkg == "com.android.vending" -> PLAY_STORE_TIP
+            pkg == "com.google.android.keep" -> KEEP_TIP
             else -> null
         }
     }
@@ -782,23 +810,8 @@ object AccessibilityMatchPolicy {
     fun labelScore(label: String, query: String): Int? =
         if (NativeCore.isLoaded) NativeCore.textMatchScore(label, query) else labelScoreKotlin(label, query)
 
-    internal fun labelScoreKotlin(label: String, query: String): Int? {
-        val l = normalize(label)
-        val q = normalize(query)
-        if (l.isEmpty() || q.isEmpty()) return null
-        if (l == q) return 0
-        val lc = compact(label)
-        val qc = compact(query)
-        if (lc.isNotEmpty() && qc.isNotEmpty() && lc == qc) return 5
-        // Only match a query inside a label when every query word appears as whole word(s).
-        if (q.length >= 3) {
-            val wholeWord = Regex("(?i)(?:^|[^a-z0-9])${Regex.escape(q)}(?:$|[^a-z0-9])")
-            if (wholeWord.containsMatchIn(l)) {
-                return if (l.startsWith(q)) 10 + (l.length - q.length) else 30 + l.length
-            }
-        }
-        return null
-    }
+    internal fun labelScoreKotlin(label: String, query: String): Int? =
+        TextTargetMatcher.score(label, query)
 }
 
 /** Pure <1% visible-area filter for noisy accessibility nodes. */

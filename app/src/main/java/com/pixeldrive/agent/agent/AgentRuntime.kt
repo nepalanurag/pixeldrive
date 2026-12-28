@@ -1330,14 +1330,34 @@ class AgentRuntime(
             return false
         }
 
-        suspend fun afterActionNodes(waitMs: Long): Pair<String, List<PickNode>> {
-            delay(waitMs)
-            val fgAfter = ax.foregroundPackage() ?: lastForeground
-            val postNodes = awaitNpuNodes(NpuAgentPrompt.MAX_ELEMENTS)
-            return screenSignatureOf(fgAfter, postNodes) to postNodes
+        suspend fun afterActionNodes(waitMs: Long, baselineSig: String? = null): Pair<String, List<PickNode>> {
+            if (baselineSig == null) {
+                delay(waitMs)
+                val fgAfter = ax.foregroundPackage() ?: lastForeground
+                val postNodes = awaitNpuNodes(NpuAgentPrompt.MAX_ELEMENTS)
+                return screenSignatureOf(fgAfter, postNodes) to postNodes
+            }
+            val settled = SettledWait().await(
+                baseline = baselineSig,
+                maxWaitMs = (waitMs + 200L).coerceAtLeast(360L),
+                firstChangeMs = waitMs.coerceAtLeast(180L),
+                quietMs = 120L,
+                sampleMs = 45L,
+            ) {
+                if (!kotlinx.coroutines.currentCoroutineContext().isActive || !takeover.isCurrent(token)) return@await null
+                val fg = ax.foregroundPackage() ?: lastForeground
+                val currentNodes = withContext(Dispatchers.Default) {
+                    runCatching { ax.interactiveNodes(NpuAgentPrompt.MAX_ELEMENTS) }.getOrDefault(emptyList())
+                }
+                if (currentNodes.isEmpty()) null else SettledWait.Snapshot(screenSignatureOf(fg, currentNodes), currentNodes)
+            }
+            val postNodes = settled.value ?: awaitNpuNodes(NpuAgentPrompt.MAX_ELEMENTS)
+            val sig = settled.signature ?: screenSignatureOf(ax.foregroundPackage() ?: lastForeground, postNodes)
+            return sig to postNodes
         }
 
-        suspend fun afterActionSignature(waitMs: Long): String = afterActionNodes(waitMs).first
+        suspend fun afterActionSignature(waitMs: Long, baselineSig: String? = null): String =
+            afterActionNodes(waitMs, baselineSig).first
 
         /** Switch taps poll briefly so checked-state updates and Activity redraws settle. */
         suspend fun afterSwitchNodes(before: PickNode, beforeSig: String): Pair<String, List<PickNode>> {
@@ -1429,7 +1449,7 @@ class AgentRuntime(
             val detail = "${describeAction(action)}${node?.let { " '${visualNodeLabel(it).take(30)}'" } ?: ""}"
             if (!executed) return LookOutcome.Executed("$detail -> failed", ok = false)
             val waitMs = if (action is AgentAction.OpenApp || action is AgentAction.Key || action is AgentAction.Swipe) 420L else 320L
-            val postSig = afterActionSignature(waitMs)
+            val postSig = afterActionSignature(waitMs, preSig)
             val changed = postSig != preSig
             val postSnap = withContext(Dispatchers.IO) { runCatching { ax.snapshot() }.getOrNull() }
             trajectory.add(TrajectoryMapper.fromAction(action, snap, postSnap))
@@ -1808,7 +1828,7 @@ class AgentRuntime(
                     val (postSig, postNodes) = if (isSwitchTap) {
                         afterSwitchNodes(node, screenSignature)
                     } else {
-                        afterActionNodes(340)
+                        afterActionNodes(340, screenSignature)
                     }
                     val postPkg = ax.foregroundPackage() ?: lastForeground
                     if (AppEscapePolicy.isUnexpectedEscape(text, startPackage, postPkg)) {
@@ -1837,7 +1857,7 @@ class AgentRuntime(
                     }
                     val preTitle = phoneState.screenTitle
                     val postTitle = if (changed) runCatching { ax.screenTitle() }.getOrNull() else preTitle
-                    val effect = NativeCore.transitionSummary(
+                    val baseEffect = NativeCore.transitionSummary(
                         changed = changed,
                         switchChange = switchChange,
                         repeatedTap = false,
@@ -1846,6 +1866,19 @@ class AgentRuntime(
                         beforeNodes = nodes,
                         afterNodes = postNodes,
                     )
+                    val effect = if (changed && switchChange == null && baseEffect == "screen changed") {
+                        val diffReport = ScreenChangeVerifier.diff(
+                            beforePackage = fgBefore,
+                            afterPackage = postPkg,
+                            beforeTitle = preTitle,
+                            afterTitle = postTitle,
+                            beforeNodes = nodes,
+                            afterNodes = postNodes,
+                        )
+                        if (diffReport.hadEffect) diffReport.compactSummary() else baseEffect
+                    } else {
+                        baseEffect
+                    }
                     history.add("$steps. tap [${node.index}] $tapLabel -> ok ($effect)")
                     DebugTraceRecorder.step(
                         tier = if (policyDecision != null) "LayaPolicy" else "NPU",
@@ -2030,7 +2063,7 @@ class AgentRuntime(
                         if (recordNoProgress(screenSignature, "type_failed")) return
                         continue
                     }
-                    val postSig = afterActionSignature(260)
+                    val (postSig, postNodes) = afterActionNodes(260, screenSignature)
                     val changed = postSig != screenSignature
                     if (changed) {
                         anyVerifiedSideEffect = true
@@ -2046,10 +2079,18 @@ class AgentRuntime(
                         false -> " (submit=failed)"
                         null -> ""
                     }
-                    val effect = if (changed) "screen changed" else "screen unchanged"
-                    history.add("$steps. type '$shown'$submitTag -> ok ($effect)")
                     val postTypePkg = ax.foregroundPackage() ?: fgBefore
                     val postTypeTitle = if (changed) runCatching { ax.screenTitle() }.getOrNull() else phoneState.screenTitle
+                    val effect = NativeCore.transitionSummary(
+                        changed = changed,
+                        switchChange = null,
+                        repeatedTap = false,
+                        beforeTitle = phoneState.screenTitle,
+                        afterTitle = postTypeTitle,
+                        beforeNodes = nodes,
+                        afterNodes = postNodes,
+                    )
+                    history.add("$steps. type '$shown'$submitTag -> ok ($effect)")
                     DebugTraceRecorder.step(
                         tier = if (policyDecision != null) "LayaPolicy" else "NPU",
                         stepIndex = steps,
@@ -2121,7 +2162,7 @@ class AgentRuntime(
                         if (recordNoProgress(screenSignature, "scroll_failed")) return
                         continue
                     }
-                    val postSig = afterActionSignature(280)
+                    val (postSig, postNodes) = afterActionNodes(280, screenSignature)
                     val changed = postSig != screenSignature
                     if (changed) {
                         anyVerifiedSideEffect = true
@@ -2138,7 +2179,15 @@ class AgentRuntime(
                         if (recordNoProgress(screenSignature, "scroll_unchanged")) return
                     }
                     if (changed) actionLoopTracker.record(chromeHash, "scroll", pick.direction, true)
-                    val effect = if (changed) "screen changed" else "screen unchanged"
+                    val effect = NativeCore.transitionSummary(
+                        changed = changed,
+                        switchChange = null,
+                        repeatedTap = false,
+                        beforeTitle = phoneState.screenTitle,
+                        afterTitle = phoneState.screenTitle,
+                        beforeNodes = nodes,
+                        afterNodes = postNodes,
+                    )
                     history.add("$steps. scroll ${pick.direction} -> ok ($effect)")
                     Log.i(TAG, "NPU scroll ${pick.direction} -> ok ($effect) in ${SystemClock.elapsedRealtime() - started} ms")
                     if (changed && AgentLoopPolicy.isSingleScrollGoal(text)) {
@@ -2179,8 +2228,7 @@ class AgentRuntime(
                         delay(120)
                         continue
                     }
-                    delay(650)
-                    val postSig = afterActionSignature(60)
+                    val postSig = afterActionSignature(650, screenSignature)
                     val changed = postSig != screenSignature
                     if (changed) {
                         failedOpenAppCount = 0
@@ -2208,7 +2256,7 @@ class AgentRuntime(
                         if (recordNoProgress(screenSignature, "back_failed")) return
                         continue
                     }
-                    val postSig = afterActionSignature(260)
+                    val postSig = afterActionSignature(260, screenSignature)
                     val changed = postSig != screenSignature
                     if (changed) {
                         anyVerifiedSideEffect = true
@@ -2242,7 +2290,7 @@ class AgentRuntime(
                         if (recordNoProgress(screenSignature, "home_failed")) return
                         continue
                     }
-                    val postSig = afterActionSignature(260)
+                    val postSig = afterActionSignature(260, screenSignature)
                     val changed = postSig != screenSignature
                     if (changed) resetNoProgress() else {
                         openIncident("home left screen unchanged")
@@ -2337,19 +2385,19 @@ class AgentRuntime(
      * so PixelDrive stops tapping stale nodes mid-transition.
      */
     private suspend fun awaitStableScreen(expectedPkg: String? = null) {
-        val start = SystemClock.elapsedRealtime()
-        var prevSig: String? = null
-        while (SystemClock.elapsedRealtime() - start < ScreenStabilityPolicy.MAX_WAIT_MS) {
+        SettledWait().await(
+            baseline = null,
+            maxWaitMs = ScreenStabilityPolicy.MAX_WAIT_MS,
+            quietMs = 120L,
+            sampleMs = 45L,
+        ) {
             val fg = ax.foregroundPackage()
             val nodes = withContext(Dispatchers.Default) {
                 runCatching { ax.interactiveNodes(NpuAgentPrompt.MAX_ELEMENTS) }.getOrDefault(emptyList())
             }
             if ((expectedPkg == null || fg == expectedPkg) && nodes.isNotEmpty()) {
-                val sig = screenSignatureOf(fg, nodes)
-                if (ScreenStabilityPolicy.isStable(prevSig, sig)) return
-                prevSig = sig
-            }
-            delay(ScreenStabilityPolicy.POLL_MS)
+                SettledWait.Snapshot(screenSignatureOf(fg, nodes), nodes)
+            } else null
         }
     }
 
@@ -3411,20 +3459,15 @@ class AgentRuntime(
     }
 
     private suspend fun performScroll(direction: String): Boolean {
-        val g = ax.currentGeometry()
-        val cx = g.left + g.width / 2f
-        val cy = g.top + g.height / 2f
-        val dx = g.width * 0.22f
-        val dy = g.height * 0.20f
-        val (x1, y1, x2, y2) = when (direction.lowercase()) {
-            // Content follows the finger: scroll down means swipe up.
-            "up" -> listOf(cx, cy - dy, cx, cy + dy)
-            "down" -> listOf(cx, cy + dy, cx, cy - dy)
-            "right" -> listOf(cx + dx, cy, cx - dx, cy)
-            "left" -> listOf(cx - dx, cy, cx + dx, cy)
-            else -> return false
+        val plan = ScrollPathPlanner.plan(ax.currentGeometry(), direction, durationMs = 240L)
+        if (plan.isEmpty) return false
+        var ok = true
+        for ((idx, seg) in plan.segments.withIndex()) {
+            if (idx > 0) delay(90L)
+            ok = dispatchSwipeBlocking(seg.fromX, seg.fromY, seg.toX, seg.toY, seg.durationMs)
+            if (!ok) return false
         }
-        return dispatchSwipeBlocking(x1, y1, x2, y2, 240)
+        return ok
     }
 
     private suspend fun runVisualTask(goal: String, started: Long, token: Long) {
@@ -3636,8 +3679,8 @@ class AgentRuntime(
         }
         return when (action) {
             is AgentAction.Tap, is AgentAction.DoubleTap, is AgentAction.LongPress -> {
-                val x = when (action) { is AgentAction.Tap -> action.x; is AgentAction.DoubleTap -> action.x; is AgentAction.LongPress -> action.x; else -> 0 }
-                val y = when (action) { is AgentAction.Tap -> action.y; is AgentAction.DoubleTap -> action.y; is AgentAction.LongPress -> action.y; else -> 0 }
+                val x = when (action) { is AgentAction.Tap -> action.x; is AgentAction.DoubleTap -> action.x; is AgentAction.LongPress -> action.x }
+                val y = when (action) { is AgentAction.Tap -> action.y; is AgentAction.DoubleTap -> action.y; is AgentAction.LongPress -> action.y }
                 // Coordinate invariant: foreground package and window bounds must match capture.
                 if (!CaptureGuard.canDispatch(pkgNow, geometry, captureState)) {
                     Log.w(TAG, "Dispatch rejected: capture guard pkgNow=$pkgNow capturePkg=${captureState?.packageName} geom=${geometry.width}x${geometry.height}@${geometry.rotation} captureGeom=${captureState?.geometry?.width}x${captureState?.geometry?.height}@${captureState?.rotation}")
@@ -3671,19 +3714,15 @@ class AgentRuntime(
                     Log.w(TAG, "Dispatch rejected: capture guard (scroll) pkgNow=$pkgNow capturePkg=${captureState?.packageName}")
                     return false
                 }
-                val cx = geometry.left + geometry.width / 2
-                val cy = geometry.top + geometry.height / 2
-                val unit = geometry.width / 10f
-                val (dx, dy) = when (action.direction) {
-                    "up" -> 0f to 4f
-                    "left" -> -2f to 0f
-                    "right" -> 2f to 0f
-                    else -> 0f to -4f
+                val plan = ScrollPathPlanner.plan(geometry, action.direction, durationMs = 400L)
+                if (plan.isEmpty) return false
+                var ok = true
+                for ((idx, seg) in plan.segments.withIndex()) {
+                    if (idx > 0) delay(90L)
+                    ok = dispatchSwipeBlocking(seg.fromX, seg.fromY, seg.toX, seg.toY, seg.durationMs)
+                    Log.i(TAG, "Dispatch Scroll ${action.direction} [${idx + 1}/${plan.segments.size}] (${seg.fromX.toInt()},${seg.fromY.toInt()})->(${seg.toX.toInt()},${seg.toY.toInt()}) ok=$ok")
+                    if (!ok) return false
                 }
-                val x2 = (cx + dx * unit).coerceIn(geometry.left.toFloat(), (geometry.right - 1).toFloat())
-                val y2 = (cy + dy * unit).coerceIn(geometry.top.toFloat(), (geometry.bottom - 1).toFloat())
-                val ok = dispatchSwipeBlocking(cx.toFloat(), cy.toFloat(), x2, y2, 400)
-                Log.i(TAG, "Dispatch Scroll ${action.direction} ($cx,$cy)->($x2,$y2) ok=$ok")
                 ok
             }
             is AgentAction.TypeText -> typeText(action.text)
@@ -3790,6 +3829,12 @@ class AgentRuntime(
             }
             if (SecurityGuardrails.isDeniedPackage(pkg) || ax.isForegroundDenied()) {
                 Log.w(TAG, "Capture blocked for restricted package $pkg")
+                return null
+            }
+            val preNodes = runCatching { ax.interactiveNodes(24) }.getOrDefault(emptyList())
+            val preText = runCatching { ax.visibleScreenText(240) }.getOrNull()
+            if (OtpAndSecretMask.pickNodesShowSecret(preNodes, preText)) {
+                Log.w(TAG, "Capture blocked: visible password or OTP/2FA secret detected on $pkg")
                 return null
             }
             val bitmap = grabScreenBitmap() ?: run { Log.w(TAG, "No screen frame for $pkg"); return null }

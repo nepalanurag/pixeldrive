@@ -1,6 +1,8 @@
 #include "pixeldrive_core.h"
 
+#include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -33,17 +35,29 @@ inline void fnv1a_i32(uint64_t& h, int32_t v) {
     fnv1a_bytes(h, &v, sizeof(v));
 }
 
+bool is_dialog_action_label(std::string_view norm) {
+    return norm == "ok" || norm == "cancel" || norm == "accept" || norm == "allow" ||
+           norm == "deny" || norm == "don't allow" || norm == "dont allow" ||
+           norm == "move to trash" || norm == "move to bin" || norm == "delete" ||
+           norm == "remove" || norm == "confirm" || norm == "continue" ||
+           norm == "dismiss" || norm == "agree" || norm == "got it" || norm == "not now" ||
+           norm == "yes" || norm == "no" || norm == "while using the app" || norm == "only this time";
+}
+
 bool has_modal_dismiss_controls(const std::vector<NodeInput>& nodes) {
     for (const auto& n : nodes) {
         const std::string norm = ascii_fold_normalize(n.label, true);
         if (n.left >= 80 && n.right <= 920 && n.center_y() >= 250 && n.center_y() <= 790) {
-            if (norm == "ok" || norm == "cancel" || norm == "accept" || norm == "allow" ||
-                norm == "dismiss" || norm == "agree" || norm == "got it" || norm == "not now") {
-                return true;
-            }
+            if (is_dialog_action_label(norm)) return true;
         }
     }
     return false;
+}
+
+int region_bucket(const NodeInput& n) {
+    const int row = std::max(0, std::min(6, n.center_y() / 150));
+    const int col = std::max(0, std::min(2, n.center_x() / 334));
+    return row * 3 + col;
 }
 
 bool has_edit_node(const std::vector<NodeInput>& nodes) {
@@ -121,37 +135,119 @@ std::string summarize_transition(
         return "screen changed; now in chat";
     }
 
-    // Detect list scroll: shared non-empty labels shifted vertically + new items entered.
+    // Detect list scroll + collect added/removed labels in one pass.
     std::unordered_map<std::string, int> before_y;
-    std::unordered_set<std::string> before_labels;
+    std::unordered_set<std::string> before_keys;
+    std::unordered_set<std::string> after_keys;
     for (const auto& n : before_nodes) {
-        if (n.label.size() < 2) continue;
-        const std::string key = ascii_fold_normalize(n.label, false);
+        const std::string key = ascii_fold_normalize(n.label, true);
         if (key.empty()) continue;
-        before_labels.insert(key);
-        if (!before_y.count(key)) before_y[key] = n.center_y();
+        before_keys.insert(n.kind + "|" + key);
+        if (n.label.size() >= 2 && !before_y.count(key)) before_y[key] = n.center_y();
     }
+
     int shifted = 0;
     int new_items = 0;
+    int added_dialog_actions = 0;
     std::unordered_set<std::string> after_seen;
+    std::vector<std::string> added_display;
     for (const auto& n : after_nodes) {
-        if (n.label.size() < 2) continue;
-        const std::string key = ascii_fold_normalize(n.label, false);
-        if (key.empty() || !after_seen.insert(key).second) continue;
-        auto it = before_y.find(key);
-        if (it != before_y.end()) {
-            const int dy = std::abs(n.center_y() - it->second);
-            if (dy >= 40) ++shifted;
-        } else {
-            ++new_items;
+        const std::string key = ascii_fold_normalize(n.label, true);
+        if (key.empty()) continue;
+        const std::string typed_key = n.kind + "|" + key;
+        after_keys.insert(typed_key);
+        if (n.label.size() >= 2 && after_seen.insert(key).second) {
+            auto it = before_y.find(key);
+            if (it != before_y.end()) {
+                if (std::abs(n.center_y() - it->second) >= 40) ++shifted;
+            } else {
+                ++new_items;
+            }
+        }
+        if (!before_keys.count(typed_key)) {
+            if (is_dialog_action_label(key)) ++added_dialog_actions;
+            if (added_display.size() < 3) {
+                const std::string disp = sanitize_inline(n.label, 24);
+                if (!disp.empty() &&
+                    std::find(added_display.begin(), added_display.end(), disp) == added_display.end()) {
+                    added_display.push_back(disp);
+                }
+            }
         }
     }
+
+    // Detect newly opened dialog / confirmation sheet (adapted from fullselfbrowsing/FSB Verifier.kt).
+    const bool dialog_opened =
+        after_nodes.size() >= 1 && after_nodes.size() <= 7 &&
+        added_dialog_actions >= 1 &&
+        ((!before_modal && after_modal) ||
+         before_nodes.size() >= after_nodes.size() + 3 ||
+         added_dialog_actions >= 2);
+    if (dialog_opened) {
+        std::string out = "dialog opened";
+        if (!added_display.empty()) {
+            out += " (";
+            for (size_t i = 0; i < added_display.size(); ++i) {
+                if (i > 0) out += ", ";
+                out += added_display[i];
+            }
+            out += ")";
+        }
+        return out;
+    }
+
     if (shifted >= 2 && new_items >= 1 && (bt.empty() || at.empty() || eq_ci(bt, at))) {
         return "scrolled list (" + std::to_string(new_items) + " new " + (new_items == 1 ? "item" : "items") + ")";
     }
 
+    // Detect editable input mutation matched by spatial region bucket.
+    for (const auto& post : after_nodes) {
+        if (post.kind != "edit") continue;
+        const int pb = region_bucket(post);
+        const std::string post_norm = ascii_fold_normalize(post.label, false);
+        for (const auto& pre : before_nodes) {
+            if (pre.kind != "edit" || region_bucket(pre) != pb) continue;
+            if (ascii_fold_normalize(pre.label, false) != post_norm) {
+                const std::string disp = sanitize_inline(post.label.empty() ? pre.label : post.label, 24);
+                return disp.empty() ? "input updated" : "input updated (" + disp + ")";
+            }
+        }
+    }
+
     if (!at.empty() && !eq_ci(bt, at)) {
         return "screen changed; now on " + at;
+    }
+
+    // Report concise added/removed control cues instead of generic "screen changed".
+    if (!added_display.empty()) {
+        std::string out = "+";
+        const size_t limit = std::min<size_t>(added_display.size(), 2);
+        for (size_t i = 0; i < limit; ++i) {
+            if (i > 0) out += ", ";
+            out += added_display[i];
+        }
+        return out;
+    }
+    std::vector<std::string> removed_display;
+    for (const auto& n : before_nodes) {
+        const std::string key = ascii_fold_normalize(n.label, true);
+        if (key.empty()) continue;
+        if (!after_keys.count(n.kind + "|" + key)) {
+            const std::string disp = sanitize_inline(n.label, 24);
+            if (!disp.empty() &&
+                std::find(removed_display.begin(), removed_display.end(), disp) == removed_display.end()) {
+                removed_display.push_back(disp);
+                if (removed_display.size() >= 2) break;
+            }
+        }
+    }
+    if (!removed_display.empty()) {
+        std::string out = "-";
+        for (size_t i = 0; i < removed_display.size(); ++i) {
+            if (i > 0) out += ", ";
+            out += removed_display[i];
+        }
+        return out;
     }
     return "screen changed";
 }

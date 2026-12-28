@@ -11,6 +11,10 @@ object SecurityGuardrails {
     private val deniedExact = setOf(
         "com.google.android.apps.authenticator2", "com.google.android.apps.authenticator2.debug",
         "com.microsoft.authenticator", "com.authy.authy", "com.duo.mobile",
+        "com.okta.android.auth", "com.beemdevelopment.aegis", "com.twofasapp",
+        "org.fedorahosted.freeotp", "org.liberty.android.freeotpplus", "io.ente.auth",
+        "proton.android.authenticator", "com.yubico.yubioath",
+        "com.google.android.apps.walletnfcrel",
         "com.bitwarden.mobile", "com.x8bit.bitwarden", "com.onepassword.android",
         "com.lastpass.lpandroid", "com.dashlane.dashlane", "com.keepassdroid",
         "com.agilebits.onepassword", "com.nordpass.android.app.passwordmanager",
@@ -60,6 +64,72 @@ object SecurityGuardrails {
 
     fun isDeniedNode(isPassword: Boolean, inputType: Int, hint: String?, packageName: String?): Boolean =
         isDeniedPackage(packageName) || sensitiveField(isPassword, inputType, hint)
+}
+
+/**
+ * Context-aware OTP / secret text masker and pre-screenshot secret detector.
+ *
+ * Adapted from fullselfbrowsing/FSB `safety/PasswordMask.kt` (MIT License):
+ * https://github.com/fullselfbrowsing/FSB
+ */
+object OtpAndSecretMask {
+    private val otpContextRegex = Regex(
+        """(?i)(?:\b(?:otp|one[- ]time(?:\s+pass(?:word|code)|\s+code)?|(?:verification|security|login|sign[- ]in|auth(?:entication)?|confirmation|sms|2fa|mfa|recovery|backup|access|secret)\s+code|passcode|pin\s+code|(?:enter|your|current|new|unlock|sim|card|atm|account|security)\s+pin|authenticator|2fa|two[- ]factor|mfa|totp|hotp)\b|(?<!(?:zip|postal|area|error|status|http|promo|coupon|discount|referral|color|hex|qr|bar|country|dialing|airport|source)\s)\bcode\s*(?:is|:)\s*(?:\d{4,8}|\d{3}[ -]\d{3}|\d{4}[ -]\d{4}))"""
+    )
+    // Matches 4-8 digit numeric codes, including common 3+3 or 4+4 space/hyphen splits (e.g. "482 913" or "482-913").
+    private val otpCodeRegex = Regex("""(?<!\d)(?:\d{4,8}|\d{3}[ -]\d{3}|\d{4}[ -]\d{4})(?!\d)""")
+    private val passwordFieldCueRegex = Regex(
+        """(?i)\b(?:password|passphrase|passcode|enter\s+pin|current\s+pin|new\s+pin|cvv|cvc)\b"""
+    )
+
+    /** True when [text] looks like a 4-8 digit OTP/2FA code given its own text or [adjacentContext]. */
+    fun isLikelyOtp(text: String?, adjacentContext: String? = null): Boolean {
+        val raw = text?.trim().orEmpty()
+        if (raw.isEmpty() || !otpCodeRegex.containsMatchIn(raw)) return false
+        return otpContextRegex.containsMatchIn(raw) ||
+            (!adjacentContext.isNullOrBlank() && otpContextRegex.containsMatchIn(adjacentContext))
+    }
+
+    /** True when [text] contains an explicit OTP/2FA/PIN context cue. */
+    fun hasOtpCue(text: String?): Boolean = !text.isNullOrBlank() && otpContextRegex.containsMatchIn(text)
+
+    /** Redacts OTP/2FA codes in visible screen text while leaving normal numbers untouched. */
+    fun maskSecretsInText(text: String, adjacentContext: String? = null): String {
+        if (text.isBlank()) return text
+        if (!otpContextRegex.containsMatchIn(text) &&
+            (adjacentContext.isNullOrBlank() || !otpContextRegex.containsMatchIn(adjacentContext))
+        ) return text
+        return otpCodeRegex.replace(text, "[REDACTED]")
+    }
+
+    /** True when an accessibility snapshot currently exposes a password field or visible OTP/2FA code. */
+    fun screenShowsSecret(nodes: List<com.pixeldrive.agent.agent.skill.UiNode>): Boolean {
+        if (nodes.isEmpty()) return false
+        val combinedContext = nodes.asSequence()
+            .flatMap { sequenceOf(it.text, it.contentDescription, it.context) }
+            .filterNotNull()
+            .joinToString(" ")
+        val hasOtpCue = otpContextRegex.containsMatchIn(combinedContext)
+        for (node in nodes) {
+            if (node.isPassword || SecurityGuardrails.sensitiveField(false, node.inputType, null)) return true
+            val label = listOfNotNull(node.text, node.contentDescription).joinToString(" ")
+            if (node.editable && passwordFieldCueRegex.containsMatchIn(label)) return true
+            if (hasOtpCue && otpCodeRegex.containsMatchIn(label)) return true
+        }
+        return false
+    }
+
+    /** Fast check over shortlisted [PickNode]s + extracted [visibleText] before taking a vision screenshot. */
+    fun pickNodesShowSecret(nodes: List<PickNode>, visibleText: String? = null): Boolean {
+        if (!visibleText.isNullOrBlank() && isLikelyOtp(visibleText)) return true
+        val hasOtpCue = (!visibleText.isNullOrBlank() && otpContextRegex.containsMatchIn(visibleText)) ||
+            nodes.any { otpContextRegex.containsMatchIn("${it.label} ${it.context.orEmpty()}") }
+        for (node in nodes) {
+            if (node.kind == "edit" && passwordFieldCueRegex.containsMatchIn(node.label)) return true
+            if (hasOtpCue && otpCodeRegex.containsMatchIn(node.label)) return true
+        }
+        return false
+    }
 }
 
 /** Matches risky actions by fixed keywords and resource ids, not by model output. */

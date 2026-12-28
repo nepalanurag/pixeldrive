@@ -19,6 +19,74 @@ inline bool is_alnum_ascii(unsigned char c) {
     return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
 }
 
+inline bool is_cjk_codepoint(uint32_t cp) {
+    return (cp >= 0x4E00u && cp <= 0x9FFFu) || // CJK Unified Ideographs
+           (cp >= 0x3400u && cp <= 0x4DBFu) || // CJK Extension A
+           (cp >= 0x3040u && cp <= 0x30FFu) || // Hiragana & Katakana
+           (cp >= 0xAC00u && cp <= 0xD7AFu);   // Hangul Syllables
+}
+
+uint32_t decode_utf8_at(std::string_view s, size_t pos, size_t& out_len) {
+    const unsigned char b0 = static_cast<unsigned char>(s[pos]);
+    if (b0 < 0x80u) {
+        out_len = 1;
+        return b0;
+    }
+    if ((b0 & 0xE0u) == 0xC0u && pos + 1 < s.size()) {
+        out_len = 2;
+        return ((static_cast<uint32_t>(b0 & 0x1Fu) << 6) |
+                static_cast<uint32_t>(static_cast<unsigned char>(s[pos + 1]) & 0x3Fu));
+    }
+    if ((b0 & 0xF0u) == 0xE0u && pos + 2 < s.size()) {
+        out_len = 3;
+        return ((static_cast<uint32_t>(b0 & 0x0Fu) << 12) |
+                (static_cast<uint32_t>(static_cast<unsigned char>(s[pos + 1]) & 0x3Fu) << 6) |
+                static_cast<uint32_t>(static_cast<unsigned char>(s[pos + 2]) & 0x3Fu));
+    }
+    if ((b0 & 0xF8u) == 0xF0u && pos + 3 < s.size()) {
+        out_len = 4;
+        return ((static_cast<uint32_t>(b0 & 0x07u) << 18) |
+                (static_cast<uint32_t>(static_cast<unsigned char>(s[pos + 1]) & 0x3Fu) << 12) |
+                (static_cast<uint32_t>(static_cast<unsigned char>(s[pos + 2]) & 0x3Fu) << 6) |
+                static_cast<uint32_t>(static_cast<unsigned char>(s[pos + 3]) & 0x3Fu));
+    }
+    out_len = 1;
+    return b0;
+}
+
+uint32_t decode_utf8_before(std::string_view s, size_t end_pos) {
+    if (end_pos == 0) return 0;
+    size_t start = end_pos - 1;
+    while (start > 0 && (static_cast<unsigned char>(s[start]) & 0xC0u) == 0x80u) {
+        --start;
+    }
+    size_t len = 0;
+    return decode_utf8_at(s, start, len);
+}
+
+bool contains_cjk(std::string_view s) {
+    size_t i = 0;
+    while (i < s.size()) {
+        size_t len = 1;
+        const uint32_t cp = decode_utf8_at(s, i, len);
+        if (is_cjk_codepoint(cp)) return true;
+        i += len;
+    }
+    return false;
+}
+
+size_t utf8_codepoint_count(std::string_view s) {
+    size_t count = 0;
+    size_t i = 0;
+    while (i < s.size()) {
+        size_t len = 1;
+        decode_utf8_at(s, i, len);
+        ++count;
+        i += len;
+    }
+    return count;
+}
+
 std::string replace_okay_word(const std::string& s) {
     std::string out;
     out.reserve(s.size());
@@ -48,17 +116,69 @@ std::string compact_alnum(std::string_view norm) {
     return out;
 }
 
-bool contains_whole_phrase(std::string_view hay, std::string_view needle) {
-    if (needle.empty() || hay.size() < needle.size()) return false;
+std::string_view trim_spaces(std::string_view s) {
+    while (!s.empty() && s.front() == ' ') s.remove_prefix(1);
+    while (!s.empty() && s.back() == ' ') s.remove_suffix(1);
+    return s;
+}
+
+// Matches query exactly against any separator-delimited segment (",", "|", "\n", "·", "•").
+// Adapted from fullselfbrowsing/FSB act/TextTarget.kt (MIT License).
+bool matches_row_segment(std::string_view norm_label, std::string_view norm_query) {
+    size_t seg_start = 0;
+    int seg_count = 0;
+    bool hit = false;
+    size_t i = 0;
+    while (i <= norm_label.size()) {
+        size_t sep_len = 0;
+        if (i == norm_label.size()) {
+            sep_len = 1;
+        } else {
+            const unsigned char b0 = static_cast<unsigned char>(norm_label[i]);
+            if (b0 == ',' || b0 == '|' || b0 == '\n') {
+                sep_len = 1;
+            } else if (b0 == 0xC2u && i + 1 < norm_label.size() &&
+                       static_cast<unsigned char>(norm_label[i + 1]) == 0xB7u) {
+                sep_len = 2; // U+00B7 middle dot '·'
+            } else if (b0 == 0xE2u && i + 2 < norm_label.size() &&
+                       static_cast<unsigned char>(norm_label[i + 1]) == 0x80u &&
+                       static_cast<unsigned char>(norm_label[i + 2]) == 0xA2u) {
+                sep_len = 3; // U+2022 bullet '•'
+            }
+        }
+        if (sep_len > 0) {
+            const std::string_view seg = trim_spaces(norm_label.substr(seg_start, i - seg_start));
+            if (!seg.empty()) {
+                ++seg_count;
+                if (seg == norm_query) hit = true;
+            }
+            if (i == norm_label.size()) break;
+            i += sep_len;
+            seg_start = i;
+        } else {
+            ++i;
+        }
+    }
+    return seg_count > 1 && hit;
+}
+
+size_t find_whole_phrase_pos(std::string_view hay, std::string_view needle) {
+    if (needle.empty() || hay.size() < needle.size()) return std::string_view::npos;
+    size_t first_len = 1;
+    const uint32_t first_cp = decode_utf8_at(needle, 0, first_len);
+    const uint32_t last_cp = decode_utf8_before(needle, needle.size());
+    const bool first_is_cjk = is_cjk_codepoint(first_cp);
+    const bool last_is_cjk = is_cjk_codepoint(last_cp);
+
     size_t pos = 0;
     while ((pos = hay.find(needle, pos)) != std::string_view::npos) {
-        const bool left_ok = (pos == 0) || !is_alnum_ascii(static_cast<unsigned char>(hay[pos - 1]));
+        const bool left_ok = (pos == 0) || first_is_cjk || !is_alnum_ascii(static_cast<unsigned char>(hay[pos - 1]));
         const size_t end = pos + needle.size();
-        const bool right_ok = (end == hay.size()) || !is_alnum_ascii(static_cast<unsigned char>(hay[end]));
-        if (left_ok && right_ok) return true;
+        const bool right_ok = (end == hay.size()) || last_is_cjk || !is_alnum_ascii(static_cast<unsigned char>(hay[end]));
+        if (left_ok && right_ok) return pos;
         ++pos;
     }
-    return false;
+    return std::string_view::npos;
 }
 
 } // namespace
@@ -171,16 +291,27 @@ int text_match_score(std::string_view label, std::string_view query) {
     const std::string q = ascii_fold_normalize(query, true);
     if (l.empty() || q.empty()) return -1;
     if (l == q) return 0;
+
     const std::string lc = compact_alnum(l);
     const std::string qc = compact_alnum(q);
     if (!lc.empty() && !qc.empty() && lc == qc) return 5;
-    if (q.size() >= 3 && contains_whole_phrase(l, q)) {
-        if (l.rfind(q, 0) == 0) {
-            return 10 + static_cast<int>(l.size() - q.size());
+
+    if (matches_row_segment(l, q)) return 5;
+
+    const bool cjk = contains_cjk(q);
+    const size_t q_chars = cjk ? utf8_codepoint_count(q) : q.size();
+    const size_t l_chars = cjk ? utf8_codepoint_count(l) : l.size();
+    const size_t min_len = cjk ? 1u : 3u;
+    if (q_chars >= min_len) {
+        const size_t pos = find_whole_phrase_pos(l, q);
+        if (pos != std::string_view::npos) {
+            if (pos == 0) {
+                return 10 + static_cast<int>(l_chars > q_chars ? l_chars - q_chars : 0);
+            }
+            return 30 + static_cast<int>(l_chars);
         }
-        return 30 + static_cast<int>(l.size());
     }
-    if (q.size() >= 5 && l.size() >= 4) {
+    if (!cjk && q.size() >= 5 && l.size() >= 4) {
         const int max_dist = q.size() >= 8 ? 2 : 1;
         const int d = bounded_levenshtein(qc, lc, max_dist);
         if (d <= max_dist) return 50 + d * 10 + static_cast<int>(l.size());
