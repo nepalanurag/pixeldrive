@@ -1440,7 +1440,7 @@ class AgentRuntime(
                 return LookOutcome.Failed("blocked or no snapshot")
             }
             val raw = try {
-                callVision(text, summary, snapshot, frame.bitmap, guide = false)
+                callVision(text, summary, snapshot, frame.bitmap, guide = false, ownsScreenshot = true)
             } finally {
                 frame.bitmap.recycle()
             }
@@ -1632,8 +1632,10 @@ class AgentRuntime(
             val unclearSingleWord = steps == 0 && history.isEmpty() && !informational &&
                 NpuAgentPrompt.isUnclearSingleWord(text, nodes, installed)
             val canLookNow = visionAvailable() && AgentLoopPolicy.canLook(lookCount)
-            val policyDecision = if (!informational && !unclearSingleWord && policyEngine.isAvailable && nodes.isNotEmpty()) {
-                val shortlisted = router.shortlist(text, nodes)
+            val shortlisted = if (!informational && !unclearSingleWord && policyEngine.isAvailable && nodes.isNotEmpty()) {
+                router.shortlist(text, nodes)
+            } else null
+            val policyDecision = if (shortlisted != null) {
                 policyEngine.decide(text, lastForeground, shortlisted, history)
             } else null
             val pick = when {
@@ -1651,6 +1653,7 @@ class AgentRuntime(
                     foregroundAppLabel = lastForeground?.let { pkg ->
                         PhoneIndex.get(ax).apps.firstOrNull { it.packageName == pkg }?.label
                     },
+                    precomputedShortlist = shortlisted,
                 )
             }
             if (!unclearSingleWord && !router.lastNote.isNullOrBlank()) {
@@ -2521,7 +2524,7 @@ class AgentRuntime(
         if (ax.isForegroundDenied() || SecurityGuardrails.isDeniedPackage(packageName)) return false
         val traj = withContext(Dispatchers.IO) {
             runCatching {
-                val emb = router.embedder.embed(goal)
+                val emb = router.embedCached(goal)
                 proceduralMemory.findBest(goal, emb, packageName)
             }.getOrNull()
         } ?: return false
@@ -2736,7 +2739,7 @@ class AgentRuntime(
             finish(token, false, "Blocked: restricted app.", "")
             return
         }
-        val raw = callVision("Where is $target?", "", snapshot, frame.bitmap, guide = true)
+        val raw = callVision("Where is $target?", "", snapshot, frame.bitmap, guide = true, ownsScreenshot = true)
         frame.bitmap.recycle()
         if (!kotlinx.coroutines.currentCoroutineContext().isActive || !takeover.isCurrent(token)) return
         val parsed = AgentActionParser.parse(raw ?: "")
@@ -3671,6 +3674,7 @@ class AgentRuntime(
                     goal = goal,
                 ).takeIf { it.isNotBlank() },
                 forceMaxEdge = targetEdge,
+                ownsScreenshot = true,
             )
             frame.bitmap.recycle()
             if (!kotlinx.coroutines.currentCoroutineContext().isActive || !takeover.isCurrent(token)) return
@@ -3794,6 +3798,7 @@ class AgentRuntime(
         ocrText: String? = null,
         activeContext: String? = null,
         forceMaxEdge: Int = 0,
+        ownsScreenshot: Boolean = false,
     ): String? {
         return withContext(Dispatchers.IO) {
             val started = SystemClock.elapsedRealtime()
@@ -3807,7 +3812,7 @@ class AgentRuntime(
                 activeContext = activeContext,
             )
             val generated = AgentModels.scheduler.runExclusive(BusTask.TPU_VISION) {
-                npuVision.generate(prompt, screenshot, maxTokens, snapshot, forceMaxEdge = forceMaxEdge)
+                npuVision.generate(prompt, screenshot, maxTokens, snapshot, forceMaxEdge = forceMaxEdge, ownsScreenshot = ownsScreenshot)
             }
             val reply = generated?.trim()
             Log.i(
@@ -4332,7 +4337,7 @@ class AgentRuntime(
                     val savedChromeHash = currentGoalChromeHash
                     scope.launch(Dispatchers.IO) {
                         runCatching {
-                            val emb = router.embedder.embed(goal)
+                            val emb = router.embedCached(goal)
                             proceduralMemory.save(
                                 ProceduralTrajectory(
                                     packageName = fgPkg,
