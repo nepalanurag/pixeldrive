@@ -2869,13 +2869,13 @@ class TpuRouter internal constructor(
             .trim()
     }
 
-    private fun closeActiveConversationLocked() {
+    private fun closeActiveConversationLocked(forceSync: Boolean = false) {
         val old = activeConversation
         activeConversation = null
         activeConversationPath = null
         activeConversationSystem = null
         if (old != null) {
-            if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            if (!forceSync && android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
                 Gemma4SharedEngine.scheduleConversationClose { old.close() }
             } else {
                 runCatching { old.close() }
@@ -2883,9 +2883,9 @@ class TpuRouter internal constructor(
         }
     }
 
-    private fun closeStandbyConversationLocked() {
+    private fun closeStandbyConversationLocked(forceSync: Boolean = false) {
         val old = standbySlot.clear() ?: return
-        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+        if (!forceSync && android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
             Gemma4SharedEngine.scheduleConversationClose { old.close() }
         } else {
             runCatching { old.close() }
@@ -2901,8 +2901,8 @@ class TpuRouter internal constructor(
 
     /** Conversation-only cleanup: [Gemma4SharedEngine] and residency own engine lifetime. */
     private fun releaseRouterEngineLocked() {
-        closeActiveConversationLocked()
-        closeStandbyConversationLocked()
+        closeActiveConversationLocked(forceSync = true)
+        closeStandbyConversationLocked(forceSync = true)
         warmTracker.onResetRequested("engine_release")
     }
 

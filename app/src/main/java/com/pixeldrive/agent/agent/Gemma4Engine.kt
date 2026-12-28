@@ -8,6 +8,7 @@ import com.google.ai.edge.litertlm.EngineConfig
 import com.pixeldrive.agent.AgentModels
 import java.io.File
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -38,9 +39,14 @@ internal object Gemma4SharedEngine {
     /** Checked in streaming/inference callbacks for deadlock-free cancellation without closing Engine. */
     val abortRequested = AtomicBoolean(false)
 
+    @Volatile private var npuCloseThread: Thread? = null
+
     /** Single-threaded executor serializing conversation.close() off the AccessibilityService main thread. */
     private val npuCloseExecutor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "pd-npu-close").apply { isDaemon = true }
+        Thread(r, "pd-npu-close").apply {
+            isDaemon = true
+            npuCloseThread = this
+        }
     }
 
     fun requestAbort() {
@@ -56,6 +62,21 @@ internal object Gemma4SharedEngine {
     /** Schedules conversation.close() off the main thread while keeping the resident Engine warm. */
     fun scheduleConversationClose(closeBlock: () -> Unit) {
         npuCloseExecutor.execute { runCatching { closeBlock() } }
+    }
+
+    /**
+     * Waits for all previously scheduled `pd-npu-close` conversation closes to finish
+     * before tearing down the native [Engine], preventing use-after-free SIGSEGV inside
+     * `nativeDeleteConversation`.
+     */
+    fun flushConversationCloses(timeoutMs: Long = 5_000L) {
+        if (Thread.currentThread() === npuCloseThread) return
+        val fence = npuCloseExecutor.submit {}
+        try {
+            fence.get(timeoutMs, TimeUnit.MILLISECONDS)
+        } catch (e: Throwable) {
+            Log.w(TAG, "Timed out waiting for pending conversation closes before Engine.close()", e)
+        }
     }
 
     /** Returns true if [file] previously failed to load during this process lifetime. */
@@ -231,6 +252,7 @@ internal object Gemma4SharedEngine {
         val old = engine
         if (old != null) {
             runBeforeReleaseHooks()
+            flushConversationCloses()
         }
         engine = null
         loadedPath = null
